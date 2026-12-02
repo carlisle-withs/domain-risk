@@ -42,7 +42,9 @@ sys.path.insert(0, os.path.join(BASE_DIR, 'apps'))
 SECRET_KEY = os.getenv('SECRET_KEY', '')  # 从 .env / 环境变量读取，模板见仓库根目录 .env.example
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+# 由 .env 的 DEBUG 控制，默认关闭：公网环境下开着 DEBUG，任何 500 页面都会带出堆栈和 SECRET_KEY。
+# 关闭后静态文件需先执行 manage.py collectstatic（urls.py 直接从 STATIC_ROOT 提供 /static/）。
+DEBUG = os.getenv('DEBUG', 'false').strip().lower() == 'true'
 
 ALLOWED_HOSTS = [h.strip() for h in os.getenv('ALLOWED_HOSTS', 'localhost,127.0.0.1,host.docker.internal').split(',') if h.strip()]  # 对外地址在 .env 里配置
 

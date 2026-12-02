@@ -5,6 +5,7 @@ from django.http import HttpResponseRedirect
 from django.urls import path, include, re_path
 from django.views.decorators.clickjacking import xframe_options_exempt
 from django.views.static import serve
+import os
 from drf_yasg import openapi
 from drf_yasg.views import get_schema_view
 from rest_framework import permissions
@@ -62,6 +63,13 @@ urlpatterns = [
 
 # Media files
 urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
+if not settings.DEBUG:
+    # 非 DEBUG 时上面的 static() 不会挂载 /media/。头像需要能直接访问，这里单独挂载；
+    # 情报导出、流量包等其余上传文件不走静态路径，只能经接口下载。
+    urlpatterns += [
+        re_path(r'^media/avatar/(?P<path>.*)$', serve,
+                {'document_root': os.path.join(settings.MEDIA_ROOT, 'avatar')}),
+    ]
 
 # Static files - serve directly from STATIC_ROOT
 urlpatterns += [
