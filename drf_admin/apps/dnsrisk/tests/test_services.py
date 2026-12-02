@@ -447,6 +447,100 @@ class DnsRiskServicesTestCase(TestCase):
         self.assertIn("resolution_path_analysis", ip_verdict.evidence["supportingMethodCodes"])
         self.assertIn("解析路径分析", name_verdict.evidence["supportingMethodLabels"])
 
+    def test_reevaluated_verdict_refreshes_update_time(self):
+        snapshot = DnsObservationSnapshot.objects.create(
+            host=self.host,
+            fqdn="www.example.com",
+            zone_domain="example.com",
+            compare_with_trust=True,
+            status="success",
+            rcode="NOERROR",
+        )
+        evaluate_snapshot(snapshot, allowed_risks=["record_deletion"])
+        verdict = DnsRiskVerdictLatest.objects.get(host=self.host, risk_type="record_deletion")
+        stale = timezone.now() - timezone.timedelta(days=30)
+        DnsRiskVerdictLatest.objects.filter(pk=verdict.pk).update(update_time=stale)
+
+        evaluate_snapshot(snapshot, allowed_risks=["record_deletion"])
+
+        verdict.refresh_from_db()
+        self.assertGreater(verdict.update_time, stale + timezone.timedelta(days=29))
+        self.assertEqual(verdict.update_time, verdict.detected_at)
+
+    def test_resolution_trace_ignores_timeout_recovered_by_next_server(self):
+        snapshot = self._create_trace_snapshot(
+            {
+                "status": "complete",
+                "terminalNs": ["ns1.example.com"],
+                "terminalIps": ["1.1.1.53"],
+                "errors": [{"hop": 1, "role": "root", "server": "198.41.0.4", "type": "timeout", "message": "TIMEOUT"}],
+                "hops": [
+                    {"index": 1, "role": "root", "server": "198.41.0.4", "rcode": "TIMEOUT", "errorKind": "timeout"},
+                    {"index": 1, "role": "root", "server": "199.9.14.201", "rcode": "NOERROR", "errorKind": ""},
+                    {"index": 3, "role": "auth", "server": "1.1.1.53", "rcode": "NOERROR", "errorKind": "", "ns": ["ns1.example.com"], "flags": {"aa": True}},
+                ],
+                "rawSummary": "status=complete",
+            }
+        )
+        evaluate_snapshot(snapshot, allowed_risks=["resolution_path_anomaly"])
+        verdict = DnsRiskVerdictLatest.objects.get(host=snapshot.host, risk_type="resolution_path_anomaly")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
+        self.assertEqual(verdict.evidence["traceMismatchReasons"], [])
+
+    def test_resolution_trace_whole_hop_timeout_still_marks_anomaly(self):
+        snapshot = self._create_trace_snapshot(
+            {
+                "status": "failed",
+                "terminalNs": [],
+                "terminalIps": [],
+                "errors": [
+                    {"hop": 1, "role": "root", "server": "198.41.0.4", "type": "timeout", "message": "TIMEOUT"},
+                    {"hop": 1, "role": "root", "server": "199.9.14.201", "type": "timeout", "message": "TIMEOUT"},
+                ],
+                "hops": [
+                    {"index": 1, "role": "root", "server": "198.41.0.4", "rcode": "TIMEOUT", "errorKind": "timeout"},
+                    {"index": 1, "role": "root", "server": "199.9.14.201", "rcode": "TIMEOUT", "errorKind": "timeout"},
+                ],
+                "rawSummary": "status=failed",
+            }
+        )
+        evaluate_snapshot(snapshot, allowed_risks=["resolution_path_anomaly"])
+        verdict = DnsRiskVerdictLatest.objects.get(host=snapshot.host, risk_type="resolution_path_anomaly")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_SUSPICIOUS)
+        self.assertEqual(verdict.evidence["traceMismatchReasons"], ["critical_path_failed", "root_timeout"])
+
+    def test_resolution_trace_terminal_ns_prefers_authoritative_ns(self):
+        snapshot = self._create_trace_snapshot(
+            {
+                "status": "complete",
+                "terminalNs": ["ns1.other.example"],
+                "terminalIps": ["1.1.1.53"],
+                "errors": [],
+                "hops": [{"index": 3, "role": "auth", "server": "1.1.1.53", "rcode": "NOERROR", "errorKind": "", "ns": ["ns1.example.com"], "flags": {"aa": True}}],
+                "rawSummary": "status=complete",
+            }
+        )
+        evaluate_snapshot(snapshot, allowed_risks=["resolution_path_anomaly"])
+        verdict = DnsRiskVerdictLatest.objects.get(host=snapshot.host, risk_type="resolution_path_anomaly")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
+        self.assertEqual(verdict.evidence["terminalNs"], ["ns1.example.com"])
+
+    def test_resolution_trace_terminal_ns_falls_back_to_referral_without_authority_ns(self):
+        snapshot = self._create_trace_snapshot(
+            {
+                "status": "complete",
+                "terminalNs": ["ns1.other.example"],
+                "terminalIps": ["1.1.1.53"],
+                "errors": [],
+                "hops": [{"index": 3, "role": "auth", "server": "1.1.1.53", "rcode": "NOERROR", "errorKind": "", "ns": [], "flags": {"aa": True}}],
+                "rawSummary": "status=complete",
+            }
+        )
+        evaluate_snapshot(snapshot, allowed_risks=["resolution_path_anomaly"])
+        verdict = DnsRiskVerdictLatest.objects.get(host=snapshot.host, risk_type="resolution_path_anomaly")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_SUSPICIOUS)
+        self.assertIn("terminal_ns_mismatch", verdict.evidence["traceMismatchReasons"])
+
     def _add_method_evidence(self, snapshot, method_code, metrics, evidence=None, status="success", target_ip="1.1.1.53"):
         return DnsObservationMethodEvidence.objects.create(
             snapshot=snapshot,

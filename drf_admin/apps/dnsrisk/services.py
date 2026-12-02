@@ -724,6 +724,35 @@ def _resolution_trace_summary(trace):
     return str(trace.get("rawSummary") or "").strip()
 
 
+_TRACE_ERROR_RCODES = {"TIMEOUT", "DNSERROR", "SERVFAIL", "REFUSED"}
+
+
+def _trace_hops(trace):
+    hops = trace.get("hops") if isinstance(trace, dict) else None
+    return [hop for hop in (hops or []) if isinstance(hop, dict)]
+
+
+def _trace_hop_failed(hop):
+    return bool(str(hop.get("errorKind") or "")) or str(hop.get("rcode") or "") in _TRACE_ERROR_RCODES
+
+
+def _trace_recovered_hop_indexes(trace):
+    # 同一跳里只要有服务器成功应答，其余服务器的超时/错误已被兜底，不算路径异常
+    return {hop.get("index") for hop in _trace_hops(trace) if not _trace_hop_failed(hop)}
+
+
+def _trace_terminal_ns(trace):
+    # 终端 NS 以最终应答的权威自己给出的 NS 为准，权威没带 NS 时才退回上级委派
+    for hop in reversed(_trace_hops(trace)):
+        flags = hop.get("flags") if isinstance(hop.get("flags"), dict) else {}
+        if _trace_hop_failed(hop) or not (flags.get("aa") or hop.get("answer")):
+            continue
+        values = sorted(_normalize_dns_value_set(hop.get("answerNs") or hop.get("ns") or []))
+        if values:
+            return values
+    return sorted(_normalize_dns_value_set(trace.get("terminalNs") or []))
+
+
 def _build_resolution_path_evidence(snapshot, zone_domain, baseline_ns_names, baseline_ns_glue):
     trace = (snapshot.flags or {}).get("resolutionTrace") if snapshot else None
     evidence = {
@@ -737,7 +766,7 @@ def _build_resolution_path_evidence(snapshot, zone_domain, baseline_ns_names, ba
 
     baseline_ns = sorted(_normalize_dns_value_set(baseline_ns_names))
     baseline_ips = sorted(_normalize_ip_value_set(baseline_ns_glue))
-    terminal_ns = sorted(_normalize_dns_value_set(trace.get("terminalNs") or []))
+    terminal_ns = _trace_terminal_ns(trace)
     terminal_ips = sorted(_normalize_ip_value_set(trace.get("terminalIps") or []))
     trace_status = str(trace.get("status") or "")
     errors = trace.get("errors") or []
@@ -780,7 +809,10 @@ def _build_resolution_path_evidence(snapshot, zone_domain, baseline_ns_names, ba
     reasons = []
     if trace_status in {"failed", "error"}:
         reasons.append("critical_path_failed")
+    recovered_hops = _trace_recovered_hop_indexes(trace)
     for error in errors:
+        if error.get("hop") in recovered_hops:
+            continue
         error_type = str(error.get("type") or "").lower()
         error_role = str(error.get("role") or "")
         if error_type in {"timeout", "servfail", "refused", "connection_refused", "timeouterror", "dns_error"}:
@@ -1024,13 +1056,16 @@ def build_snapshot_summary(payload):
 
 
 def create_or_update_verdict(host, snapshot, risk_type, status, summary_message, evidence):
+    detected_at = timezone.now()
     defaults = {
         "snapshot": snapshot,
         "status": status,
         "severity": RISK_SEVERITY.get(risk_type, ""),
         "summary_message": summary_message[:255],
-        "detected_at": timezone.now(),
+        "detected_at": detected_at,
         "evidence_text": json_dumps(evidence, {}),
+        # QuerySet.update() 不触发 auto_now，必须显式写入；否则情报接口按 update_time 的排序和 updated_since 增量拿不到重新检测的结论
+        "update_time": detected_at,
     }
     updated = DnsRiskVerdictLatest.objects.filter(host=host, risk_type=risk_type).update(**defaults)
     if updated:

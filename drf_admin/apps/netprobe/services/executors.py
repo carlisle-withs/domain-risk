@@ -511,6 +511,8 @@ def trace_resolution_path(query_name, record_type="A", timeout=3, root_servers=N
         hop_success = False
         next_ns = []
         next_servers = []
+        # 同一跳里后面的服务器成功应答时，前面服务器的超时/错误已被兜底，不计入 trace["errors"]
+        hop_errors = []
         for server in current_servers[:max_ns_per_hop]:
             if not server or (hop_index, server) in seen_servers:
                 continue
@@ -549,7 +551,7 @@ def trace_resolution_path(query_name, record_type="A", timeout=3, root_servers=N
             trace["hops"].append(hop)
             hop_recorded = True
             if hop["errorKind"] or hop["rcode"] in {"TIMEOUT", "DNSERROR", "SERVFAIL", "REFUSED"}:
-                trace["errors"].append(
+                hop_errors.append(
                     {
                         "hop": hop_index,
                         "role": role,
@@ -561,7 +563,8 @@ def trace_resolution_path(query_name, record_type="A", timeout=3, root_servers=N
                 continue
             hop_success = True
             if answer_ips or hop["flags"].get("aa"):
-                terminal_ns = answer_ns or terminal_ns or ns_values
+                # 终端 NS 以应答权威自己给出的 NS 为准，权威没带 NS 时才退回上级委派
+                terminal_ns = answer_ns or ns_values or terminal_ns
                 terminal_ips = [server]
                 status = "complete"
                 break
@@ -581,6 +584,7 @@ def trace_resolution_path(query_name, record_type="A", timeout=3, root_servers=N
             status = "failed"
             break
         if not hop_success:
+            trace["errors"].extend(hop_errors)
             status = "failed"
             break
         if not next_servers:

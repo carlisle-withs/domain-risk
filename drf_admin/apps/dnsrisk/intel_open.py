@@ -19,7 +19,7 @@ from django.db.models import Q
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
-from dnsrisk.models import DnsRiskVerdictLatest, IntelExportJob
+from dnsrisk.models import DnsRiskVerdictLatest, DnsTrustDomain, IntelExportJob
 from dnsrisk.services import (
     get_method_code_by_risk,
     get_method_label_by_code,
@@ -32,6 +32,8 @@ INTEL_EXPORT_FORMATS = (
     IntelExportJob.FORMAT_NDJSON,
     IntelExportJob.FORMAT_CSV,
 )
+# 判定数据默认只输出线上资产；靶场数据需显式传 environment=lab，environment=all 输出全部
+INTEL_ENVIRONMENTS = (DnsTrustDomain.ENV_PROD, DnsTrustDomain.ENV_LAB, "all")
 
 _CSV_FIELDS = (
     ("id", "id"),
@@ -123,11 +125,24 @@ def parse_updated_since(raw):
     return parsed
 
 
+def normalize_intel_environment(raw):
+    value = str(raw or "").strip().lower()
+    if not value:
+        return DnsTrustDomain.ENV_PROD
+    if value not in INTEL_ENVIRONMENTS:
+        raise ValueError("environment 仅支持 prod/lab/all")
+    return value
+
+
 def normalize_intel_filters(raw):
+    raw = raw or {}
     filters = {}
     updated_since = parse_updated_since(raw.get("updated_since") or raw.get("updatedSince") or "")
     if updated_since:
         filters["updated_since"] = updated_since
+    filters["environment"] = normalize_intel_environment(
+        raw.get("environment") if raw.get("environment") is not None else raw.get("env")
+    )
     for key in ("risk_type", "status", "severity", "keyword"):
         value = str(raw.get(key) or "").strip()
         if value:
@@ -138,6 +153,7 @@ def normalize_intel_filters(raw):
 def serialize_filters(filters):
     return {
         "updatedSince": _iso(filters.get("updated_since")) or "",
+        "environment": filters.get("environment") or "all",
         "riskType": filters.get("risk_type", ""),
         "status": filters.get("status", ""),
         "severity": filters.get("severity", ""),
@@ -148,6 +164,9 @@ def serialize_filters(filters):
 def intel_verdict_queryset(filters=None):
     filters = filters or {}
     queryset = DnsRiskVerdictLatest.objects.select_related("host", "host__domain").order_by("-update_time", "-id")
+    environment = str(filters.get("environment") or "").strip().lower()
+    if environment and environment != "all":
+        queryset = queryset.filter(host__domain__environment=environment)
     if filters.get("updated_since"):
         queryset = queryset.filter(update_time__gte=filters["updated_since"])
     if filters.get("risk_type"):

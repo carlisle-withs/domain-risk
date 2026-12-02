@@ -547,15 +547,19 @@ class IntelVerdictListAPIView(BaseIntelOpenAPIView):
         updated_since = parse_updated_since(updated_since_raw)
         if updated_since_raw and updated_since is None:
             raise ValidationError("updated_since 需为 ISO8601 时间, 如 2026-09-01T00:00:00")
-        filters = normalize_intel_filters(
-            {
-                "updated_since": updated_since.isoformat() if updated_since else "",
-                "risk_type": params.get("risk_type", ""),
-                "status": params.get("status", ""),
-                "severity": params.get("severity", ""),
-                "keyword": params.get("keyword", ""),
-            }
-        )
+        try:
+            filters = normalize_intel_filters(
+                {
+                    "updated_since": updated_since.isoformat() if updated_since else "",
+                    "environment": params.get("environment", params.get("env", "")),
+                    "risk_type": params.get("risk_type", ""),
+                    "status": params.get("status", ""),
+                    "severity": params.get("severity", ""),
+                    "keyword": params.get("keyword", ""),
+                }
+            )
+        except ValueError as exc:
+            raise ValidationError(str(exc))
         return Response(intel_verdicts_payload(filters, page=params.get("page", 1), page_size=params.get("page_size", 200)))
 
 
