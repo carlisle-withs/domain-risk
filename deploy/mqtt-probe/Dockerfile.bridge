@@ -1,0 +1,14 @@
+FROM python:3.8-slim
+
+WORKDIR /app
+
+COPY deploy/mqtt-probe/requirements.bridge.txt /app/requirements.bridge.txt
+RUN pip install --no-cache-dir -r /app/requirements.bridge.txt
+
+COPY . /app
+
+ENV PYTHONPATH=/app/drf_admin/apps
+ENV PYTHONUNBUFFERED=1
+ENV DJANGO_SETTINGS_MODULE=drf_admin.settings.mqtt_bridge
+
+CMD ["python", "manage.py", "mqtt_bridge"]

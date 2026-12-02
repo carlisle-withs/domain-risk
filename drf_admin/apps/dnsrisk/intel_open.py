@@ -1,0 +1,331 @@
+# -*- coding: utf-8 -*-
+"""开放情报接口(Open Intel API)服务层.
+
+面向第三方情报平台(开源平台)统一输出 DNS 风险感知结果:
+- 同步增量拉取: intel_verdicts_payload (GET intel/verdicts)
+- 异步全量导出: create_intel_export_job + run_intel_export_job_sync (POST intel/export-jobs)
+- 结果回传: 任务轮询后下载结果文件, 或创建任务时携带 callback_url 由后台主动回调
+认证: 请求头 X-Intel-Key (或 Authorization: Bearer), key 来源见 settings.INTEL_OPEN_API_KEYS / INTEL_OPEN_API_KEY_FILE
+"""
+import csv
+import hashlib
+import hmac
+import io
+import json
+import os
+
+from django.conf import settings
+from django.db.models import Q
+from django.utils import timezone
+from django.utils.dateparse import parse_datetime
+
+from dnsrisk.models import DnsRiskVerdictLatest, IntelExportJob
+from dnsrisk.services import (
+    get_method_code_by_risk,
+    get_method_label_by_code,
+    get_risk_confidence_label,
+    get_risk_confidence_tier,
+)
+
+INTEL_EXPORT_FORMATS = (
+    IntelExportJob.FORMAT_JSON,
+    IntelExportJob.FORMAT_NDJSON,
+    IntelExportJob.FORMAT_CSV,
+)
+
+_CSV_FIELDS = (
+    ("id", "id"),
+    ("fqdn", "fqdn"),
+    ("domain", "domain"),
+    ("environment", "environment"),
+    ("riskType", "risk_type"),
+    ("status", "status"),
+    ("severity", "severity"),
+    ("confidenceTier", "confidence_tier"),
+    ("confidenceLabel", "confidence_label"),
+    ("methodCode", "method_code"),
+    ("methodLabel", "method_label"),
+    ("summaryMessage", "summary_message"),
+    ("detectedAt", "detected_at"),
+    ("snapshotId", "snapshot_id"),
+    ("updatedAt", "updated_at"),
+    ("evidence", "evidence"),
+)
+
+
+def _iso(value):
+    return value.isoformat() if value else None
+
+
+def get_intel_api_keys():
+    keys = [str(item).strip() for item in (getattr(settings, "INTEL_OPEN_API_KEYS", None) or []) if str(item).strip()]
+    if keys:
+        return keys
+    key_file = getattr(settings, "INTEL_OPEN_API_KEY_FILE", "")
+    if key_file and os.path.isfile(key_file):
+        with open(key_file, "r", encoding="utf-8") as handle:
+            return [line.strip() for line in handle if line.strip()]
+    return []
+
+
+def intel_api_key_ok(request):
+    provided = request.headers.get("X-Intel-Key", "").strip()
+    if not provided:
+        auth_header = request.headers.get("Authorization", "").strip()
+        if auth_header.lower().startswith("bearer "):
+            provided = auth_header[7:].strip()
+    if not provided:
+        provided = (request.query_params.get("api_key") or "").strip()
+    if not provided:
+        return False
+    keys = get_intel_api_keys()
+    if not keys:
+        return False
+    return any(hmac.compare_digest(provided.encode("utf-8"), str(key).encode("utf-8")) for key in keys)
+
+
+def build_intel_verdict_record(verdict):
+    host = verdict.host
+    domain = host.domain
+    method_code = get_method_code_by_risk(verdict.risk_type)
+    return {
+        "id": verdict.id,
+        "fqdn": host.fqdn,
+        "domain": domain.domain,
+        "environment": domain.environment,
+        "riskType": verdict.risk_type,
+        "status": verdict.status,
+        "severity": verdict.severity or "",
+        "confidenceTier": get_risk_confidence_tier(verdict.risk_type),
+        "confidenceLabel": get_risk_confidence_label(verdict.risk_type),
+        "methodCode": method_code,
+        "methodLabel": get_method_label_by_code(method_code),
+        "summaryMessage": verdict.summary_message or "",
+        "detectedAt": _iso(verdict.detected_at),
+        "snapshotId": verdict.snapshot_id,
+        "evidence": verdict.evidence,
+        "updatedAt": _iso(verdict.update_time),
+    }
+
+
+def parse_updated_since(raw):
+    if not raw:
+        return None
+    parsed = parse_datetime(str(raw).strip())
+    if parsed is None:
+        return None
+    if settings.USE_TZ and timezone.is_naive(parsed):
+        from datetime import timezone as dt_timezone
+
+        parsed = timezone.make_aware(parsed, dt_timezone.utc)
+    if not settings.USE_TZ and timezone.is_aware(parsed):
+        parsed = timezone.localtime(parsed).replace(tzinfo=None)
+    return parsed
+
+
+def normalize_intel_filters(raw):
+    filters = {}
+    updated_since = parse_updated_since(raw.get("updated_since") or raw.get("updatedSince") or "")
+    if updated_since:
+        filters["updated_since"] = updated_since
+    for key in ("risk_type", "status", "severity", "keyword"):
+        value = str(raw.get(key) or "").strip()
+        if value:
+            filters[key] = value
+    return filters
+
+
+def serialize_filters(filters):
+    return {
+        "updatedSince": _iso(filters.get("updated_since")) or "",
+        "riskType": filters.get("risk_type", ""),
+        "status": filters.get("status", ""),
+        "severity": filters.get("severity", ""),
+        "keyword": filters.get("keyword", ""),
+    }
+
+
+def intel_verdict_queryset(filters=None):
+    filters = filters or {}
+    queryset = DnsRiskVerdictLatest.objects.select_related("host", "host__domain").order_by("-update_time", "-id")
+    if filters.get("updated_since"):
+        queryset = queryset.filter(update_time__gte=filters["updated_since"])
+    if filters.get("risk_type"):
+        queryset = queryset.filter(risk_type=filters["risk_type"])
+    if filters.get("status"):
+        queryset = queryset.filter(status=filters["status"])
+    if filters.get("severity"):
+        queryset = queryset.filter(severity=filters["severity"])
+    if filters.get("keyword"):
+        queryset = queryset.filter(
+            Q(host__fqdn__icontains=filters["keyword"]) | Q(host__domain__domain__icontains=filters["keyword"])
+        )
+    return queryset
+
+
+def intel_verdicts_payload(filters=None, page=1, page_size=200):
+    page = max(int(page or 1), 1)
+    page_size = min(max(int(page_size or 200), 1), 1000)
+    queryset = intel_verdict_queryset(filters)
+    total = queryset.count()
+    offset = (page - 1) * page_size
+    rows = [build_intel_verdict_record(item) for item in queryset[offset : offset + page_size]]
+    return {
+        "results": rows,
+        "total": total,
+        "page": page,
+        "pageSize": page_size,
+        "totalPages": (total + page_size - 1) // page_size if total else 0,
+        "serverTime": timezone.now().isoformat(),
+        "filters": serialize_filters(filters),
+    }
+
+
+def serialize_intel_export_job(job):
+    completed = job.status == IntelExportJob.STATUS_COMPLETED
+    return {
+        "id": job.id,
+        "format": job.format_code,
+        "status": job.status,
+        "filters": job.filters_data,
+        "totalRecords": job.total_records,
+        "resultFile": job.result_file,
+        "resultSha256": job.result_sha256,
+        "downloadPath": "api/netprobe/dns-trust/intel/export-jobs/%s/download" % job.id if completed else "",
+        "callbackUrl": job.callback_url,
+        "callbackStatus": job.callback_status,
+        "errorMessage": job.error_message,
+        "createdAt": _iso(job.create_time),
+        "startedAt": _iso(job.started_at),
+        "finishedAt": _iso(job.finished_at),
+    }
+
+
+def create_intel_export_job(data):
+    format_code = str(data.get("format") or IntelExportJob.FORMAT_JSON).strip().lower()
+    if format_code not in INTEL_EXPORT_FORMATS:
+        raise ValueError("format 仅支持 json/ndjson/csv")
+    callback_url = str(data.get("callback_url") or data.get("callbackUrl") or "").strip()
+    if callback_url and not callback_url.lower().startswith(("http://", "https://")):
+        raise ValueError("callback_url 必须是 http(s) 地址")
+    filters = normalize_intel_filters(data or {})
+    job = IntelExportJob.objects.create(
+        format_code=format_code,
+        filters=IntelExportJob.dumps(filters, {}),
+        callback_url=callback_url,
+    )
+    from dnsrisk.tasks import run_intel_export_job
+
+    run_intel_export_job.delay(job.id)
+    return job
+
+
+def intel_export_dir():
+    export_dir = getattr(settings, "INTEL_EXPORT_DIR", "") or os.path.join(settings.MEDIA_ROOT, "intel_exports")
+    os.makedirs(export_dir, exist_ok=True)
+    return export_dir
+
+
+def run_intel_export_job_sync(job_id):
+    job = IntelExportJob.objects.filter(pk=job_id).first()
+    if not job or job.status == IntelExportJob.STATUS_COMPLETED:
+        return job
+    job.status = IntelExportJob.STATUS_RUNNING
+    job.started_at = timezone.now()
+    job.error_message = ""
+    job.save(update_fields=["status", "started_at", "error_message", "update_time"])
+    try:
+        filters = job.filters_data
+        format_code = job.format_code
+        file_name = "intel_export_%s_%s.%s" % (job.id, timezone.now().strftime("%Y%m%d%H%M%S"), format_code)
+        file_path = os.path.join(intel_export_dir(), file_name)
+        queryset = intel_verdict_queryset(filters)
+        total = 0
+        with open(file_path, "wb") as handle:
+            if format_code == IntelExportJob.FORMAT_CSV:
+                writer = csv.writer(io.TextIOWrapper(handle, encoding="utf-8-sig", newline=""))
+                writer.writerow([header for _, header in _CSV_FIELDS])
+                for verdict in queryset.iterator(chunk_size=500):
+                    record = build_intel_verdict_record(verdict)
+                    writer.writerow(
+                        [
+                            json.dumps(record.get(key), ensure_ascii=False) if key == "evidence" else _csv_cell(record.get(key))
+                            for key, _ in _CSV_FIELDS
+                        ]
+                    )
+                    total += 1
+                writer.flush()
+            else:
+                if format_code == IntelExportJob.FORMAT_JSON:
+                    handle.write(
+                        (
+                            '{"dataSource": "drf_admin-dnsrisk", "generatedAt": "%s", "filters": %s, "results": ['
+                            % (
+                                timezone.now().isoformat(),
+                                json.dumps(serialize_filters(filters), ensure_ascii=False),
+                            )
+                        ).encode("utf-8")
+                    )
+                first = True
+                for verdict in queryset.iterator(chunk_size=500):
+                    record = build_intel_verdict_record(verdict)
+                    line = json.dumps(record, ensure_ascii=False, default=str)
+                    if format_code == IntelExportJob.FORMAT_JSON:
+                        handle.write((("" if first else ",") + line).encode("utf-8"))
+                    else:
+                        handle.write((line + "\n").encode("utf-8"))
+                    first = False
+                    total += 1
+                if format_code == IntelExportJob.FORMAT_JSON:
+                    handle.write(('], "total": %d}' % total).encode("utf-8"))
+            handle.flush()
+        digest = hashlib.sha256()
+        with open(file_path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(chunk)
+        job.result_file = file_name
+        job.total_records = total
+        job.result_sha256 = digest.hexdigest()
+        job.status = IntelExportJob.STATUS_COMPLETED
+        job.finished_at = timezone.now()
+        job.save(update_fields=["result_file", "total_records", "result_sha256", "status", "finished_at", "update_time"])
+    except Exception as exc:  # noqa: BLE001
+        job.status = IntelExportJob.STATUS_FAILED
+        job.error_message = str(exc)[:2000]
+        job.finished_at = timezone.now()
+        job.save(update_fields=["status", "error_message", "finished_at", "update_time"])
+    if job.status == IntelExportJob.STATUS_COMPLETED and job.callback_url:
+        post_intel_export_callback(job)
+    return job
+
+
+def _csv_cell(value):
+    return "" if value is None else value
+
+
+def post_intel_export_callback(job):
+    payload = {
+        "event": "intel.export.completed",
+        "jobId": job.id,
+        "status": job.status,
+        "format": job.format_code,
+        "totalRecords": job.total_records,
+        "resultFile": job.result_file,
+        "resultSha256": job.result_sha256,
+        "downloadPath": "api/netprobe/dns-trust/intel/export-jobs/%s/download" % job.id,
+        "finishedAt": _iso(job.finished_at),
+    }
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json", "X-Intel-Event": "intel.export.completed"}
+    keys = get_intel_api_keys()
+    if keys:
+        signature = hmac.new(keys[0].encode("utf-8"), body, hashlib.sha256).hexdigest()
+        headers["X-Intel-Signature"] = "sha256=" + signature
+    try:
+        import requests
+
+        response = requests.post(job.callback_url, data=body, headers=headers, timeout=10)
+        job.callback_status = ("ok (http %s)" % response.status_code) if response.status_code < 300 else "http_%s" % response.status_code
+    except Exception as exc:  # noqa: BLE001
+        job.callback_status = ("error: %s" % exc)[:200]
+    job.save(update_fields=["callback_status", "update_time"])

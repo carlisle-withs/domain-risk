@@ -1,0 +1,57 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# ---- 本地配置与凭据（绝不提交）----
+.env
+.env.*
+!.env.example
+!.env*.example
+*.pem
+*.key
+
+# ---- 运行时数据 ----
+run_logs/
+logs/
+*.log
+*.pid
+celerybeat-schedule*
+*.rdb
+*.sqlite3
+drf_admin/media/intel_exports/
+drf_admin/media/dns_traffic/
+*.pcap
+drf_admin/staticfiles/
+backups/
+
+# ---- 第三方大数据（见 README，单独获取）----
+*.BIN
+
+# ---- 前端 / Node ----
+node_modules/
+frontend/dist/
+frontend/dist.*/
+frontend/test-results/
+frontend/logs/
+playwright-report/
+
+# ---- 打包产物 / 临时文件 / 拷贝残留 ----
+*.tgz
+*.tar.gz
+*.zip
+*.whl
+tmp_*
+*.bak
+*.bak.*
+*Zone.Identifier*
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# ---- 内部文档不入库（接口文档、报告、使用说明等留在服务器上）----
+/docs/

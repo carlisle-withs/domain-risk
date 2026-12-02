@@ -1,0 +1,109 @@
+services:
+  resolver:
+    build:
+      context: .
+      dockerfile: ./images/bind/Dockerfile
+    restart: unless-stopped
+    command: ["named", "-g", "-c", "/opt/dns-lab/named.conf"]
+    volumes:
+      - ./runtime/resolver:/opt/dns-lab:ro
+    ports:
+      - "127.0.0.1:8053:53/udp"
+      - "127.0.0.1:8053:53/tcp"
+    depends_on:
+      - lab-root
+      - lab-tld
+      - blackhole
+      - no-service
+      - malicious-ns
+      - rebind-auth
+    networks:
+      dnslab:
+        ipv4_address: 172.30.0.53
+
+  lab-root:
+    build:
+      context: .
+      dockerfile: ./images/bind/Dockerfile
+    restart: unless-stopped
+    command: ["named", "-g", "-c", "/opt/dns-lab/named.conf"]
+    volumes:
+      - ./runtime/root:/opt/dns-lab:ro
+    networks:
+      dnslab:
+        ipv4_address: 172.30.0.54
+
+  lab-tld:
+    build:
+      context: .
+      dockerfile: ./images/bind/Dockerfile
+    restart: unless-stopped
+    command: ["named", "-g", "-c", "/opt/dns-lab/named.conf"]
+    volumes:
+      - ./runtime/tld:/opt/dns-lab:ro
+    networks:
+      dnslab:
+        ipv4_address: 172.30.0.55
+
+  blackhole:
+    build:
+      context: .
+      dockerfile: ./images/aux-dns/Dockerfile
+    restart: unless-stopped
+    environment:
+      LAB_DNS_MODE: blackhole
+    networks:
+      dnslab:
+        ipv4_address: 172.30.0.10
+
+  no-service:
+    build:
+      context: .
+      dockerfile: ./images/aux-dns/Dockerfile
+    restart: unless-stopped
+    environment:
+      LAB_DNS_MODE: servfail
+    networks:
+      dnslab:
+        ipv4_address: 172.30.0.11
+
+  malicious-ns:
+    build:
+      context: .
+      dockerfile: ./images/aux-dns/Dockerfile
+    restart: unless-stopped
+    environment:
+      LAB_DNS_MODE: malicious
+    networks:
+      dnslab:
+        ipv4_address: 172.30.0.12
+
+  rebind-auth:
+    build:
+      context: .
+      dockerfile: ./images/aux-dns/Dockerfile
+    restart: unless-stopped
+    environment:
+      LAB_DNS_MODE: rebind
+      LAB_STATE_FILE: /state/dns-lab-state.json
+    volumes:
+      - ../../run_logs/dns-threat-lab:/state
+    networks:
+      dnslab:
+        ipv4_address: 172.30.0.13
+
+  query:
+    build:
+      context: .
+      dockerfile: ./images/bind/Dockerfile
+    restart: unless-stopped
+    command: ["sh", "-lc", "sleep infinity"]
+    networks:
+      dnslab:
+        ipv4_address: 172.30.0.60
+
+networks:
+  dnslab:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24

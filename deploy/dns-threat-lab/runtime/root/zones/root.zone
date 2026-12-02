@@ -1,0 +1,11 @@
+$TTL 300
+. IN SOA ns-root.lab. admin.lab. (
+  2611301057 ; Serial
+  300 ; Refresh
+  120 ; Retry
+  86400 ; Expire
+  60 ) ; Minimum
+. IN NS ns-root.lab.
+ns-root.lab. IN A 172.30.0.54
+test. IN NS ns1.test.
+ns1.test. IN A 172.30.0.55

@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>{{ title }}</title>
+  <style>
+    @page { size: A4; margin: 16mm 12mm; }
+    body {
+      font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+      color: #1f2d3d;
+      font-size: 12px;
+      line-height: 1.5;
+      margin: 0;
+    }
+    h1, h2, h3 { margin: 0 0 8px; }
+    h1 { font-size: 22px; color: #0f3a66; }
+    h2 { font-size: 16px; color: #164b7b; margin-top: 18px; }
+    h3 { font-size: 14px; color: #205a8f; margin-top: 12px; }
+    .muted { color: #5f7285; }
+    .cover {
+      border: 1px solid #d9e5f0;
+      border-radius: 10px;
+      padding: 18px;
+      background: linear-gradient(180deg, #f8fcff 0%, #ffffff 100%);
+    }
+    .meta-grid {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 8px;
+    }
+    .meta-grid td {
+      padding: 6px 8px;
+      border: 1px solid #e5edf5;
+      vertical-align: top;
+    }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+      margin: 10px 0 6px;
+    }
+    .kpi {
+      border: 1px solid #d9e5f0;
+      border-radius: 8px;
+      padding: 8px;
+      background: #fbfdff;
+    }
+    .kpi .label { color: #5f7285; font-size: 11px; }
+    .kpi .value { font-size: 16px; font-weight: 700; margin-top: 3px; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 8px;
+    }
+    th, td {
+      border: 1px solid #dfe8f2;
+      padding: 6px 8px;
+      vertical-align: top;
+      word-break: break-word;
+    }
+    th {
+      background: #f2f7fc;
+      font-weight: 600;
+      text-align: left;
+    }
+    .tag {
+      display: inline-block;
+      border: 1px solid #c9d9ea;
+      background: #f7fbff;
+      border-radius: 999px;
+      padding: 1px 8px;
+      font-size: 11px;
+      color: #2f5f8f;
+      margin-right: 4px;
+      margin-bottom: 2px;
+    }
+    .page-break { page-break-before: always; }
+    .empty {
+      border: 1px dashed #cad8e8;
+      border-radius: 8px;
+      padding: 10px;
+      color: #6f8193;
+      margin-top: 8px;
+      background: #fafcff;
+    }
+  </style>
+</head>
+<body>
+  <div class="cover">
+    <h1>{{ title }}</h1>
+    <div class="muted">任务级 DNS 风险报告（安全运营版）</div>
+    <table class="meta-grid">
+      <tr>
+        <td><strong>任务编号</strong><br>#{{ job.id }}</td>
+        <td><strong>环境</strong><br>{{ job.environment }}</td>
+        <td><strong>解析器</strong><br>{{ job.resolver }}</td>
+      </tr>
+      <tr>
+        <td><strong>开始时间</strong><br>{{ job.startedAt|date:"Y-m-d H:i:s"|default:"--" }}</td>
+        <td><strong>结束时间</strong><br>{{ job.finishedAt|date:"Y-m-d H:i:s"|default:"--" }}</td>
+        <td><strong>生成时间</strong><br>{{ generatedAt|date:"Y-m-d H:i:s" }}</td>
+      </tr>
+    </table>
+  </div>
+
+  <h2>扫描摘要</h2>
+  <div class="kpi-grid">
+    <div class="kpi"><div class="label">主机总数</div><div class="value">{{ summary.totalHosts }}</div></div>
+    <div class="kpi"><div class="label">正常主机</div><div class="value">{{ summary.normalHosts }}</div></div>
+    <div class="kpi"><div class="label">异常主机</div><div class="value">{{ summary.suspiciousHosts }}</div></div>
+    <div class="kpi"><div class="label">错误主机</div><div class="value">{{ summary.errorHosts }}</div></div>
+  </div>
+
+  <table>
+    <thead>
+      <tr>
+        <th>风险类型分布</th>
+        <th>数量</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% if riskDistribution %}
+        {% for item in riskDistribution %}
+        <tr>
+          <td>{{ item.title }} ({{ item.riskType }})</td>
+          <td>{{ item.count }}</td>
+        </tr>
+        {% endfor %}
+      {% else %}
+        <tr><td colspan="2">未发现异常主机</td></tr>
+      {% endif %}
+    </tbody>
+  </table>
+
+  <table>
+    <thead>
+      <tr>
+        <th>严重级别分布</th>
+        <th>数量</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% if severityDistribution %}
+        {% for item in severityDistribution %}
+        <tr>
+          <td>{{ item.label }} ({{ item.severity }})</td>
+          <td>{{ item.count }}</td>
+        </tr>
+        {% endfor %}
+      {% else %}
+        <tr><td colspan="2">--</td></tr>
+      {% endif %}
+    </tbody>
+  </table>
+
+  <table>
+    <thead>
+      <tr>
+        <th>置信等级分布</th>
+        <th>数量</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% if confidenceDistribution %}
+        {% for item in confidenceDistribution %}
+        <tr>
+          <td>{{ item.label }}</td>
+          <td>{{ item.count }}</td>
+        </tr>
+        {% endfor %}
+      {% else %}
+        <tr><td colspan="2">--</td></tr>
+      {% endif %}
+    </tbody>
+  </table>
+
+  <h2>风险总览</h2>
+  {% if riskOverview %}
+  <table>
+    <thead>
+      <tr>
+        <th>风险类型</th>
+        <th>数量</th>
+        <th>级别</th>
+        <th>检测方法</th>
+        <th>置信标签</th>
+        <th>说明</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for item in riskOverview %}
+      <tr>
+        <td>{{ item.title }} ({{ item.riskType }})</td>
+        <td>{{ item.count }}</td>
+        <td>{{ item.severityLabel }}</td>
+        <td>{{ item.methodLabel }}</td>
+        <td>{{ item.confidenceLabel|default:"--" }}</td>
+        <td>{{ item.description }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <div class="empty">未发现异常主机。</div>
+  {% endif %}
+
+  <h2>风险明细</h2>
+  {% if riskGroups %}
+    {% for group in riskGroups %}
+    <h3>{{ group.title }} ({{ group.riskType }}) · {{ group.count }}</h3>
+    <div><strong>风险说明：</strong>{{ group.description }}</div>
+    <div><strong>处置建议：</strong>{{ group.recommendation }}</div>
+    <div class="muted">代表样本（最多 {{ sampleLimit }} 条）</div>
+    <table>
+      <thead>
+        <tr>
+          <th>hostFqdn</th>
+          <th>severity</th>
+          <th>confidenceLabel</th>
+          <th>rcode</th>
+          <th>error_kind</th>
+          <th>summary_message</th>
+          <th>snapshotId</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for sample in group.samples %}
+        <tr>
+          <td>{{ sample.hostFqdn }}</td>
+          <td>{{ sample.severity|default:"--" }}</td>
+          <td>{{ sample.confidenceLabel|default:"--" }}</td>
+          <td>{{ sample.rcode|default:"--" }}</td>
+          <td>{{ sample.error_kind|default:"--" }}</td>
+          <td>{{ sample.summary_message }}</td>
+          <td>{{ sample.snapshotId|default:"--" }}</td>
+        </tr>
+        {% empty %}
+        <tr><td colspan="7">--</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endfor %}
+  {% else %}
+  <div class="empty">未发现异常主机。</div>
+  {% endif %}
+
+  <div class="page-break"></div>
+  <h2>附录 A：全部异常主机明细</h2>
+  {% if hasSuspicious %}
+  <table>
+    <thead>
+      <tr>
+        <th>hostFqdn</th>
+        <th>riskTypes</th>
+        <th>severity</th>
+        <th>confidenceLabel</th>
+        <th>rcode</th>
+        <th>error_kind</th>
+        <th>summary_message</th>
+        <th>snapshotId</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in suspiciousDetails %}
+      <tr>
+        <td>{{ row.hostFqdn }}</td>
+        <td>{{ row.riskTypes|join:", " }}</td>
+        <td>{{ row.severity|default:"--" }}</td>
+        <td>{{ row.confidenceLabel|default:"--" }}</td>
+        <td>{{ row.rcode|default:"--" }}</td>
+        <td>{{ row.error_kind|default:"--" }}</td>
+        <td>{{ row.summary_message }}</td>
+        <td>{{ row.snapshotId|default:"--" }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <div class="empty">未发现异常主机。</div>
+  {% endif %}
+
+  {% if hasErrors %}
+  <div class="page-break"></div>
+  <h2>附录 B：错误主机明细</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>hostFqdn</th>
+        <th>rcode</th>
+        <th>error_kind</th>
+        <th>summary_message</th>
+        <th>snapshotId</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in errorDetails %}
+      <tr>
+        <td>{{ row.hostFqdn }}</td>
+        <td>{{ row.rcode|default:"--" }}</td>
+        <td>{{ row.error_kind|default:"--" }}</td>
+        <td>{{ row.summary_message }}</td>
+        <td>{{ row.snapshotId|default:"--" }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</body>
+</html>

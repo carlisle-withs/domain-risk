@@ -1,0 +1,157 @@
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: drf-admin-mysql
+    restart: unless-stopped
+    command:
+      - --default-authentication-plugin=mysql_native_password
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_general_ci
+      - --max_allowed_packet=512M
+      - --innodb_buffer_pool_size=1G
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${DB_NAME}
+      MYSQL_USER: ${DB_USER}
+      MYSQL_PASSWORD: ${DB_PASSWORD}
+    ports:
+      - "${MYSQL_PORT_FORWARD:-3306}:3306"
+    volumes:
+      - ./volumes/mysql:/var/lib/mysql
+      - ./db/init:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  redis:
+    image: redis:7-alpine
+    container_name: drf-admin-redis
+    restart: unless-stopped
+    command: ["sh", "-c", "redis-server --requirepass \"$${REDIS_PASSWORD}\" --appendonly yes"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PWD}
+    ports:
+      - "${REDIS_PORT_FORWARD:-6379}:6379"
+    volumes:
+      - ./volumes/redis:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$${REDIS_PASSWORD}\" ping | grep PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  backend:
+    build:
+      context: ..
+      dockerfile: migration_bundle/docker/backend/Dockerfile
+    container_name: drf-admin-backend
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - .env
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    volumes:
+      - ./volumes/media:/app/drf_admin/media
+      - ./volumes/static:/app/staticfiles
+
+  celery-worker:
+    build:
+      context: ..
+      dockerfile: migration_bundle/docker/backend/Dockerfile
+    container_name: drf-admin-celery-worker
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - .env
+    command: ["/app/migration_bundle/docker/scripts/run_celery_worker.sh"]
+
+  celery-beat:
+    build:
+      context: ..
+      dockerfile: migration_bundle/docker/backend/Dockerfile
+    container_name: drf-admin-celery-beat
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - .env
+    command: ["/app/migration_bundle/docker/scripts/run_celery_beat.sh"]
+
+  frontend:
+    image: node:20-alpine
+    container_name: drf-admin-frontend
+    restart: unless-stopped
+    working_dir: /app/frontend
+    depends_on:
+      - backend
+    env_file:
+      - .env
+    command: >
+      sh -lc "npm ci && npm run build &&
+      node /app/deploy/remote/serve_frontend_node.mjs
+      --root /app/frontend/dist
+      --host 0.0.0.0
+      --port 5173
+      --api-proxy http://backend:8000"
+    ports:
+      - "${FRONTEND_PORT:-5173}:5173"
+    volumes:
+      - ..:/app
+
+  emqx:
+    image: emqx/emqx:5.7.0
+    container_name: drf-admin-emqx
+    restart: unless-stopped
+    ports:
+      - "1883:1883"
+      - "8083:8083"
+      - "8084:8084"
+      - "8883:8883"
+      - "18083:18083"
+
+  mqtt-bridge:
+    build:
+      context: ..
+      dockerfile: deploy/mqtt-probe/Dockerfile.bridge
+    container_name: drf-admin-mqtt-bridge
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      emqx:
+        condition: service_started
+    env_file:
+      - .env.mqtt_bridge
+    command: ["python", "manage.py", "mqtt_bridge"]
+
+  probe-agent:
+    build:
+      context: ..
+      dockerfile: probe-agent/Dockerfile
+    container_name: drf-admin-probe-agent
+    restart: unless-stopped
+    depends_on:
+      - backend
+      - emqx
+    env_file:
+      - .env.probe_agent
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    cap_add:
+      - NET_RAW
+
+volumes: {}

@@ -1,0 +1,11 @@
+$TTL 300
+@ IN SOA ns1.deleted-0003.test. admin.deleted-0003.test. (
+  2611301057 ; Serial
+  300 ; Refresh
+  120 ; Retry
+  86400 ; Expire
+  60 ) ; Minimum
+@ IN NS ns1.deleted-0003.test.
+ns1 IN A 203.0.113.100
+@ IN A 203.0.113.100
+www IN A 1.1.1.1

@@ -1,0 +1,687 @@
+:root {
+  color-scheme: light;
+  --bg: #f7f4ef;
+  --panel: #ffffff;
+  --line: #e8ddd0;
+  --text: #24313d;
+  --muted: #7f8b96;
+  --brand: #f5a623;
+  --brand-soft: #fff3dd;
+  --danger: #d95c4f;
+  --success: #2a9d6f;
+  --shadow: 0 18px 40px rgba(36, 49, 61, 0.08);
+  font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background:
+    radial-gradient(circle at top left, rgba(245, 166, 35, 0.18), transparent 24%),
+    linear-gradient(180deg, #fbf8f3 0%, #f4efe8 100%);
+  color: var(--text);
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.page-shell {
+  min-height: 100vh;
+}
+
+.app-frame {
+  min-height: 100vh;
+}
+
+.app-frame.with-sidebar {
+  --sidebar-width: 244px;
+}
+
+.app-main {
+  min-width: 0;
+}
+
+.app-frame.with-sidebar .app-main {
+  margin-left: var(--sidebar-width);
+}
+
+.app-sidebar {
+  position: fixed;
+  inset: 0 auto 0 0;
+  z-index: 1000;
+  width: var(--sidebar-width);
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 18px 14px;
+  overflow-y: auto;
+  border-right: 1px solid #dce4ec;
+  background: rgba(255, 255, 255, 0.94);
+  box-shadow: 10px 0 28px rgba(37, 56, 79, 0.08);
+  backdrop-filter: blur(12px);
+}
+
+.sidebar-brand {
+  display: grid;
+  gap: 4px;
+  padding: 10px 10px 14px;
+  border-bottom: 1px solid #edf2f7;
+}
+
+.sidebar-brand strong {
+  color: #263747;
+  font-size: 18px;
+}
+
+.sidebar-brand span {
+  color: #718195;
+  font-size: 12px;
+  letter-spacing: 0;
+}
+
+.sidebar-nav {
+  display: grid;
+  gap: 18px;
+}
+
+.sidebar-group {
+  display: grid;
+  gap: 6px;
+}
+
+.sidebar-group-title {
+  padding: 0 10px 4px;
+  color: #8b99a8;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.sidebar-link {
+  width: 100%;
+  min-height: 38px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #526477;
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.2;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sidebar-link:hover {
+  background: #f2f7fc;
+  color: #2f80ed;
+}
+
+.sidebar-link.active {
+  background: #e8f3ff;
+  color: #236fc8;
+  font-weight: 700;
+}
+
+.sidebar-icon {
+  width: 17px;
+  height: 17px;
+  flex: 0 0 auto;
+}
+
+.app-frame.with-sidebar .top-nav {
+  display: none !important;
+}
+
+.app-frame.with-sidebar .page-shell {
+  min-width: 0;
+}
+
+.app-frame.with-sidebar .hero,
+.app-frame.with-sidebar .content-wrap,
+.app-frame.with-sidebar .dns-threat-hero,
+.app-frame.with-sidebar .dns-lab-page,
+.app-frame.with-sidebar .case-hero,
+.app-frame.with-sidebar .case-toolbar,
+.app-frame.with-sidebar .analysis-flow-panel,
+.app-frame.with-sidebar .demo-stage-panel,
+.app-frame.with-sidebar .case-preview-grid,
+.app-frame.with-sidebar .case-result-banner,
+.app-frame.with-sidebar .judgement-panel,
+.app-frame.with-sidebar .case-grid,
+.app-frame.with-sidebar .evidence-panel,
+.app-frame.with-sidebar .history-panel,
+.app-frame.with-sidebar .dns-set-page {
+  max-width: min(1440px, calc(100vw - var(--sidebar-width) - 64px));
+}
+
+.app-frame.with-sidebar .dns-threat-hero,
+.app-frame.with-sidebar .case-hero,
+.app-frame.with-sidebar .case-toolbar,
+.app-frame.with-sidebar .analysis-flow-panel,
+.app-frame.with-sidebar .demo-stage-panel,
+.app-frame.with-sidebar .case-preview-grid,
+.app-frame.with-sidebar .case-result-banner,
+.app-frame.with-sidebar .judgement-panel,
+.app-frame.with-sidebar .case-grid,
+.app-frame.with-sidebar .evidence-panel,
+.app-frame.with-sidebar .history-panel,
+.app-frame.with-sidebar .dns-set-page {
+  width: min(calc(100vw - var(--sidebar-width) - 64px), 1440px) !important;
+}
+
+.top-nav {
+  display: flex;
+  gap: 32px;
+  padding: 20px 56px 0;
+  font-size: 18px;
+  color: #9ca8b1;
+}
+
+.top-nav .active {
+  color: var(--brand);
+}
+
+.hero {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 90px 32px 36px;
+  text-align: center;
+}
+
+.hero h1 {
+  margin: 0 0 18px;
+  font-size: 56px;
+  font-weight: 300;
+  letter-spacing: 4px;
+  color: #8794a0;
+}
+
+.hero .subtitle {
+  margin: 0 0 20px;
+  font-size: 24px;
+  color: var(--brand);
+}
+
+.hero .desc {
+  margin: 0;
+  font-size: 18px;
+  color: #b8c0c8;
+}
+
+.content-wrap {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 24px 32px 64px;
+}
+
+.panel-card {
+  background: rgba(255, 255, 255, 0.86);
+  border: 1px solid rgba(232, 221, 208, 0.8);
+  border-radius: 22px;
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(10px);
+}
+
+.section-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 20px;
+}
+
+.section-title h2 {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 600;
+}
+
+.section-title .meta {
+  font-size: 14px;
+  color: var(--muted);
+}
+
+.grid-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 16px;
+}
+
+.stat-card {
+  padding: 18px;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: linear-gradient(180deg, #fff 0%, #fff7eb 100%);
+}
+
+.stat-card .label {
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.stat-card .value {
+  margin-top: 10px;
+  font-size: 28px;
+  font-weight: 700;
+}
+
+.chart-box {
+  height: 320px;
+  width: 100%;
+}
+
+.empty-block {
+  padding: 48px 24px;
+  text-align: center;
+  color: var(--muted);
+}
+
+.toolbar {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.dns-lab-page {
+  display: grid;
+  gap: 24px;
+}
+
+.dns-lab-overview {
+  padding: 28px;
+}
+
+.dns-lab-meta-strip {
+  display: flex;
+  gap: 20px;
+  flex-wrap: wrap;
+  margin-top: 18px;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.dns-lab-grid {
+  display: grid;
+  grid-template-columns: 1.2fr 0.8fr;
+  gap: 24px;
+}
+
+.dns-lab-scenarios,
+.dns-lab-query,
+.dns-lab-events,
+.dns-lab-runtime {
+  padding: 28px;
+}
+
+.dns-lab-scenario-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 16px;
+}
+
+.dns-lab-scenario-card {
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  padding: 18px;
+  background: linear-gradient(180deg, #fff, #fff8ef);
+  display: grid;
+  gap: 14px;
+}
+
+.dns-lab-scenario-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.dns-lab-scenario-head h3 {
+  margin: 0 0 8px;
+  font-size: 20px;
+}
+
+.dns-lab-scenario-head p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.dns-lab-scenario-body {
+  display: grid;
+  gap: 8px;
+  font-size: 14px;
+  color: #53606c;
+}
+
+.dns-lab-scenario-actions {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.dns-lab-query-form {
+  display: grid;
+  gap: 14px;
+}
+
+.dns-lab-query-row {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px;
+}
+
+.dns-lab-query-row.switches {
+  grid-template-columns: repeat(2, max-content);
+}
+
+.dns-lab-query-result {
+  margin-top: 24px;
+  display: grid;
+  gap: 18px;
+}
+
+.dns-lab-sections {
+  display: grid;
+  gap: 14px;
+}
+
+.dns-lab-section {
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 16px;
+  background: #fff;
+}
+
+.dns-lab-section h3 {
+  margin: 0 0 10px;
+  font-size: 16px;
+}
+
+.dns-lab-section pre,
+.dns-lab-error-box pre {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 13px;
+  color: #31404d;
+}
+
+.dns-lab-list {
+  display: grid;
+  gap: 12px;
+}
+
+.dns-lab-list-item {
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: #fff;
+}
+
+.dns-lab-list-title {
+  font-weight: 600;
+}
+
+.dns-lab-list-meta {
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.dns-lab-error-box {
+  margin-top: 20px;
+  padding: 16px;
+  border: 1px solid rgba(217, 92, 79, 0.2);
+  border-radius: 16px;
+  background: rgba(217, 92, 79, 0.06);
+}
+
+.dns-lab-error-box h3 {
+  margin: 0 0 10px;
+  font-size: 16px;
+}
+
+@media (max-width: 768px) {
+  .app-frame.with-sidebar .app-main {
+    margin-left: 0;
+    padding-top: 70px;
+    min-height: calc(100vh - 70px);
+  }
+
+  .app-sidebar {
+    inset: 0 0 auto 0;
+    width: 100%;
+    height: 70px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 12px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    border-right: 0;
+    border-bottom: 1px solid #dce4ec;
+    box-shadow: 0 8px 22px rgba(37, 56, 79, 0.08);
+  }
+
+  .sidebar-brand {
+    flex: 0 0 128px;
+    padding: 0 10px 0 0;
+    border-right: 1px solid #edf2f7;
+    border-bottom: 0;
+  }
+
+  .sidebar-brand strong {
+    font-size: 14px;
+  }
+
+  .sidebar-brand span {
+    font-size: 11px;
+  }
+
+  .sidebar-nav {
+    display: flex;
+    gap: 10px;
+  }
+
+  .sidebar-group {
+    display: flex;
+    gap: 6px;
+  }
+
+  .sidebar-group-title {
+    display: none;
+  }
+
+  .sidebar-link {
+    width: auto;
+    min-width: max-content;
+    min-height: 38px;
+    padding: 8px 10px;
+    white-space: nowrap;
+  }
+
+  .app-frame.with-sidebar .hero,
+  .app-frame.with-sidebar .content-wrap,
+  .app-frame.with-sidebar .dns-threat-hero,
+  .app-frame.with-sidebar .dns-lab-page,
+  .app-frame.with-sidebar .case-hero,
+  .app-frame.with-sidebar .case-toolbar,
+  .app-frame.with-sidebar .analysis-flow-panel,
+  .app-frame.with-sidebar .demo-stage-panel,
+  .app-frame.with-sidebar .case-preview-grid,
+  .app-frame.with-sidebar .case-result-banner,
+  .app-frame.with-sidebar .judgement-panel,
+  .app-frame.with-sidebar .case-grid,
+  .app-frame.with-sidebar .evidence-panel,
+  .app-frame.with-sidebar .history-panel,
+  .app-frame.with-sidebar .dns-set-page {
+    width: min(calc(100vw - 28px), 100%) !important;
+    max-width: min(calc(100vw - 28px), 100%) !important;
+  }
+
+  .top-nav {
+    padding: 16px 20px 0;
+    gap: 16px;
+    font-size: 16px;
+    flex-wrap: wrap;
+  }
+
+  .hero {
+    padding: 56px 20px 24px;
+  }
+
+  .hero h1 {
+    font-size: 34px;
+    letter-spacing: 2px;
+  }
+
+  .hero .subtitle {
+    font-size: 18px;
+  }
+
+  .content-wrap {
+    padding: 16px 20px 48px;
+  }
+
+  .dns-lab-grid,
+  .dns-lab-query-row {
+    grid-template-columns: 1fr;
+  }
+
+  .dns-lab-overview,
+  .dns-lab-scenarios,
+  .dns-lab-query,
+  .dns-lab-events,
+  .dns-lab-runtime {
+    padding: 20px;
+  }
+}
+
+.dns-set-shell {
+  overflow-x: hidden;
+}
+
+.dns-set-shell .content-wrap.dns-set-page {
+  width: min(calc(100vw - 64px), 1440px) !important;
+  max-width: 1440px !important;
+  min-width: 0 !important;
+  padding-left: 0 !important;
+  padding-right: 0 !important;
+}
+
+.dns-set-shell .panel-card,
+.dns-set-shell .dns-set-grid,
+.dns-set-shell .dns-set-filter-grid,
+.dns-set-shell .dns-set-kpis {
+  min-width: 0 !important;
+  max-width: 100% !important;
+}
+
+.dns-set-shell .dns-set-filter-grid {
+  display: grid !important;
+  grid-template-columns: repeat(12, minmax(0, 1fr)) !important;
+  gap: 12px;
+  align-items: center;
+  width: 100% !important;
+}
+
+.dns-set-shell .dns-set-filter-grid > * {
+  min-width: 0 !important;
+  max-width: 100% !important;
+}
+
+.dns-set-shell .dns-set-kpis {
+  display: grid !important;
+  grid-template-columns: repeat(8, minmax(0, 1fr)) !important;
+  gap: 12px;
+  width: 100% !important;
+}
+
+.dns-set-shell .filter-short {
+  grid-column: span 2 !important;
+}
+
+.dns-set-shell .filter-range {
+  grid-column: span 4 !important;
+}
+
+.dns-set-shell .source-segment {
+  grid-column: span 4 !important;
+}
+
+.dns-set-shell .filter-job {
+  grid-column: span 3 !important;
+}
+
+.dns-set-shell .filter-sets,
+.dns-set-shell .operation-segment {
+  grid-column: span 4 !important;
+}
+
+.dns-set-shell .analyze-button {
+  grid-column: span 1 !important;
+  width: 100% !important;
+}
+
+@media (max-width: 1180px) {
+  .dns-set-shell .content-wrap.dns-set-page {
+    width: min(calc(100vw - 40px), 1040px) !important;
+  }
+
+  .dns-set-shell .dns-set-filter-grid {
+    grid-template-columns: repeat(6, minmax(0, 1fr)) !important;
+  }
+
+  .dns-set-shell .filter-short {
+    grid-column: span 2 !important;
+  }
+
+  .dns-set-shell .filter-range,
+  .dns-set-shell .filter-job,
+  .dns-set-shell .filter-sets,
+  .dns-set-shell .source-segment,
+  .dns-set-shell .operation-segment,
+  .dns-set-shell .analyze-button {
+    grid-column: span 3 !important;
+  }
+
+  .dns-set-shell .dns-set-kpis {
+    grid-template-columns: repeat(4, minmax(0, 1fr)) !important;
+  }
+}
+
+@media (max-width: 720px) {
+  .dns-set-shell .content-wrap.dns-set-page {
+    width: min(calc(100vw - 28px), 100%) !important;
+  }
+
+  .dns-set-shell .dns-set-filter-grid {
+    grid-template-columns: 1fr !important;
+  }
+
+  .dns-set-shell .filter-short,
+  .dns-set-shell .filter-range,
+  .dns-set-shell .filter-job,
+  .dns-set-shell .filter-sets,
+  .dns-set-shell .source-segment,
+  .dns-set-shell .operation-segment,
+  .dns-set-shell .analyze-button {
+    grid-column: 1 !important;
+    min-width: 0;
+    width: 100%;
+  }
+
+  .dns-set-shell .dns-set-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  }
+}

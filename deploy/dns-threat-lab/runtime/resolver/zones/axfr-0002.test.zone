@@ -1,0 +1,14 @@
+$TTL 300
+@ IN SOA ns1.axfr-0002.test. admin.axfr-0002.test. (
+  2611301057 ; Serial
+  300 ; Refresh
+  120 ; Retry
+  86400 ; Expire
+  60 ) ; Minimum
+@ IN NS ns1.axfr-0002.test.
+ns1 IN A 203.0.113.100
+@ IN A 203.0.113.100
+www IN A 203.0.113.100
+mail IN A 203.0.113.10
+vpn IN A 10.0.0.5
+txt IN TXT "dns-lab-secret"

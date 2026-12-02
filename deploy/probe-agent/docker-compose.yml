@@ -1,0 +1,21 @@
+services:
+  probe-agent:
+    container_name: probe-agent
+    build:
+      context: ../..
+      dockerfile: probe-agent/Dockerfile
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      # celery 连接配置（keepalive/超时）放在镜像外：改这项配置不必重建 6GB 的镜像。镜像内其余代码不变
+      - ../../probe-agent/probe_agent/celery_app.py:/app/probe-agent/probe_agent/celery_app.py:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    cap_add:
+      - NET_RAW
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

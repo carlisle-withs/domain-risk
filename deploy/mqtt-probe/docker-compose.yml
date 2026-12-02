@@ -1,0 +1,42 @@
+services:
+  emqx:
+    image: emqx/emqx:5.7.0
+    restart: unless-stopped
+    ports:
+      - "1883:1883"
+      - "8083:8083"
+      - "8084:8084"
+      - "8883:8883"
+      - "18083:18083"
+    environment:
+      EMQX_NAME: emqx
+      EMQX_HOST: 127.0.0.1
+
+  mqtt-bridge:
+    build:
+      context: ../..
+      dockerfile: deploy/mqtt-probe/Dockerfile.bridge
+    restart: unless-stopped
+    working_dir: /app
+    command: python manage.py mqtt_bridge
+    env_file:
+      - .env
+    depends_on:
+      - emqx
+
+  probe-agent:
+    build:
+      context: ../..
+      dockerfile: probe-agent/Dockerfile
+    env_file:
+      - ../probe-agent/.env
+    environment:
+      PROBE_AGENT_CODE: ${PROBE_AGENT_CODE:-demo-agent-001}
+      PROBE_AGENT_REGION: ${PROBE_AGENT_REGION:-global}
+      PROBE_CONTROLLER_REGISTER_URL: ${PROBE_CONTROLLER_REGISTER_URL:-http://host.docker.internal:8000/api/probe-agents/register}
+      PROBE_REGISTER_TOKEN: ${PROBE_REGISTER_TOKEN:-change-me}
+      PROBE_VERIFY_TLS: "${PROBE_VERIFY_TLS:-false}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - emqx

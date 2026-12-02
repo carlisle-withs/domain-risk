@@ -1,0 +1,71 @@
+from django.conf import settings
+from django.conf.urls.static import static
+from django.contrib import admin
+from django.http import HttpResponseRedirect
+from django.urls import path, include, re_path
+from django.views.decorators.clickjacking import xframe_options_exempt
+from django.views.static import serve
+from drf_yasg import openapi
+from drf_yasg.views import get_schema_view
+from rest_framework import permissions
+from netprobe.views import ProbeAgentRegisterAPIView
+from dnslab.urls import case_urlpatterns as dns_threat_case_urlpatterns
+
+# swagger API文档配置 https://github.com/axnsan12/drf-yasg
+schema_view = get_schema_view(
+    openapi.Info(
+        title="DRF Admin API",
+        default_version='v1.0.0',
+        description="Test Description",
+    ),
+    public=True,
+    permission_classes=(permissions.AllowAny,),
+)
+
+base_api = settings.BASE_API
+
+STATIC_ROOT = settings.STATIC_ROOT
+
+
+def redirect_frontend(request, path=""):
+    host = (request.get_host() or "127.0.0.1").split(":")[0]
+    return HttpResponseRedirect("http://%s:5173%s" % (host, request.get_full_path()))
+
+
+urlpatterns = [
+    # admin管理页面
+    # path('admin/', admin.site.urls),
+
+    # 项目模块
+    path(f'{base_api}oauth/', include('oauth.urls')),  # 用户鉴权模块
+    # path(f'{base_api}system/', include('system.urls')),  # 系统管理模块
+    # path(f'{base_api}monitor/', include('monitor.urls')),  # 系统监控模块
+    # path(f'{base_api}cmdb/', include('cmdb.urls')),  # 资产管理模块
+    # path(f'{base_api}information/', include('information.urls')),  # 个人中心模块
+    path(f'{base_api}domaininfo/', include('domaininfo.urls')),
+    path(f'{base_api}sql/', include('showsql.urls')),
+    path(f'{base_api}card_task/', include('card_task.urls')),
+    path(f'{base_api}netprobe/dns-trust/', include('dnsrisk.urls')),
+    path(f'{base_api}netprobe/', include('netprobe.urls')),
+    path(f'{base_api}dns-lab/', include('dnslab.urls')),
+    path(f'{base_api}dns_threat/', include((dns_threat_case_urlpatterns, 'dns_threat_case'))),
+    path('dns_threat/', include((dns_threat_case_urlpatterns, 'dns_threat_case_public_prefix'))),
+    path(f'{base_api}probe-agents/register', ProbeAgentRegisterAPIView.as_view()),
+    # swagger(API文档)
+    re_path(rf'^{base_api}swagger(?P<format>\.json|\.yaml)$',
+            xframe_options_exempt(schema_view.without_ui(cache_timeout=0)), name='schema-json'),
+    path(f'{base_api}swagger/',
+         xframe_options_exempt(schema_view.with_ui('swagger', cache_timeout=0)), name='schema-swagger-ui'),
+    path(f'{base_api}redoc/',
+         xframe_options_exempt(schema_view.with_ui('redoc', cache_timeout=0)), name='schema-redoc'),
+]
+
+# Media files
+urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
+
+# Static files - serve directly from STATIC_ROOT
+urlpatterns += [
+    re_path(r'^static/(?P<path>.*)$', serve, {'document_root': STATIC_ROOT}),
+    re_path(r'^assets/(?P<path>.*)$', redirect_frontend),
+    re_path(r'^(?:network-probe(?:/.*)?|login)?$', redirect_frontend),
+]

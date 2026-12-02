@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>{{ title }}</title>
+  <style>
+    @page { size: A4; margin: 16mm 12mm; }
+    body {
+      font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+      color: #1f2d3d;
+      font-size: 12px;
+      line-height: 1.5;
+      margin: 0;
+    }
+    h1, h2, h3 { margin: 0 0 8px; }
+    h1 { font-size: 22px; color: #0f3a66; }
+    h2 { font-size: 16px; color: #164b7b; margin-top: 18px; }
+    h3 { font-size: 14px; color: #205a8f; margin-top: 12px; }
+    .muted { color: #5f7285; }
+    .cover {
+      border: 1px solid #d9e5f0;
+      border-radius: 10px;
+      padding: 18px;
+      background: linear-gradient(180deg, #f8fcff 0%, #ffffff 100%);
+    }
+    .meta-grid, table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 8px;
+    }
+    .meta-grid td, th, td {
+      border: 1px solid #dfe8f2;
+      padding: 6px 8px;
+      vertical-align: top;
+      word-break: break-word;
+    }
+    th {
+      background: #f2f7fc;
+      font-weight: 600;
+      text-align: left;
+    }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 8px;
+      margin-top: 12px;
+    }
+    .kpi {
+      border: 1px solid #d9e5f0;
+      border-radius: 8px;
+      padding: 8px;
+      background: #fbfdff;
+    }
+    .label { color: #5f7285; font-size: 11px; }
+    .value { font-size: 16px; font-weight: 700; margin-top: 3px; }
+    .status-pill {
+      display: inline-block;
+      border-radius: 999px;
+      padding: 1px 8px;
+      background: #eef5fb;
+      border: 1px solid #c8d8e7;
+      color: #31597d;
+      font-size: 11px;
+    }
+    .page-break { page-break-before: always; }
+  </style>
+</head>
+<body>
+  <div class="cover">
+    <h1>{{ title }}</h1>
+    <div class="muted">面向录屏演示的动态 DNS 风险时间线报告</div>
+    <table class="meta-grid">
+      <tr>
+        <td><strong>演示编号</strong><br>#{{ run.id }}</td>
+        <td><strong>运行状态</strong><br>{{ run.status }}</td>
+        <td><strong>随机种子</strong><br>{{ run.seed }}</td>
+      </tr>
+      <tr>
+        <td><strong>开始时间</strong><br>{{ run.startedAt|default:"--" }}</td>
+        <td><strong>风险窗口</strong><br>{{ run.windowStartAt|default:"--" }} ~ {{ run.windowEndAt|default:"--" }}</td>
+        <td><strong>生成时间</strong><br>{{ generatedAt|date:"Y-m-d H:i:s" }}</td>
+      </tr>
+    </table>
+  </div>
+
+  <h2>演示摘要</h2>
+  <div class="kpi-grid">
+    <div class="kpi"><div class="label">主机总数</div><div class="value">{{ summary.totalHosts }}</div></div>
+    <div class="kpi"><div class="label">正常主机</div><div class="value">{{ summary.normalHosts }}</div></div>
+    <div class="kpi"><div class="label">每类异常</div><div class="value">{{ summary.abnormalHostsPerRisk }}</div></div>
+    <div class="kpi"><div class="label">已发现风险</div><div class="value">{{ summary.detectedRiskCount }}</div></div>
+    <div class="kpi"><div class="label">待发现风险</div><div class="value">{{ summary.pendingRiskCount }}</div></div>
+  </div>
+
+  <h2>风险时间线</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>风险类型</th>
+        <th>计划时间</th>
+        <th>构建时间</th>
+        <th>首次检测时间</th>
+        <th>首次发现耗时</th>
+        <th>首个命中主机</th>
+        <th>任务</th>
+        <th>状态</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in riskRows %}
+      <tr>
+        <td>{{ row.label }} ({{ row.riskType }})</td>
+        <td>{{ row.plannedAt|default:"--" }}</td>
+        <td>{{ row.constructedAt|default:"--" }}</td>
+        <td>{{ row.firstDetectedAt|default:"--" }}</td>
+        <td>{% if row.detectionLagSeconds != None %}{{ row.detectionLagSeconds }}s{% else %}--{% endif %}</td>
+        <td>{{ row.firstDetectedHost|default:"--" }}</td>
+        <td>{% if row.firstDetectedJobId %}#{{ row.firstDetectedJobId }}{% else %}--{% endif %}</td>
+        <td><span class="status-pill">{{ row.status }}</span></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <h2>演示事件流</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>序号</th>
+        <th>风险类型</th>
+        <th>计划时间</th>
+        <th>实际时间</th>
+        <th>目标主机</th>
+        <th>状态</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for item in eventTimeline %}
+      <tr>
+        <td>{{ item.sequenceNo }}</td>
+        <td>{{ item.label }} ({{ item.riskType }})</td>
+        <td>{{ item.plannedAt|default:"--" }}</td>
+        <td>{{ item.firedAt|default:"--" }}</td>
+        <td>{{ item.hostFqdns|join:", " }}</td>
+        <td>{{ item.status }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <div class="page-break"></div>
+  <h2>动态检测结果</h2>
+  {% for row in riskRows %}
+  <h3>{{ row.label }} ({{ row.riskType }})</h3>
+  <table>
+    <thead>
+      <tr>
+        <th>主机</th>
+        <th>状态</th>
+        <th>构建时间</th>
+        <th>首次检测时间</th>
+        <th>任务</th>
+        <th>快照</th>
+        <th>摘要</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for item in row.hostDetails %}
+      <tr>
+        <td>{{ item.fqdn }}</td>
+        <td>{{ item.status }}</td>
+        <td>{{ item.constructedAt|default:"--" }}</td>
+        <td>{{ item.firstDetectedAt|default:"--" }}</td>
+        <td>{% if item.firstDetectedJobId %}#{{ item.firstDetectedJobId }}{% else %}--{% endif %}</td>
+        <td>{{ item.snapshotId|default:"--" }}</td>
+        <td>{{ item.summary|default:"--" }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endfor %}
+
+  {% if latestJob %}
+  <h2>最终汇总</h2>
+  <table>
+    <tbody>
+      <tr>
+        <th>最新监控任务</th>
+        <td>#{{ latestJob.id }} / {{ latestJob.status }}</td>
+        <th>已处理主机</th>
+        <td>{{ latestJob.processedHosts }}</td>
+      </tr>
+      <tr>
+        <th>正常主机</th>
+        <td>{{ latestJob.successHosts }}</td>
+        <th>异常主机</th>
+        <td>{{ latestJob.suspiciousHosts }}</td>
+      </tr>
+      <tr>
+        <th>错误主机</th>
+        <td>{{ latestJob.errorHosts }}</td>
+        <th>摘要</th>
+        <td>{{ latestJob.summary }}</td>
+      </tr>
+    </tbody>
+  </table>
+  {% endif %}
+</body>
+</html>
