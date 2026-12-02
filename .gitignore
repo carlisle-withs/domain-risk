@@ -55,3 +55,6 @@ tmp_*
 
 # ---- 内部文档不入库（接口文档、报告、使用说明等留在服务器上）----
 /docs/
+
+# manage.py collectstatic 的输出目录（STATIC_ROOT 在仓库根目录）
+/staticfiles/
