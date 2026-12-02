@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="775" height="256" viewBox="36 0 775 256">
+<defs>
+  <linearGradient id="drlogoshield" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0" stop-color="#3d93f3"/><stop offset="0.55" stop-color="#2f80ed"/><stop offset="1" stop-color="#1757bd"/>
+  </linearGradient>
+  <linearGradient id="drlogogloss" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0" stop-color="#fff" stop-opacity="0.26"/><stop offset="0.5" stop-color="#fff" stop-opacity="0"/>
+  </linearGradient>
+  <linearGradient id="drlogosweep" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0" stop-color="#fff" stop-opacity="0.62"/><stop offset="1" stop-color="#fff" stop-opacity="0.04"/>
+  </linearGradient>
+  <linearGradient id="drlogorisk" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0" stop-color="#f7a531"/><stop offset="1" stop-color="#d94f45"/>
+  </linearGradient>
+  <clipPath id="drlogoglobe"><circle cx="128" cy="120" r="58"/></clipPath>
+</defs>
+<g transform="translate(24 24) scale(0.8125)"><g>
+  <path d="M70 30H186Q212 30 212 56V128C212 150 168 214 128 236C88 214 44 150 44 128V56Q44 30 70 30Z" fill="url(#drlogoshield)"/>
+  <path d="M70 30H186Q212 30 212 56V128C212 150 168 214 128 236C88 214 44 150 44 128V56Q44 30 70 30Z" fill="url(#drlogogloss)"/>
+  <g clip-path="url(#drlogoglobe)"><path d="M128 120L128 62A58 58 0 0 1 186 120Z" fill="url(#drlogosweep)"/></g>
+  <ellipse cx="128" cy="120" rx="26" ry="58" fill="none" stroke="#fff" stroke-width="6"/>
+  <line x1="77" y1="92" x2="179" y2="92" stroke="#fff" stroke-width="4.5" stroke-opacity="0.7"/>
+  <line x1="77" y1="148" x2="179" y2="148" stroke="#fff" stroke-width="4.5" stroke-opacity="0.7"/>
+  <line x1="70" y1="120" x2="186" y2="120" stroke="#fff" stroke-width="6"/>
+  <circle cx="128" cy="120" r="58" fill="none" stroke="#fff" stroke-width="8"/>
+  <line x1="128" y1="120" x2="128" y2="62" stroke="#fff" stroke-opacity="0.95" stroke-width="3.5"/>
+  <circle cx="169" cy="79" r="22" fill="none" stroke="#d94f45" stroke-opacity="0.6" stroke-width="3"/>
+  <circle cx="169" cy="79" r="14" fill="#fff"/>
+  <circle cx="169" cy="79" r="9.5" fill="url(#drlogorisk)"/>
+</g></g>
+<text id="wm" x="252" y="136" font-family="Lato, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="104" font-weight="800" letter-spacing="-2" fill="#1f2d3d">domain<tspan fill="#2f80ed">-risk</tspan></text>
+<text id="sub" x="256" y="194" font-family="'Source Han Sans SC','Noto Sans CJK SC','PingFang SC','Microsoft YaHei','WenQuanYi Zen Hei',sans-serif" font-size="27" font-weight="500" letter-spacing="2.2" fill="#5a6b7c">域名资源所有权风险态势感知系统</text>
+</svg>
