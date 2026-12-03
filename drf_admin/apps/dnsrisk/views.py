@@ -543,16 +543,17 @@ class IntelVerdictListAPIView(BaseIntelOpenAPIView):
 
     def get(self, request):
         params = request.query_params
-        updated_since_raw = params.get("updated_since", "")
+        updated_since_raw = params.get("updated_since", params.get("updatedSince", ""))
         updated_since = parse_updated_since(updated_since_raw)
         if updated_since_raw and updated_since is None:
             raise ValidationError("updated_since 需为 ISO8601 时间, 如 2026-09-01T00:00:00")
         try:
+            # 第三方平台传的是驼峰写法（riskType），两种写法都要认
             filters = normalize_intel_filters(
                 {
                     "updated_since": updated_since.isoformat() if updated_since else "",
                     "environment": params.get("environment", params.get("env", "")),
-                    "risk_type": params.get("risk_type", ""),
+                    "risk_type": params.get("risk_type", params.get("riskType", "")),
                     "status": params.get("status", ""),
                     "severity": params.get("severity", ""),
                     "keyword": params.get("keyword", ""),

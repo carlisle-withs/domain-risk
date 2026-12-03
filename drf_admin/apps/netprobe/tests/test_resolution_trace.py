@@ -2,7 +2,7 @@ from unittest import mock
 
 from django.test import SimpleTestCase
 
-from netprobe.services.executors import trace_resolution_path
+from netprobe.services.executors import ipv6_route_available, trace_resolution_path
 
 NOERROR_FLAGS = {"aa": False, "ra": False, "ad": False, "cd": False, "rd": False, "edns": True}
 AUTH_FLAGS = dict(NOERROR_FLAGS, aa=True)
@@ -34,6 +34,7 @@ ROOT_TIMEOUT_IP = "198.41.0.4"
 ROOT_OK_IP = "199.9.14.201"
 TLD_IP = "192.5.6.30"
 AUTH_IP = "192.0.2.53"
+IPV6_ROOT = "2001:503:ba3e::2:30"
 ROOT_REFERRAL = _step(
     "NOERROR",
     authority=["com. 172800 IN NS a.gtld-servers.net."],
@@ -46,12 +47,15 @@ TLD_REFERRAL = _step(
 )
 
 
-def _trace(responses, roots, query_name="www.example.com"):
+def _trace(responses, roots, query_name="www.example.com", ipv6_available=None):
     def fake_query(**kwargs):
         return responses[kwargs["resolver_ip"]]
 
     with mock.patch("netprobe.services.executors.run_single_dns_query", side_effect=fake_query):
-        return trace_resolution_path(query_name, root_servers=roots)
+        if ipv6_available is None:
+            return trace_resolution_path(query_name, root_servers=roots)
+        with mock.patch("netprobe.services.executors.ipv6_route_available", return_value=ipv6_available):
+            return trace_resolution_path(query_name, root_servers=roots)
 
 
 class TraceResolutionPathTestCase(SimpleTestCase):
@@ -109,3 +113,56 @@ class TraceResolutionPathTestCase(SimpleTestCase):
 
         self.assertEqual(trace["status"], "complete")
         self.assertEqual(trace["terminalNs"], ["ns1.example.com", "ns2.example.com"])
+
+    def test_ipv6_servers_skipped_when_no_ipv6_route(self):
+        queried = []
+
+        def fake_query(**kwargs):
+            queried.append(kwargs["resolver_ip"])
+            responses = {
+                IPV6_ROOT: _timeout(),
+                ROOT_OK_IP: ROOT_REFERRAL,
+                TLD_IP: TLD_REFERRAL,
+                AUTH_IP: _step("NOERROR", answer=["www.example.com. 300 IN A 192.0.2.80"], flags=AUTH_FLAGS),
+            }
+            return responses[kwargs["resolver_ip"]]
+
+        with mock.patch("netprobe.services.executors.run_single_dns_query", side_effect=fake_query):
+            with mock.patch("netprobe.services.executors.ipv6_route_available", return_value=False):
+                trace = trace_resolution_path("www.example.com", root_servers=[IPV6_ROOT, ROOT_OK_IP])
+
+        self.assertEqual(trace["status"], "complete")
+        # 没有 IPv6 出口时，不把同一跳的尝试次数花在必然超时的 IPv6 服务器上
+        self.assertEqual(queried, [ROOT_OK_IP, TLD_IP, AUTH_IP])
+        self.assertEqual([hop["server"] for hop in trace["hops"]], [ROOT_OK_IP, TLD_IP, AUTH_IP])
+
+    def test_ipv6_servers_are_used_when_ipv6_route_available(self):
+        trace = _trace(
+            {IPV6_ROOT: ROOT_REFERRAL, ROOT_OK_IP: ROOT_REFERRAL, TLD_IP: TLD_REFERRAL, AUTH_IP: _step("NOERROR", answer=["www.example.com. 300 IN A 192.0.2.80"], flags=AUTH_FLAGS)},
+            roots=[IPV6_ROOT, ROOT_OK_IP],
+            ipv6_available=True,
+        )
+
+        self.assertEqual(trace["status"], "complete")
+        self.assertEqual([hop["server"] for hop in trace["hops"]], [IPV6_ROOT, TLD_IP, AUTH_IP])
+
+    def test_all_ipv6_hop_is_still_attempted_without_ipv6_route(self):
+        # 整跳只有 IPv6 服务器时没法跳过，失败要照常暴露
+        trace = _trace({IPV6_ROOT: _timeout()}, roots=[IPV6_ROOT], ipv6_available=False)
+
+        self.assertEqual(trace["status"], "failed")
+        self.assertEqual([hop["server"] for hop in trace["hops"]], [IPV6_ROOT])
+        self.assertEqual([error["type"] for error in trace["errors"]], ["timeout"])
+
+    def test_ipv6_route_available_caches_result(self):
+        fake_socket = mock.Mock()
+        fake_socket.connect_ex.return_value = 101
+        with mock.patch("netprobe.services.executors.socket.socket", return_value=fake_socket) as socket_factory:
+            with mock.patch("netprobe.services.executors._IPV6_ROUTE_CACHE", {"checked_at": None, "available": False}):
+                self.assertFalse(ipv6_route_available())
+                fake_socket.connect_ex.return_value = 0
+                # 结果按进程缓存，有效期内不再建 socket
+                self.assertFalse(ipv6_route_available())
+
+        socket_factory.assert_called_once()
+        self.assertTrue(fake_socket.close.called)

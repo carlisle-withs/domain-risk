@@ -365,6 +365,38 @@ class DnsRiskServicesTestCase(TestCase):
             )
         return snapshot
 
+    def _create_trace_snapshot_with_ns_baseline(self, baseline_ns, terminal_ns):
+        # 基线 NS 不是 ns1.example.com 的场景：单独建 apex 主机、NS 基线和只有路径追踪的快照
+        apex = DnsTrustHost.objects.create(domain=self.domain, fqdn="example.com")
+        for ns_name in baseline_ns:
+            DnsTrustRecordBaseline.objects.create(
+                host=apex,
+                section=DnsTrustRecordBaseline.SECTION_ANSWER,
+                rrname="example.com",
+                rrtype="NS",
+                rrvalue=ns_name,
+            )
+        return DnsObservationSnapshot.objects.create(
+            host=apex,
+            fqdn="example.com",
+            zone_domain="example.com",
+            compare_with_trust=True,
+            status="success",
+            rcode="NOERROR",
+            flags_text=json.dumps(
+                {
+                    "resolutionTrace": {
+                        "status": "complete",
+                        "terminalNs": list(terminal_ns),
+                        "terminalIps": [],
+                        "errors": [],
+                        "rawSummary": "status=complete",
+                    }
+                },
+                ensure_ascii=False,
+            ),
+        )
+
     def test_resolution_trace_normal_does_not_mark_anomaly(self):
         snapshot = self._create_trace_snapshot(
             {
@@ -536,6 +568,47 @@ class DnsRiskServicesTestCase(TestCase):
                 "rawSummary": "status=complete",
             }
         )
+        evaluate_snapshot(snapshot, allowed_risks=["resolution_path_anomaly"])
+        verdict = DnsRiskVerdictLatest.objects.get(host=snapshot.host, risk_type="resolution_path_anomaly")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_SUSPICIOUS)
+        self.assertIn("terminal_ns_mismatch", verdict.evidence["traceMismatchReasons"])
+
+    def test_resolution_trace_terminal_ns_subset_of_baseline_is_not_mismatch(self):
+        # 权威应答只列出基线里的一部分 NS（隐藏主服务器、应答裁剪）很常见，有交集就不算不匹配
+        snapshot = self._create_trace_snapshot_with_ns_baseline(["ns1.example.com", "ns2.example.com"], ["ns1.example.com"])
+        evaluate_snapshot(snapshot, allowed_risks=["resolution_path_anomaly"])
+        verdict = DnsRiskVerdictLatest.objects.get(host=snapshot.host, risk_type="resolution_path_anomaly")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
+        self.assertEqual(verdict.evidence["traceMismatchReasons"], [])
+
+    def test_resolution_trace_terminal_ns_same_provider_is_not_mismatch(self):
+        # 第三方服务商按套餐/节点分配的 NS 主机名会变（a1 -> a12），服务商没换就不算不匹配
+        snapshot = self._create_trace_snapshot_with_ns_baseline(
+            ["a1.share-dns.com", "b1.share-dns.net"], ["a12.share-dns.com", "b12.share-dns.net"]
+        )
+        evaluate_snapshot(snapshot, allowed_risks=["resolution_path_anomaly"])
+        verdict = DnsRiskVerdictLatest.objects.get(host=snapshot.host, risk_type="resolution_path_anomaly")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
+        self.assertEqual(verdict.evidence["traceMismatchReasons"], [])
+
+    def test_resolution_trace_terminal_ns_provider_tier_change_is_not_mismatch(self):
+        snapshot = self._create_trace_snapshot_with_ns_baseline(["ns1.alidns.com", "ns2.alidns.com"], ["vip1.alidns.com", "vip2.alidns.com"])
+        evaluate_snapshot(snapshot, allowed_risks=["resolution_path_anomaly"])
+        verdict = DnsRiskVerdictLatest.objects.get(host=snapshot.host, risk_type="resolution_path_anomaly")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
+
+    def test_resolution_trace_terminal_ns_other_provider_is_mismatch(self):
+        snapshot = self._create_trace_snapshot_with_ns_baseline(
+            ["dns3.hichina.com", "dns4.hichina.com"], ["a12.share-dns.com", "b12.share-dns.net"]
+        )
+        evaluate_snapshot(snapshot, allowed_risks=["resolution_path_anomaly"])
+        verdict = DnsRiskVerdictLatest.objects.get(host=snapshot.host, risk_type="resolution_path_anomaly")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_SUSPICIOUS)
+        self.assertIn("terminal_ns_mismatch", verdict.evidence["traceMismatchReasons"])
+
+    def test_resolution_trace_terminal_ns_renamed_inside_asset_zone_is_mismatch(self):
+        # 域名自己的 NS 在域内改名只有域名所有者做得到，不享受服务商豁免
+        snapshot = self._create_trace_snapshot_with_ns_baseline(["ns1.example.com", "ns2.example.com"], ["ns5.example.com", "ns6.example.com"])
         evaluate_snapshot(snapshot, allowed_risks=["resolution_path_anomaly"])
         verdict = DnsRiskVerdictLatest.objects.get(host=snapshot.host, risk_type="resolution_path_anomaly")
         self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_SUSPICIOUS)
@@ -1331,6 +1404,87 @@ class DnsRiskServicesTestCase(TestCase):
         self.assertEqual(result.status, DnsBatchScanResult.STATUS_SUSPICIOUS)
         self.assertIn("record_deletion", result.risk_types)
         self.assertIn("需复核 DNS 异常", result.summary_message)
+
+    def test_run_scan_job_records_verdicts_only_on_the_hosts_of_the_job(self):
+        # 生产环境和靶场各有一台同名主机 www.example.com。任务指定的是靶场那台，
+        # 判定不能因为按域名查找而记到生产主机上
+        lab_domain = DnsTrustDomain.objects.create(domain="example.com", environment="lab")
+        lab_host = DnsTrustHost.objects.create(domain=lab_domain, fqdn="www.example.com", baseline_status=DnsTrustHost.STATUS_TRUSTED)
+        DnsTrustRecordBaseline.objects.create(
+            host=lab_host,
+            section=DnsTrustRecordBaseline.SECTION_ANSWER,
+            rrname="www.example.com",
+            rrtype="A",
+            rrvalue="1.1.1.1",
+            ttl_min=300,
+            ttl_max=300,
+        )
+        job = create_scan_job(environment="lab", host_ids=[lab_host.id], auto_start=False)
+
+        def fake_execute_dns_probe(target, options, region=None, node=None):
+            # 和真实执行器一样，把任务指定的主机 id 带回观测结果
+            return {
+                "success": False,
+                "status": "failed",
+                "resolved_target": target,
+                "latency_ms": None,
+                "error_code": "dns_failed",
+                "error_message": "NXDOMAIN",
+                "raw_payload": {},
+                "detail": {
+                    "observation_payload": {
+                        "fqdn": "www.example.com",
+                        "host_id": options.get("hostId"),
+                        "zone_domain": "example.com",
+                        "resolver_ip": "8.8.8.8",
+                        "server_mode": "resolver",
+                        "compare_with_trust": True,
+                        "status": "failed",
+                        "summary_message": "NXDOMAIN / answers=0",
+                        "latency_ms": None,
+                        "rcode": "NXDOMAIN",
+                        "error_code": "dns_failed",
+                        "error_kind": "",
+                        "query_plan": options["query_plan"],
+                        "raw_output": "",
+                        "flags": {},
+                        "ns_name_list": [],
+                        "ns_glue_ip_list": [],
+                        "unique_ip_set": [],
+                        "soa_mname": "",
+                        "soa_serial": "",
+                        "random_label": "",
+                        "wildcard_hit": False,
+                        "axfr_success": False,
+                        "axfr_record_count": 0,
+                        "axfr_zone_hash": "",
+                        "records": [],
+                    }
+                },
+            }
+
+        with mock.patch("netprobe.services.executors.execute_dns_probe", side_effect=fake_execute_dns_probe):
+            run_scan_job_sync(job.id)
+
+        job.refresh_from_db()
+        self.assertEqual(job.status, DnsBatchScanJob.STATUS_COMPLETED)
+        result = DnsBatchScanResult.objects.get(job=job, host=lab_host)
+        self.assertEqual(result.status, DnsBatchScanResult.STATUS_SUSPICIOUS)
+        self.assertIn("record_deletion", result.risk_types)
+        lab_verdict = DnsRiskVerdictLatest.objects.get(host=lab_host, risk_type="record_deletion")
+        self.assertEqual(lab_verdict.status, DnsRiskVerdictLatest.STATUS_SUSPICIOUS)
+        # 同名的生产主机不能被写入任何判定和快照
+        self.assertEqual(DnsRiskVerdictLatest.objects.filter(host=self.host).count(), 0)
+        self.assertEqual(DnsObservationSnapshot.objects.filter(host=self.host).count(), 0)
+
+    def test_find_trust_host_honors_host_id(self):
+        lab_domain = DnsTrustDomain.objects.create(domain="example.com", environment="lab")
+        lab_host = DnsTrustHost.objects.create(domain=lab_domain, fqdn="www.example.com")
+
+        self.assertEqual(dnsrisk_services.find_trust_host("www.example.com"), self.host)
+        self.assertEqual(dnsrisk_services.find_trust_host("www.example.com", host_id=lab_host.id), lab_host)
+        # 指定的主机不存在时不能退回到同名的其它主机
+        self.assertIsNone(dnsrisk_services.find_trust_host("www.example.com", host_id=lab_host.id + 1000))
 
     def test_local_scan_probe_does_not_persist_inside_probe_worker(self):
         job = create_scan_job(environment="prod", host_ids=[self.host.id], auto_start=False)

@@ -6,10 +6,11 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 from django_celery_beat.models import PeriodicTask
+from rest_framework.exceptions import ValidationError
 from rest_framework.test import APITestCase
 
 from netprobe.models import NetProbeBatchExecution, NetProbeBatchResult, NetProbeBatchTask, NetProbeNode, NetProbeRegion
-from netprobe.services.batch import build_batch_probe_target, clean_batch_options, parse_batch_input
+from netprobe.services.batch import BATCH_MAX_VALID_TARGETS, build_batch_probe_target, clean_batch_options, parse_batch_input
 from netprobe.services.executors import clean_dns_probe_options
 from netprobe.tasks import dispatch_batch_execution
 
@@ -31,6 +32,25 @@ class BatchParsingServiceTests(TestCase):
         valid_items = [item for item in payload["records"] if item["input_status"] == "valid"]
         self.assertEqual(valid_items[0]["normalized_target"], "example.com")
         self.assertEqual(valid_items[1]["normalized_target"], "api.example.com")
+
+    def test_parse_text_targets_enforces_valid_target_limit(self):
+        self.assertIsNotNone(BATCH_MAX_VALID_TARGETS)
+        with self.assertRaises(ValidationError):
+            parse_batch_input(
+                protocol="dns",
+                input_mode="text",
+                targets_text="\n".join("host%d.example.com" % index for index in range(BATCH_MAX_VALID_TARGETS + 1)),
+            )
+        payload = parse_batch_input(
+            protocol="dns",
+            input_mode="text",
+            targets_text="bad_domain\n"
+            + "\n".join("host%d.example.com" % index for index in range(BATCH_MAX_VALID_TARGETS))
+            + "\nhost0.example.com",
+        )
+        self.assertEqual(payload["stats"]["valid_target_count"], BATCH_MAX_VALID_TARGETS)
+        self.assertEqual(payload["stats"]["invalid_target_count"], 1)
+        self.assertEqual(payload["stats"]["duplicate_count"], 1)
 
     def test_parse_csv_prefers_domain_header(self):
         upload = SimpleUploadedFile(

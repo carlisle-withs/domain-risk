@@ -482,6 +482,30 @@ def collect_authority_route_path(target, timeout, max_hops):
     }
 
 
+_IPV6_ROUTE_CACHE = {"checked_at": None, "available": False}
+
+
+def ipv6_route_available(ttl_seconds=600):
+    # 本机没有 IPv6 出口时，追踪里的 IPv6 服务器必然失败，还会占掉同一跳的尝试次数。
+    # UDP connect 只做路由选择、不发包；结果按进程缓存
+    now = time.monotonic()
+    checked_at = _IPV6_ROUTE_CACHE.get("checked_at")
+    if checked_at is not None and now - checked_at < ttl_seconds:
+        return _IPV6_ROUTE_CACHE["available"]
+    available = False
+    try:
+        probe_socket = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        try:
+            available = probe_socket.connect_ex(("2001:4860::8888", 53)) == 0
+        finally:
+            probe_socket.close()
+    except OSError:
+        available = False
+    _IPV6_ROUTE_CACHE["checked_at"] = now
+    _IPV6_ROUTE_CACHE["available"] = available
+    return available
+
+
 def trace_resolution_path(query_name, record_type="A", timeout=3, root_servers=None, resolver_ip="", max_hops=8, max_ns_per_hop=3):
     qname = normalize_dns_name(query_name)
     labels = _trace_labels(qname)
@@ -513,7 +537,13 @@ def trace_resolution_path(query_name, record_type="A", timeout=3, root_servers=N
         next_servers = []
         # 同一跳里后面的服务器成功应答时，前面服务器的超时/错误已被兜底，不计入 trace["errors"]
         hop_errors = []
-        for server in current_servers[:max_ns_per_hop]:
+        candidates = current_servers
+        if not ipv6_route_available():
+            # 没有 IPv6 出口时跳过 IPv6 服务器；整跳都是 IPv6 时保持原样，让失败照常暴露
+            ipv4_candidates = [item for item in candidates if ":" not in str(item)]
+            if ipv4_candidates:
+                candidates = ipv4_candidates
+        for server in candidates[:max_ns_per_hop]:
             if not server or (hop_index, server) in seen_servers:
                 continue
             seen_servers.add((hop_index, server))
@@ -908,6 +938,8 @@ def execute_dns_probe(target, options, region=None, node=None):
                 flags["routePath"] = item
     observation_payload = {
         "fqdn": host_target,
+        # 任务指定的信任主机 id：同名主机可能分属不同环境，判定要记在这台主机上
+        "host_id": options.get("hostId"),
         "zone_domain": cleaned["zone_domain"],
         "resolver_ip": resolver_ip,
         "server_mode": primary.get("server_mode") or cleaned["server_mode"],

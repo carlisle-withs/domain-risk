@@ -9,10 +9,11 @@ from dnsrisk.intel_open import (
     normalize_intel_filters,
     serialize_filters,
 )
-from dnsrisk.models import DnsRiskVerdictLatest, DnsTrustDomain, DnsTrustHost
+from dnsrisk.models import DnsRiskVerdictLatest, DnsTrustDomain, DnsTrustHost, IntelScanTaskDomain
 
 VERDICTS_URL = "/api/netprobe/dns-trust/intel/verdicts"
 EXPORT_JOBS_URL = "/api/netprobe/dns-trust/intel/export-jobs"
+SCAN_TASKS_URL = "/api/netprobe/dns-trust/intel/scan-tasks"
 
 
 @override_settings(INTEL_OPEN_API_KEYS=["test-intel-key"], INTEL_OPEN_API_KEY_FILE="")
@@ -97,3 +98,91 @@ class IntelVerdictFeedTestCase(APITestCase):
             job = create_intel_export_job({"format": "json"})
 
         self.assertEqual(job.filters_data["environment"], "prod")
+
+    def test_risk_type_filter_accepts_camel_case(self):
+        # 第三方平台传的是 riskType，视图不能只认 risk_type
+        camel = self._get(environment="all", riskType="resolution_path_anomaly")
+        snake = self._get(risk_type="record_deletion")
+
+        self.assertEqual(camel.status_code, 200)
+        self.assertEqual(self._fqdns(camel), ["www.normal-0001.test"])
+        self.assertEqual(camel.data["data"]["total"], 1)
+        self.assertEqual(camel.data["data"]["filters"]["riskType"], "resolution_path_anomaly")
+        self.assertEqual(self._fqdns(snake), ["www.example.com"])
+        self.assertEqual(normalize_intel_filters({"riskType": "record_deletion"})["risk_type"], "record_deletion")
+
+    def test_status_filter_combines_with_risk_type(self):
+        response = self._get(environment="all", riskType="resolution_path_anomaly", status="normal")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["data"]["total"], 0)
+
+    def test_updated_since_accepts_camel_case_and_rejects_invalid(self):
+        future = self._get(updatedSince="2030-01-01T00:00:00")
+        past = self._get(updatedSince="2020-01-01T00:00:00")
+
+        self.assertEqual(future.data["data"]["total"], 0)
+        self.assertEqual(past.data["data"]["total"], 1)
+        self.assertEqual(self._get(updatedSince="yesterday").status_code, 400)
+        self.assertEqual(self._get(updated_since="yesterday").status_code, 400)
+
+    def test_normal_verdict_carries_no_severity_or_confidence(self):
+        response = self._get(risk_type="record_deletion")
+        record = response.data["data"]["results"][0]
+
+        # "未发现异常"的判定不能带严重级别和置信档位，否则会被下游当成高危情报展示
+        self.assertEqual(record["status"], "normal")
+        self.assertEqual(record["severity"], "")
+        self.assertEqual(record["confidenceTier"], "")
+        self.assertEqual(record["confidenceLabel"], "")
+
+    def test_suspicious_verdict_keeps_severity_and_confidence(self):
+        response = self._get(environment="all", riskType="resolution_path_anomaly")
+        record = response.data["data"]["results"][0]
+
+        self.assertEqual(record["status"], "suspicious")
+        self.assertEqual(record["severity"], "high")
+        self.assertNotEqual(record["confidenceTier"], "")
+        self.assertNotEqual(record["confidenceLabel"], "")
+
+    def test_severity_filter_returns_only_suspicious_verdicts(self):
+        # 正常判定不输出严重级别，按严重级别筛选时不能把它们带出来
+        high = self._get(environment="all", severity="high")
+        medium = self._get(environment="all", severity="medium")
+
+        self.assertEqual(high.status_code, 200)
+        self.assertEqual([(item["fqdn"], item["severity"]) for item in high.data["data"]["results"]], [("www.normal-0001.test", "high")])
+        # 库里那条 normal 判定的 severity 是 medium，但它不对外输出，也不应被筛出
+        self.assertEqual(medium.data["data"]["total"], 0)
+
+
+@override_settings(INTEL_OPEN_API_KEYS=["test-intel-key"], INTEL_OPEN_API_KEY_FILE="")
+class IntelScanTaskTestCase(APITestCase):
+    def _create(self, payload):
+        self.client.credentials(HTTP_X_INTEL_KEY="test-intel-key")
+        with mock.patch("dnsrisk.tasks.run_intel_scan_task.delay") as delay:
+            response = self.client.post(SCAN_TASKS_URL, payload, format="json")
+        return response, delay
+
+    def test_create_task_always_includes_apex_next_to_prefixes(self):
+        # 带前缀时主域本身也要测，不能只测 www./mail. 这几个子域
+        response, delay = self._create({"domains": ["example.com"], "prefixes": ["www", "mail"]})
+
+        self.assertEqual(response.status_code, 202)
+        fqdns = sorted(IntelScanTaskDomain.objects.filter(task__id=response.data["task"]["id"]).values_list("fqdn", flat=True))
+        self.assertEqual(fqdns, ["example.com", "mail.example.com", "www.example.com"])
+        self.assertEqual(response.data["task"]["totalDomains"], 1)
+        delay.assert_called_once()
+
+    def test_create_task_without_prefixes_keeps_apex_only(self):
+        response, _ = self._create({"domains": ["example.com"]})
+
+        self.assertEqual(response.status_code, 202)
+        fqdns = list(IntelScanTaskDomain.objects.filter(task__id=response.data["task"]["id"]).values_list("fqdn", flat=True))
+        self.assertEqual(fqdns, ["example.com"])
+
+    def test_create_task_rejects_invalid_domains_before_dispatch(self):
+        response, delay = self._create({"domains": ["not a domain"]})
+
+        self.assertEqual(response.status_code, 400)
+        delay.assert_not_called()

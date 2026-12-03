@@ -88,7 +88,8 @@ def create_intel_scan_task(user, data):
                 status=IntelScanTaskDomain.STATUS_PENDING,
             )
             for domain in domains
-            for prefix in (prefixes or [""])
+            # 主域必测，前缀主机是额外增加的检测对象
+            for prefix in [""] + prefixes
         ]
         IntelScanTaskDomain.objects.bulk_create(rows)
     from dnsrisk.tasks import run_intel_scan_task

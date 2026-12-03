@@ -613,12 +613,12 @@ def build_records_from_section(lines, section, step_index, repeat_index, query_n
     return rows
 
 
-def find_trust_host(fqdn):
-    return (
-        DnsTrustHost.objects.select_related("domain")
-        .filter(fqdn=normalize_name(fqdn), enabled=True, domain__enabled=True)
-        .first()
-    )
+def find_trust_host(fqdn, host_id=None):
+    queryset = DnsTrustHost.objects.select_related("domain").filter(fqdn=normalize_name(fqdn), enabled=True, domain__enabled=True)
+    if host_id:
+        # 同名主机可能同时存在于生产和实验环境，调用方指定了主机时只认该主机
+        return queryset.filter(pk=host_id).first()
+    return queryset.first()
 
 
 def get_zone_reference_host(host):
@@ -753,6 +753,28 @@ def _trace_terminal_ns(trace):
     return sorted(_normalize_dns_value_set(trace.get("terminalNs") or []))
 
 
+def _ns_provider_zones(names):
+    # NS 主机名所属的注册域，如 a1.share-dns.com -> share-dns.com，用于判断是否同一批 NS 服务商
+    zones = set()
+    for name in names:
+        zones.add(infer_zone_domain(name) or normalize_name(name))
+    return zones
+
+
+def _ns_sets_materially_differ(baseline_ns, terminal_ns, zone_domain=""):
+    # 权威自报的 NS 与基线不完全相等很常见：子集、第三方服务商按套餐/节点分配的主机名不同（a1/a12）。
+    # 有交集不算；没有交集时，只要还落在同一家 NS 服务商（注册域有重合）也不算。
+    # 域名自己的 NS 主机（与域名同注册域）改名不在此列：那是域名所有者才会做的改动，照常报出
+    if set(baseline_ns) & set(terminal_ns):
+        return False
+    baseline_zones = _ns_provider_zones(baseline_ns)
+    terminal_zones = _ns_provider_zones(terminal_ns)
+    asset_zone = infer_zone_domain(zone_domain)
+    if asset_zone and asset_zone in baseline_zones | terminal_zones:
+        return True
+    return baseline_zones.isdisjoint(terminal_zones)
+
+
 def _build_resolution_path_evidence(snapshot, zone_domain, baseline_ns_names, baseline_ns_glue):
     trace = (snapshot.flags or {}).get("resolutionTrace") if snapshot else None
     evidence = {
@@ -817,7 +839,7 @@ def _build_resolution_path_evidence(snapshot, zone_domain, baseline_ns_names, ba
         error_role = str(error.get("role") or "")
         if error_type in {"timeout", "servfail", "refused", "connection_refused", "timeouterror", "dns_error"}:
             reasons.append("%s_%s" % (error_role or "path", error_type))
-    if baseline_ns and terminal_ns and set(baseline_ns) != set(terminal_ns):
+    if baseline_ns and terminal_ns and _ns_sets_materially_differ(baseline_ns, terminal_ns, zone_domain):
         reasons.append("terminal_ns_mismatch")
     if baseline_ips and terminal_ips and set(baseline_ips).isdisjoint(set(terminal_ips)):
         reasons.append("terminal_ip_mismatch")
@@ -1496,11 +1518,15 @@ def evaluate_resolver_divergence(snapshot, resolver_pool, timeout_seconds=3, all
 
 
 @transaction.atomic
-def record_dns_observation(region_result, observation_payload, scan_job=None, allowed_risks=None):
+def record_dns_observation(region_result, observation_payload, scan_job=None, allowed_risks=None, host=None):
     if not observation_payload:
         return None
     fqdn = normalize_name(observation_payload.get("fqdn"))
-    host = find_trust_host(fqdn)
+    # 判定要记在任务指定的主机上；拿不到时才按域名查找，并优先采用探测结果带回的主机 id
+    if host is not None and normalize_name(getattr(host, "fqdn", "")) != fqdn:
+        host = None
+    if host is None:
+        host = find_trust_host(fqdn, host_id=observation_payload.get("host_id") or observation_payload.get("hostId"))
     snapshot_defaults = {
         "scan_job": scan_job,
         "host": host,
@@ -2658,6 +2684,7 @@ def _build_scan_probe_options(job, host):
         "transport": "udp",
         "server_mode": "resolver",
         "compare_with_trust": True,
+        "hostId": host.id,
         "query_plan": build_batch_scan_query_plan(host),
     }
 
@@ -2750,6 +2777,7 @@ def _persist_scan_host_result(job, host, result_payload):
         observation_payload,
         scan_job=job,
         allowed_risks=STABLE_BATCH_RISKS,
+        host=host,
     ) if observation_payload else None
     suspicious_verdicts = []
     if snapshot and host.baseline_status == DnsTrustHost.STATUS_TRUSTED:
@@ -3778,7 +3806,7 @@ def run_synthetic_ownership_benchmark():
         bundle = _create_benchmark_hosts(scenario["code"])
         try:
             built = scenario["build"](bundle)
-            snapshot = record_dns_observation(None, built["payload"], allowed_risks=STABLE_BATCH_RISKS)
+            snapshot = record_dns_observation(None, built["payload"], allowed_risks=STABLE_BATCH_RISKS, host=built["host"])
             actual = {
                 verdict.risk_type
                 for verdict in DnsRiskVerdictLatest.objects.filter(

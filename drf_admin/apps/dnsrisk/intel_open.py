@@ -90,6 +90,8 @@ def build_intel_verdict_record(verdict):
     host = verdict.host
     domain = host.domain
     method_code = get_method_code_by_risk(verdict.risk_type)
+    # 严重级别和置信档位只对"可疑"判定有意义：正常判定不带，避免把"未发现异常"显示成高危
+    suspicious = verdict.status == DnsRiskVerdictLatest.STATUS_SUSPICIOUS
     return {
         "id": verdict.id,
         "fqdn": host.fqdn,
@@ -97,9 +99,9 @@ def build_intel_verdict_record(verdict):
         "environment": domain.environment,
         "riskType": verdict.risk_type,
         "status": verdict.status,
-        "severity": verdict.severity or "",
-        "confidenceTier": get_risk_confidence_tier(verdict.risk_type),
-        "confidenceLabel": get_risk_confidence_label(verdict.risk_type),
+        "severity": (verdict.severity or "") if suspicious else "",
+        "confidenceTier": get_risk_confidence_tier(verdict.risk_type) if suspicious else "",
+        "confidenceLabel": get_risk_confidence_label(verdict.risk_type) if suspicious else "",
         "methodCode": method_code,
         "methodLabel": get_method_label_by_code(method_code),
         "summaryMessage": verdict.summary_message or "",
@@ -134,6 +136,11 @@ def normalize_intel_environment(raw):
     return value
 
 
+def _camel_case(key):
+    head, *rest = key.split("_")
+    return head + "".join(part.title() for part in rest)
+
+
 def normalize_intel_filters(raw):
     raw = raw or {}
     filters = {}
@@ -144,7 +151,8 @@ def normalize_intel_filters(raw):
         raw.get("environment") if raw.get("environment") is not None else raw.get("env")
     )
     for key in ("risk_type", "status", "severity", "keyword"):
-        value = str(raw.get(key) or "").strip()
+        # 同时接受下划线和驼峰两种写法，第三方平台传的是 riskType
+        value = str(raw.get(key) or raw.get(_camel_case(key)) or "").strip()
         if value:
             filters[key] = value
     return filters
@@ -174,7 +182,8 @@ def intel_verdict_queryset(filters=None):
     if filters.get("status"):
         queryset = queryset.filter(status=filters["status"])
     if filters.get("severity"):
-        queryset = queryset.filter(severity=filters["severity"])
+        # 严重级别只对"可疑"判定输出（见 build_intel_verdict_record），按它筛选时也只认可疑判定
+        queryset = queryset.filter(severity=filters["severity"], status=DnsRiskVerdictLatest.STATUS_SUSPICIOUS)
     if filters.get("keyword"):
         queryset = queryset.filter(
             Q(host__fqdn__icontains=filters["keyword"]) | Q(host__domain__domain__icontains=filters["keyword"])
