@@ -1,3 +1,7 @@
+x-lab-networks: &lab-networks
+  - default
+  - dnslab
+
 services:
   mysql:
     image: mysql:8.0
@@ -14,11 +18,14 @@ services:
       MYSQL_DATABASE: ${DB_NAME}
       MYSQL_USER: ${DB_USER}
       MYSQL_PASSWORD: ${DB_PASSWORD}
+      PASSIVE_ALERTS_DB_NAME: ${PASSIVE_ALERTS_DB_NAME:-dns_app_proxy}
+      PASSIVE_ALERTS_DB_USER: ${PASSIVE_ALERTS_DB_USER:-dns_app_proxy}
+      PASSIVE_ALERTS_DB_PASSWORD: ${PASSIVE_ALERTS_DB_PASSWORD:-}
     ports:
       - "${MYSQL_PORT_FORWARD:-3306}:3306"
     volumes:
       - ./volumes/mysql:/var/lib/mysql
-      - ./db/init:/docker-entrypoint-initdb.d
+      - ../docker/mysql/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
       interval: 10s
@@ -45,7 +52,7 @@ services:
   backend:
     build:
       context: ..
-      dockerfile: migration_bundle/docker/backend/Dockerfile
+      dockerfile: docker/backend/Dockerfile
     container_name: drf-admin-backend
     restart: unless-stopped
     depends_on:
@@ -55,16 +62,34 @@ services:
         condition: service_healthy
     env_file:
       - .env
+    environment:
+      DNSRISK_REPORT_NODE_BIN: /usr/local/bin/node
+      DNSRISK_REPORT_PLAYWRIGHT_SCRIPT: /app/drf_admin/apps/dnsrisk/scripts/render_scan_job_report_pdf.mjs
+      DNSRISK_REPORT_NODE_MODULES: /app/node_modules
+      DNSLAB_RUNTIME_MOUNT: ${DNSLAB_RUNTIME_MOUNT:-${DNSLAB_HOST_ROOT:-${PWD}/..}/deploy/dns-threat-lab/runtime}
+      DNSLAB_LOG_MOUNT: ${DNSLAB_LOG_MOUNT:-${DNSLAB_HOST_ROOT:-${PWD}/..}/run_logs/dns-threat-lab}
     ports:
       - "${BACKEND_PORT:-8000}:8000"
+    networks: *lab-networks
     volumes:
       - ./volumes/media:/app/drf_admin/media
       - ./volumes/static:/app/staticfiles
+      - ../drf_admin/apps/domaininfo/views:/app/drf_admin/apps/domaininfo/views:ro
+      - ../deploy/dns-threat-lab:/app/deploy/dns-threat-lab
+      - ../run_logs:/app/run_logs
+      - ../logs:/app/logs
+      - ${DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 8000"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
 
   celery-worker:
     build:
       context: ..
-      dockerfile: migration_bundle/docker/backend/Dockerfile
+      dockerfile: docker/backend/Dockerfile
     container_name: drf-admin-celery-worker
     restart: unless-stopped
     depends_on:
@@ -74,12 +99,33 @@ services:
         condition: service_healthy
     env_file:
       - .env
-    command: ["/app/migration_bundle/docker/scripts/run_celery_worker.sh"]
+    environment:
+      DNSRISK_REPORT_NODE_BIN: /usr/local/bin/node
+      DNSRISK_REPORT_PLAYWRIGHT_SCRIPT: /app/drf_admin/apps/dnsrisk/scripts/render_scan_job_report_pdf.mjs
+      DNSRISK_REPORT_NODE_MODULES: /app/node_modules
+      DNSLAB_RUNTIME_MOUNT: ${DNSLAB_RUNTIME_MOUNT:-${DNSLAB_HOST_ROOT:-${PWD}/..}/deploy/dns-threat-lab/runtime}
+      DNSLAB_LOG_MOUNT: ${DNSLAB_LOG_MOUNT:-${DNSLAB_HOST_ROOT:-${PWD}/..}/run_logs/dns-threat-lab}
+    command: ["/app/docker/backend/run-celery-worker.sh"]
+    networks: *lab-networks
+    volumes:
+      - ./volumes/media:/app/drf_admin/media
+      - ../drf_admin/apps/domaininfo/views:/app/drf_admin/apps/domaininfo/views:ro
+      - ../deploy/dns-threat-lab:/app/deploy/dns-threat-lab
+      - ../run_logs:/app/run_logs
+      - ../logs:/app/logs
+      - ${DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
+    cap_add:
+      - NET_RAW
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   celery-beat:
     build:
       context: ..
-      dockerfile: migration_bundle/docker/backend/Dockerfile
+      dockerfile: docker/backend/Dockerfile
     container_name: drf-admin-celery-beat
     restart: unless-stopped
     depends_on:
@@ -89,28 +135,23 @@ services:
         condition: service_healthy
     env_file:
       - .env
-    command: ["/app/migration_bundle/docker/scripts/run_celery_beat.sh"]
+    environment:
+      DNSRISK_REPORT_NODE_BIN: /usr/local/bin/node
+      DNSRISK_REPORT_PLAYWRIGHT_SCRIPT: /app/drf_admin/apps/dnsrisk/scripts/render_scan_job_report_pdf.mjs
+      DNSRISK_REPORT_NODE_MODULES: /app/node_modules
+    command: ["/app/docker/backend/run-celery-beat.sh"]
 
   frontend:
-    image: node:20-alpine
+    build:
+      context: ..
+      dockerfile: docker/frontend/Dockerfile
     container_name: drf-admin-frontend
     restart: unless-stopped
-    working_dir: /app/frontend
     depends_on:
-      - backend
-    env_file:
-      - .env
-    command: >
-      sh -lc "npm ci && npm run build &&
-      node /app/deploy/remote/serve_frontend_node.mjs
-      --root /app/frontend/dist
-      --host 0.0.0.0
-      --port 5173
-      --api-proxy http://backend:8000"
+      backend:
+        condition: service_healthy
     ports:
       - "${FRONTEND_PORT:-5173}:5173"
-    volumes:
-      - ..:/app
 
   emqx:
     image: emqx/emqx:5.7.0
@@ -145,13 +186,27 @@ services:
     container_name: drf-admin-probe-agent
     restart: unless-stopped
     depends_on:
-      - backend
-      - emqx
+      backend:
+        condition: service_healthy
+      emqx:
+        condition: service_started
     env_file:
       - .env.probe_agent
     extra_hosts:
       - "host.docker.internal:host-gateway"
     cap_add:
       - NET_RAW
+    networks: *lab-networks
+    volumes:
+      - ../probe-agent/probe_agent/celery_app.py:/app/probe-agent/probe_agent/celery_app.py:ro
+      - ../drf_admin/apps/netprobe/services/executors.py:/app/drf_admin/apps/netprobe/services/executors.py:ro
+
+networks:
+  dnslab:
+    name: domain-risk-dnslab
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+          ip_range: 172.30.0.128/25
 
 volumes: {}

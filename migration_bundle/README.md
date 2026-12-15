@@ -6,7 +6,7 @@
 
 - `docker-compose.yml`: 新机 Docker 部署入口
 - `.env*.example`: 环境变量模板
-- `docker/backend/Dockerfile`: Django / Celery 镜像构建文件
+- 根目录 `docker/backend/Dockerfile`: Django / Celery 镜像构建文件（前端镜像在 `docker/frontend/Dockerfile`）
 - `docker/scripts/export_databases.sh`: 源机流式导出数据库
 - `docker/scripts/import_databases.sh`: 新机导入数据库
 - `docs/DEPLOYMENT.md`: 完整部署流程

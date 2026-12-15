@@ -8,7 +8,7 @@ if [[ -n "${DB_HOST:-}" ]]; then
   done
 fi
 
-if [[ -n "${REDIS_HOST:-}" ]]; then
+if [[ -n "${REDIS_HOST:-}" && "${SKIP_REDIS_WAIT:-false}" != "true" ]]; then
   echo "waiting for redis at ${REDIS_HOST}:${REDIS_PORT:-6379}"
   until nc -z "${REDIS_HOST}" "${REDIS_PORT:-6379}"; do
     sleep 2

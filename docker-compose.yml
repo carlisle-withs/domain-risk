@@ -1,0 +1,251 @@
+# domain-risk 全 Docker 部署入口。
+# 使用前：cp .env.example .env 并填写配置；然后 docker compose up -d --build。
+# 容器内部地址（mysql / redis / emqx / backend）由本文件统一覆盖，.env 里保留宿主机部署用的地址即可。
+
+x-backend-build: &backend-build
+  context: .
+  dockerfile: docker/backend/Dockerfile
+
+x-backend-environment: &backend-environment
+  DB_HOST: mysql
+  DB_PORT: "3306"
+  PASSIVE_ALERTS_DB_HOST: mysql
+  PASSIVE_ALERTS_DB_PORT: "3306"
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  CELERY_BROKER_URL: redis://:${REDIS_PWD}@redis:6379/2
+  PROBE_MQTT_WSS_URL: ws://emqx:8083/mqtt
+  PROBE_MQTT_PUBLIC_WSS_URL: ${PROBE_MQTT_PUBLIC_WSS_URL:-ws://${PUBLIC_HOST}:8083/mqtt}
+  # PDF 报告渲染：镜像内已安装 Node + Playwright Chromium
+  DNSRISK_REPORT_NODE_BIN: /usr/local/bin/node
+  DNSRISK_REPORT_PLAYWRIGHT_SCRIPT: /app/drf_admin/apps/dnsrisk/scripts/render_scan_job_report_pdf.mjs
+  DNSRISK_REPORT_NODE_MODULES: /app/node_modules
+  # DNS 威胁靶场 compose 的挂载路径必须使用宿主机绝对路径（容器内 docker.sock 调宿主 daemon）
+  DNSLAB_RUNTIME_MOUNT: ${DNSLAB_RUNTIME_MOUNT:-${DNSLAB_HOST_ROOT:-${PWD}}/deploy/dns-threat-lab/runtime}
+  DNSLAB_LOG_MOUNT: ${DNSLAB_LOG_MOUNT:-${DNSLAB_HOST_ROOT:-${PWD}}/run_logs/dns-threat-lab}
+
+x-lab-networks: &lab-networks
+  - default
+  - dnslab
+
+x-backend-volumes: &backend-volumes
+  - ./drf_admin/media:/app/drf_admin/media
+  - ./drf_admin/apps/domaininfo/views:/app/drf_admin/apps/domaininfo/views:ro
+  - ./deploy/dns-threat-lab:/app/deploy/dns-threat-lab
+  - ./run_logs:/app/run_logs
+  - ./logs:/app/logs
+  - ${DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
+
+services:
+  mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    command:
+      - --default-authentication-plugin=mysql_native_password
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_general_ci
+      - --max_allowed_packet=512M
+      - --innodb_buffer_pool_size=1G
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-${DB_PASSWORD}}
+      MYSQL_DATABASE: ${DB_NAME:-dns}
+      MYSQL_USER: ${DB_USER:-dns}
+      MYSQL_PASSWORD: ${DB_PASSWORD:-}
+      PASSIVE_ALERTS_DB_NAME: ${PASSIVE_ALERTS_DB_NAME:-dns_app_proxy}
+      PASSIVE_ALERTS_DB_USER: ${PASSIVE_ALERTS_DB_USER:-dns_app_proxy}
+      PASSIVE_ALERTS_DB_PASSWORD: ${PASSIVE_ALERTS_DB_PASSWORD:-}
+    ports:
+      - "${MYSQL_PORT_FORWARD:-3306}:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./docker/mysql/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["sh", "-c", "redis-server --requirepass \"$${REDIS_PASSWORD}\" --appendonly yes"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PWD}
+    ports:
+      - "${REDIS_PORT_FORWARD:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$${REDIS_PASSWORD}\" ping | grep PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  backend:
+    build: *backend-build
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      <<: *backend-environment
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    networks: *lab-networks
+    volumes: *backend-volumes
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 8000"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  celery-worker:
+    build: *backend-build
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      <<: *backend-environment
+    command: ["/app/docker/backend/run-celery-worker.sh"]
+    networks: *lab-networks
+    volumes: *backend-volumes
+    cap_add:
+      - NET_RAW
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  celery-beat:
+    build: *backend-build
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      <<: *backend-environment
+    command: ["/app/docker/backend/run-celery-beat.sh"]
+
+  frontend:
+    build:
+      context: .
+      dockerfile: docker/frontend/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${FRONTEND_PORT:-5173}:5173"
+
+  emqx:
+    image: emqx/emqx:5.7.0
+    restart: unless-stopped
+    ports:
+      - "1883:1883"
+      - "8083:8083"
+      - "8084:8084"
+      - "8883:8883"
+      - "18083:18083"
+
+  mqtt-bridge:
+    build:
+      context: .
+      dockerfile: deploy/mqtt-probe/Dockerfile.bridge
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      emqx:
+        condition: service_started
+    env_file:
+      - .env
+    environment:
+      DJANGO_SETTINGS_MODULE: drf_admin.settings.mqtt_bridge
+      MYSQL_HOST: mysql
+      MYSQL_PORT: "3306"
+      MYSQL_DATABASE: ${DB_NAME:-dns}
+      MYSQL_USER: ${DB_USER:-dns}
+      MYSQL_PASSWORD: ${DB_PASSWORD:-}
+      PROBE_MQTT_WSS_URL: ws://emqx:8083/mqtt
+      PROBE_MQTT_PUBLIC_WSS_URL: ${PROBE_MQTT_PUBLIC_WSS_URL:-ws://${PUBLIC_HOST}:8083/mqtt}
+      ALLOWED_HOSTS: "*"
+      TIME_ZONE: Asia/Shanghai
+
+  probe-agent:
+    build:
+      context: .
+      dockerfile: probe-agent/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+      emqx:
+        condition: service_started
+    env_file:
+      - .env
+    environment:
+      DJANGO_SETTINGS_MODULE: drf_admin.settings.mqtt_bridge
+      PROBE_AGENT_CODE: ${PROBE_AGENT_CODE:-probe-public-001}
+      PROBE_AGENT_VERSION: ${PROBE_AGENT_VERSION:-0.1.0}
+      PROBE_AGENT_REGION: ${PROBE_AGENT_REGION:-global}
+      PROBE_AGENT_RUNTIME: ${PROBE_AGENT_RUNTIME:-linux-docker}
+      PROBE_AGENT_PUBLIC_IP: ${PROBE_AGENT_PUBLIC_IP:-${PUBLIC_HOST}}
+      PROBE_AGENT_HOST: ${PROBE_AGENT_HOST:-probe-public-001}
+      PROBE_AGENT_CLIENT_ID: ${PROBE_AGENT_CLIENT_ID:-${PROBE_AGENT_CODE:-probe-public-001}}
+      PROBE_CONTROLLER_REGISTER_URL: ${PROBE_AGENT_INTERNAL_REGISTER_URL:-http://backend:8000/api/probe-agents/register}
+      PROBE_REGISTER_TOKEN: ${PROBE_REGISTER_TOKEN:-${PROBE_REGISTER_SHARED_TOKEN}}
+      PROBE_VERIFY_TLS: ${PROBE_VERIFY_TLS:-false}
+      PROBE_AGENT_EXECUTION_BACKEND: ${PROBE_AGENT_EXECUTION_BACKEND:-celery}
+      PROBE_AGENT_CELERY_QUEUE: probe-agent-${PROBE_AGENT_CODE:-probe-public-001}
+      PROBE_AGENT_CELERY_POOL: ${PROBE_AGENT_CELERY_POOL:-prefork}
+      PROBE_AGENT_CELERY_CONCURRENCY: ${PROBE_AGENT_CELERY_CONCURRENCY:-32}
+      PROBE_AGENT_CELERY_TASK_TIMEOUT: ${PROBE_AGENT_CELERY_TASK_TIMEOUT:-60}
+      PROBE_AGENT_CELERY_PREFETCH_MULTIPLIER: ${PROBE_AGENT_CELERY_PREFETCH_MULTIPLIER:-1}
+      PROBE_AGENT_CELERY_BROKER_URL: redis://:${REDIS_PWD}@redis:6379/2
+      PROBE_AGENT_CELERY_RESULT_BACKEND: redis://:${REDIS_PWD}@redis:6379/2
+      PROBE_AGENT_JOB_WORKERS: ${PROBE_AGENT_JOB_WORKERS:-32}
+      PROBE_AGENT_STEP_WORKERS: ${PROBE_AGENT_STEP_WORKERS:-8}
+      PROBE_AGENT_JOB_QUEUE_SIZE: ${PROBE_AGENT_JOB_QUEUE_SIZE:-256}
+    cap_add:
+      - NET_RAW
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks: *lab-networks
+    volumes:
+      # 这两个文件以只读方式挂载，改探针连接配置/执行器时不重建镜像
+      - ./probe-agent/probe_agent/celery_app.py:/app/probe-agent/probe_agent/celery_app.py:ro
+      - ./drf_admin/apps/netprobe/services/executors.py:/app/drf_admin/apps/netprobe/services/executors.py:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  # DNS 靶场容器（deploy/dns-threat-lab/docker-compose.yml）也接入这个网络，
+  # 这样 backend / celery-worker / probe-agent 可以直接访问 172.30.0.x 靶场地址。
+  dnslab:
+    name: domain-risk-dnslab
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+          ip_range: 172.30.0.128/25
+
+volumes:
+  mysql_data:
+  redis_data:

@@ -6,7 +6,7 @@ services:
     restart: unless-stopped
     command: ["named", "-g", "-c", "/opt/dns-lab/named.conf"]
     volumes:
-      - ./runtime/resolver:/opt/dns-lab:ro
+      - ${DNSLAB_RUNTIME_MOUNT:-./runtime}/resolver:/opt/dns-lab:ro
     ports:
       - "127.0.0.1:8053:53/udp"
       - "127.0.0.1:8053:53/tcp"
@@ -28,7 +28,7 @@ services:
     restart: unless-stopped
     command: ["named", "-g", "-c", "/opt/dns-lab/named.conf"]
     volumes:
-      - ./runtime/root:/opt/dns-lab:ro
+      - ${DNSLAB_RUNTIME_MOUNT:-./runtime}/root:/opt/dns-lab:ro
     networks:
       dnslab:
         ipv4_address: 172.30.0.54
@@ -40,7 +40,7 @@ services:
     restart: unless-stopped
     command: ["named", "-g", "-c", "/opt/dns-lab/named.conf"]
     volumes:
-      - ./runtime/tld:/opt/dns-lab:ro
+      - ${DNSLAB_RUNTIME_MOUNT:-./runtime}/tld:/opt/dns-lab:ro
     networks:
       dnslab:
         ipv4_address: 172.30.0.55
@@ -87,7 +87,7 @@ services:
       LAB_DNS_MODE: rebind
       LAB_STATE_FILE: /state/dns-lab-state.json
     volumes:
-      - ../../run_logs/dns-threat-lab:/state
+      - ${DNSLAB_LOG_MOUNT:-../../run_logs/dns-threat-lab}:/state
     networks:
       dnslab:
         ipv4_address: 172.30.0.13
@@ -103,7 +103,8 @@ services:
         ipv4_address: 172.30.0.60
 
 networks:
+  # 根目录 docker-compose.yml 会创建并让 backend / celery-worker / probe-agent 加入该网络；
+  # 宿主机方式启动时由 deploy/remote/*.sh 先创建，确保容器内的探测任务也能访问 172.30.0.x。
   dnslab:
-    ipam:
-      config:
-        - subnet: 172.30.0.0/24
+    external: true
+    name: domain-risk-dnslab

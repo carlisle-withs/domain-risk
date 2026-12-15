@@ -5,11 +5,11 @@
 本迁移包包含：
 
 - 项目完整业务源码副本
-- `docker-compose.yml`
-- 后端 Dockerfile、Celery 启动脚本、数据库导入导出脚本
+- `migration_bundle/docker-compose.yml`（新机部署入口）
+- 根目录 `docker/backend/Dockerfile`、`docker/frontend/Dockerfile`（后端 / 前端镜像）、`docker/backend/run-*.sh`（Celery / 后端启动脚本）
+- `docker/mysql/init/01-create-passive-alerts-db.sh`（按 `PASSIVE_ALERTS_DB_*` 初始化 `dns_app_proxy` 库和用户）
 - `.env`、`.env.mqtt_bridge`、`.env.probe_agent` 模板
-- `dns_app_proxy` 初始化 SQL
-- 数据库导出脚本，支持源机单独流式压缩导出，避免源机磁盘爆满
+- 数据库导入导出脚本，支持源机单独流式压缩导出，避免源机磁盘爆满
 
 ## 2. 新机器要求
 
@@ -34,6 +34,8 @@
 
 ```text
 drf_admin_migration_bundle/
+  docker-compose.yml              # 根目录全 Docker 部署入口（可选）
+  docker/                         # 后端 / 前端 Dockerfile、MySQL 初始化脚本
   migration_bundle/
   drf_admin/
   frontend/
@@ -78,6 +80,10 @@ cp .env.probe_agent.example .env.probe_agent
 - `.env` 里的 `DB_HOST=mysql`
 - `.env` 里的 `REDIS_HOST=redis`
 - `.env` 里的 `CELERY_BROKER_URL=redis://:...@redis:6379/2`
+- `.env.probe_agent` 里的 `PROBE_CONTROLLER_REGISTER_URL=http://backend:8000/api/probe-agents/register`
+- `.env` 里的 `DNSRISK_REPORT_NODE_BIN` / `DNSRISK_REPORT_PLAYWRIGHT_SCRIPT` / `DNSRISK_REPORT_NODE_MODULES` 已由模板填好（后端镜像内置 Node + Playwright）
+
+> 后端镜像包含 PDF 渲染所需的 Node + Playwright Chromium，并挂载了宿主机 `/var/run/docker.sock` 来管理 DNS 威胁靶场；如新机不运行靶场，可以移除 compose 中 backend/celery-worker 对应的 `docker.sock` 挂载。GeoIP 库仍需放到 `drf_admin/apps/domaininfo/views/IP2LOCATION-LITE-DB5.IPV6.BIN`（compose 会只读挂载该目录）。
 
 ## 5. 数据库迁移策略
 
@@ -210,9 +216,13 @@ docker compose logs celery-worker | grep -E "ready|Connected|dnslab.tasks.run_mi
 
 - `.env` 的 `PROBE_REGISTER_SHARED_TOKEN`
 - `.env.probe_agent` 的 `PROBE_REGISTER_TOKEN`
-- `PROBE_CONTROLLER_REGISTER_URL`
+- `PROBE_CONTROLLER_REGISTER_URL`（compose 内部探针应为 `http://backend:8000/api/probe-agents/register`）
 
 三者要一致。
+
+### 9.4 PDF 报告下载失败
+
+确认后端使用的 `.env` 已包含 `DNSRISK_REPORT_NODE_BIN`、`DNSRISK_REPORT_PLAYWRIGHT_SCRIPT`、`DNSRISK_REPORT_NODE_MODULES`（模板已提供容器内路径），并检查 `docker compose logs backend` 是否有 Chromium 依赖或超时错误。
 
 ## 10. 推荐上线顺序
 

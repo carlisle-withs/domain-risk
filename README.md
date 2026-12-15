@@ -44,6 +44,8 @@
 │   └── dns-threat-lab/         # 靶场 compose、镜像与运行时 zone
 ├── frontend/                   # Vue 3 前端（dist/ 为构建产物，不入库）
 ├── migration_bundle/           # 迁移到新机器的打包工具与说明
+├── docker-compose.yml          # 全 Docker 部署入口
+├── docker/                     # 后端 / 前端镜像与 MySQL 初始化脚本
 └── tools/                      # 压测等辅助脚本
 ```
 
@@ -79,10 +81,31 @@ export DJANGO_SETTINGS_MODULE=drf_admin.settings.local_demo
 # 前端
 cd frontend && npm ci && npm run build                  # 产物在 frontend/dist/
 
-# 完整远端栈（后端 + celery + 前端 + Docker 组件），需要先构建好 frontend/dist
+# 完整远端栈（宿主机方式：后端 + celery + 前端 + Docker 组件），需要先构建好 frontend/dist
 bash deploy/remote/start_remote_stack.sh
 bash deploy/remote/install_remote_guard.sh              # 可选：安装 crontab 守护，每分钟自愈
 ```
+
+## 全 Docker 部署
+
+根目录的 `docker-compose.yml` 包含完整核心栈：MySQL、Redis、backend、celery-worker、celery-beat、frontend、EMQX、mqtt-bridge、probe-agent。所有镜像都以仓库根目录为构建上下文，镜像内已带 PDF 报告渲染所需的 Node + Playwright Chromium。
+
+```bash
+cp .env.example .env                  # 按环境填写 SECRET_KEY、口令、PUBLIC_HOST 等
+docker compose up -d --build
+docker compose ps
+docker compose logs -f backend
+```
+
+说明：
+
+- 容器内部地址（`mysql` / `redis` / `emqx` / `backend`）由 `docker-compose.yml` 自动覆盖，`.env` 里继续填宿主机部署用的地址即可；对外地址仍使用 `PUBLIC_HOST`。
+- 服务端口默认：前端 `5173`、后端 `8000`、EMQX `1883/8083/8084/8883/18083`、MySQL `3306`、Redis `6379`，可通过 `FRONTEND_PORT` / `BACKEND_PORT` 等覆盖。
+- 持久化：MySQL / Redis 使用命名卷 `mysql_data` / `redis_data`（实际卷名会带 Compose 项目前缀）；`drf_admin/media`、`run_logs`、`logs`、`deploy/dns-threat-lab/runtime` 挂载宿主机目录。
+- **GeoIP 库**：把 `IP2LOCATION-LITE-DB5.IPV6.BIN` 放到 `drf_admin/apps/domaininfo/views/` 后，compose 会以只读方式挂载进后端容器。
+- **DNS 威胁靶场**：后端 / celery-worker 挂载了 `/var/run/docker.sock` 并安装 Docker CLI + Compose 插件，容器内的后端会继续用 `deploy/dns-threat-lab/docker-compose.yml` 启停靶场；根 compose 会创建共享网络 `domain-risk-dnslab`（`172.30.0.0/24`），backend / celery-worker / probe-agent 也在该网络中，因此容器内的探测任务可以直接访问靶场解析器 `172.30.0.53`。若不需要靶场，可移除服务里的 docker.sock 挂载；如果不在仓库根目录执行 `docker compose`，请在 `.env` 中设置 `DNSLAB_HOST_ROOT=/绝对路径/domain-risk`。从旧版宿主机栈迁移时，如提示 `172.30.0.0/24` 网段冲突，先停止旧的 `dns-threat-lab` 容器并删除旧网络后重新启动。
+- `celery-worker` 与 `probe-agent` 带 `NET_RAW` 以支持 ping / traceroute / mtr；探针通过 `http://backend:8000` 注册并连接 EMQX。
+- 宿主机方式（`deploy/remote/*.sh`）仍然保留，可继续使用。
 
 ## 测试
 
@@ -97,7 +120,7 @@ cd frontend && npm run lint && npm run typecheck && npm run test
 
 ## 构建 Docker 镜像
 
-`deploy/mqtt-probe/Dockerfile.bridge` 与 `probe-agent/Dockerfile` 都以仓库根目录为 context；根目录的 `.dockerignore` 负责把 venv、node_modules、日志、构建产物排除在镜像之外。
+`docker/backend/Dockerfile`、`docker/frontend/Dockerfile`、`deploy/mqtt-probe/Dockerfile.bridge` 与 `probe-agent/Dockerfile` 都以仓库根目录为 context；根目录的 `.dockerignore` 负责把 venv、node_modules、日志、构建产物、GeoIP 大文件排除在镜像之外。`probe-agent` 镜像可独立构建，不再依赖本地 `mqtt-probe-mqtt-bridge` 标签。
 
 ## 来源
 

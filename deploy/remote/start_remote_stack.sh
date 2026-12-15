@@ -290,7 +290,15 @@ start_host_proc() {
   echo "[start-remote] ${name} started, pid=$(cat "${pid_file}")"
 }
 
+ensure_dns_lab_network() {
+  if docker network inspect domain-risk-dnslab >/dev/null 2>&1; then
+    return 0
+  fi
+  docker network create --driver bridge --subnet 172.30.0.0/24 --ip-range 172.30.0.128/25 domain-risk-dnslab >/dev/null 2>&1 || true
+}
+
 if [[ "${SKIP_DOCKER_COMPONENTS}" != "true" ]]; then
+  ensure_dns_lab_network
   docker compose -f "${ROOT_DIR}/deploy/dns-threat-lab/docker-compose.yml" up -d
   docker compose -f "${ROOT_DIR}/deploy/mqtt-probe/docker-compose.yml" up -d --build emqx mqtt-bridge
 else
