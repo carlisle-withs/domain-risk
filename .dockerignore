@@ -7,6 +7,7 @@
 **/*.pyc
 **/.env
 **/.env.*
+data
 run_logs
 logs
 **/*.log
