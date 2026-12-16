@@ -44,7 +44,8 @@ RUN install -m 0755 -d /etc/apt/keyrings \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt /app/requirements.txt
-RUN pip install --upgrade pip setuptools wheel \
+# drf_yasg 依赖 pkg_resources（setuptools 81 起已移除），固定 setuptools 版本
+RUN pip install --upgrade pip wheel "setuptools<81" \
     && pip install -r /app/requirements.txt
 
 COPY --from=report-builder /usr/local/bin/node /usr/local/bin/node
