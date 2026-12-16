@@ -1,0 +1,17 @@
+# 本地服务器 WireGuard 配置模板：/etc/wireguard/wg0.conf
+# 本地服务器主动连接云服务器，因此本地服务器不需要公网 IP 或开放入站端口。
+#
+# 安装：apt-get update && apt-get install -y wireguard
+# 启动：wg-quick up wg0 && systemctl enable wg-quick@wg0
+
+[Interface]
+Address = 10.88.0.2/24
+PrivateKey = <LOCAL_PRIVATE_KEY>
+# 如本地 UDP 51820 被占用可改为其他端口，例如 51821；不影响主动连接云端
+
+[Peer]
+PublicKey = <CLOUD_PUBLIC_KEY>
+Endpoint = 8.140.205.206:51820
+# 只路由云服务器隧道地址，不接管本地默认路由；本地探测依然走本地网络出口
+AllowedIPs = 10.88.0.1/32
+PersistentKeepalive = 25

@@ -1,0 +1,24 @@
+# frp 客户端配置模板（本地服务器），放到本地 /etc/frp/frpc.toml 并启动。
+# 使用 frp 方案时，本地 .env 建议：
+#   BACKEND_BIND_IP=127.0.0.1
+#   EMQX_BIND_IP=127.0.0.1
+# 并在云服务器把 nginx upstream 改为 127.0.0.1:18000 / 127.0.0.1:18003。
+
+serverAddr = "8.140.205.206"
+serverPort = 7000
+auth.method = "token"
+auth.token = "change-me-frp-token"
+
+[[proxies]]
+name = "domain-risk-backend"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 8000
+remotePort = 18000
+
+[[proxies]]
+name = "domain-risk-emqx-ws"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 8083
+remotePort = 18003

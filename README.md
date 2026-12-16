@@ -100,12 +100,13 @@ docker compose logs -f backend
 说明：
 
 - 容器内部地址（`mysql` / `redis` / `emqx` / `backend`）由 `docker-compose.yml` 自动覆盖，`.env` 里继续填宿主机部署用的地址即可；对外地址仍使用 `PUBLIC_HOST`。
-- 服务端口默认：前端 `5173`、后端 `8000`、EMQX `1883/8083/8084/8883/18083`、MySQL `3306`、Redis `6379`，可通过 `FRONTEND_PORT` / `BACKEND_PORT` 等覆盖。
+- 服务端口默认：前端 `5173`、后端 `8000`、EMQX `1883/8083/8084/8883/18083`、MySQL `3306`、Redis `6379`；MySQL / Redis 默认只绑定 `127.0.0.1`，前端/后端/EMQX 默认绑定 `0.0.0.0`，可通过 `*_BIND_IP` 与 `*_PORT` 覆盖。
 - 持久化：MySQL / Redis 使用命名卷 `mysql_data` / `redis_data`（实际卷名会带 Compose 项目前缀）；`drf_admin/media`、`run_logs`、`logs`、`deploy/dns-threat-lab/runtime` 挂载宿主机目录。
 - **GeoIP 库**：把 `IP2LOCATION-LITE-DB5.IPV6.BIN` 放到 `drf_admin/apps/domaininfo/views/` 后，compose 会以只读方式挂载进后端容器。
 - **DNS 威胁靶场**：后端 / celery-worker 挂载了 `/var/run/docker.sock` 并安装 Docker CLI + Compose 插件，容器内的后端会继续用 `deploy/dns-threat-lab/docker-compose.yml` 启停靶场；根 compose 会创建共享网络 `domain-risk-dnslab`（`172.30.0.0/24`），backend / celery-worker / probe-agent 也在该网络中，因此容器内的探测任务可以直接访问靶场解析器 `172.30.0.53`。若不需要靶场，可移除服务里的 docker.sock 挂载；如果不在仓库根目录执行 `docker compose`，请在 `.env` 中设置 `DNSLAB_HOST_ROOT=/绝对路径/domain-risk`。从旧版宿主机栈迁移时，如提示 `172.30.0.0/24` 网段冲突，先停止旧的 `dns-threat-lab` 容器并删除旧网络后重新启动。
 - `celery-worker` 与 `probe-agent` 带 `NET_RAW` 以支持 ping / traceroute / mtr；探针通过 `http://backend:8000` 注册并连接 EMQX。
 - 宿主机方式（`deploy/remote/*.sh`）仍然保留，可继续使用。
+- **云端只做前端 / 请求转发**：nginx、WireGuard（frp 备用）、前端发布脚本和完整迁移清单见 `deploy/cloud/`，入口配置见 `deploy/cloud/README.md`，迁移步骤见 `deploy/cloud/MIGRATION.md`。
 
 ## 测试
 

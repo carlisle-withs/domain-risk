@@ -48,6 +48,11 @@ DEBUG = os.getenv('DEBUG', 'false').strip().lower() == 'true'
 
 ALLOWED_HOSTS = [h.strip() for h in os.getenv('ALLOWED_HOSTS', 'localhost,127.0.0.1,host.docker.internal').split(',') if h.strip()]  # 对外地址在 .env 里配置
 
+# 云端 nginx 做 HTTPS 终止时开启，信任 X-Forwarded-Proto / X-Forwarded-Host（见 deploy/cloud/README.md）
+if os.getenv('TRUST_X_FORWARDED_PROTO', 'false').strip().lower() in {'1', 'true', 'yes', 'on'}:
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+    USE_X_FORWARDED_HOST = True
+
 # Application definition
 
 INSTALLED_APPS = [
@@ -124,7 +129,12 @@ CORS_ORIGIN_WHITELIST = (
 # 对外访问地址（.env 的 PUBLIC_HOST）也要允许跨域
 PUBLIC_HOST = os.getenv('PUBLIC_HOST', '')
 if PUBLIC_HOST:
-    CORS_ORIGIN_WHITELIST += ('http://%s' % PUBLIC_HOST, 'http://%s:5173' % PUBLIC_HOST)
+    CORS_ORIGIN_WHITELIST += (
+        'http://%s' % PUBLIC_HOST,
+        'http://%s:5173' % PUBLIC_HOST,
+        'https://%s' % PUBLIC_HOST,
+        'https://%s:5173' % PUBLIC_HOST,
+    )
 
 # 允许携带cookie
 CORS_ALLOW_CREDENTIALS = True

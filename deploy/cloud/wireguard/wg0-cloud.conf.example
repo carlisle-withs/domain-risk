@@ -1,0 +1,22 @@
+# 云服务器 WireGuard 配置模板：/etc/wireguard/wg0.conf
+# 安装：apt-get update && apt-get install -y wireguard
+# 启动：wg-quick up wg0 && systemctl enable wg-quick@wg0
+#
+# 密钥生成（在云服务器执行）：
+#   umask 077
+#   wg genkey | tee cloud_private.key | wg pubkey > cloud_public.key
+#   wg genkey | tee local_private.key | wg pubkey > local_public.key
+# 把对应的公钥填到双方配置的 PublicKey 中。
+
+[Interface]
+Address = 10.88.0.1/24
+ListenPort = 51820
+PrivateKey = <CLOUD_PRIVATE_KEY>
+
+# 阿里云安全组 / 本机防火墙需要放行 UDP 51820，以及对外入口 TCP 80/443
+# 不要把 3306、6379、8000、8083、18083 暴露到公网
+
+[Peer]
+# 本地服务器
+PublicKey = <LOCAL_PUBLIC_KEY>
+AllowedIPs = 10.88.0.2/32

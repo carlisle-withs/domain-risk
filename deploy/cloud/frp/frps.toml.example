@@ -1,0 +1,12 @@
+# frp 服务端配置模板（备用方案：云服务器 UDP 被封或 WireGuard 不可用时使用）
+# 云服务器安装 frp 后放到 /etc/frp/frps.toml 并以 systemd 启动。
+# 仅建议在放行 7000/tcp 并限制来源 IP 的情况下使用；优先推荐 WireGuard。
+
+bindPort = 7000
+auth.method = "token"
+auth.token = "change-me-frp-token"
+
+# 云端 nginx 上游会指向：
+#   backend -> 127.0.0.1:18000
+#   EMQX WS -> 127.0.0.1:18003
+log.level = "info"
