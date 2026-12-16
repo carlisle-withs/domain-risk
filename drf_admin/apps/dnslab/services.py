@@ -30,6 +30,7 @@ TLD_DIR = RUNTIME_DIR / "tld"
 TLD_ZONES_DIR = TLD_DIR / "zones"
 LOG_DIR = ROOT_DIR / "run_logs" / "dns-threat-lab"
 COMPOSE_FILE = DEPLOY_DIR / "docker-compose.yml"
+COMPOSE_PROJECT = os.getenv("DNSLAB_COMPOSE_PROJECT", "domain-risk-threat-lab")
 STATE_FILE = LOG_DIR / "dns-lab-state.json"
 EVENTS_FILE = LOG_DIR / "events.jsonl"
 LAST_ERROR_FILE = LOG_DIR / "last_error.log"
@@ -865,7 +866,7 @@ def restart_resolver():
     if not is_running():
         return
     for service_name in ("resolver", "lab-root", "lab-tld"):
-        container_name = "dns-threat-lab-%s-1" % service_name
+        container_name = "%s-%s-1" % (COMPOSE_PROJECT, service_name)
         completed = run_process(["docker", "kill", "--signal=HUP", container_name], check=False, timeout=10)
         if completed.returncode != 0:
             completed = run_process(compose_command("restart", service_name), check=False, timeout=30)

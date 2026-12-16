@@ -1,3 +1,5 @@
+name: domain-risk-threat-lab
+
 services:
   resolver:
     build:
@@ -19,7 +21,7 @@ services:
       - rebind-auth
     networks:
       dnslab:
-        ipv4_address: 172.30.0.53
+        ipv4_address: 10.250.30.53
 
   lab-root:
     build:
@@ -31,7 +33,7 @@ services:
       - ${DNSLAB_RUNTIME_MOUNT:-./runtime}/root:/opt/dns-lab:ro
     networks:
       dnslab:
-        ipv4_address: 172.30.0.54
+        ipv4_address: 10.250.30.54
 
   lab-tld:
     build:
@@ -43,7 +45,7 @@ services:
       - ${DNSLAB_RUNTIME_MOUNT:-./runtime}/tld:/opt/dns-lab:ro
     networks:
       dnslab:
-        ipv4_address: 172.30.0.55
+        ipv4_address: 10.250.30.55
 
   blackhole:
     build:
@@ -54,7 +56,7 @@ services:
       LAB_DNS_MODE: blackhole
     networks:
       dnslab:
-        ipv4_address: 172.30.0.10
+        ipv4_address: 10.250.30.10
 
   no-service:
     build:
@@ -65,7 +67,7 @@ services:
       LAB_DNS_MODE: servfail
     networks:
       dnslab:
-        ipv4_address: 172.30.0.11
+        ipv4_address: 10.250.30.11
 
   malicious-ns:
     build:
@@ -76,7 +78,7 @@ services:
       LAB_DNS_MODE: malicious
     networks:
       dnslab:
-        ipv4_address: 172.30.0.12
+        ipv4_address: 10.250.30.12
 
   rebind-auth:
     build:
@@ -90,7 +92,7 @@ services:
       - ${DNSLAB_LOG_MOUNT:-../../run_logs/dns-threat-lab}:/state
     networks:
       dnslab:
-        ipv4_address: 172.30.0.13
+        ipv4_address: 10.250.30.13
 
   query:
     build:
@@ -100,11 +102,12 @@ services:
     command: ["sh", "-lc", "sleep infinity"]
     networks:
       dnslab:
-        ipv4_address: 172.30.0.60
+        ipv4_address: 10.250.30.60
 
 networks:
   # 根目录 docker-compose.yml 会创建并让 backend / celery-worker / probe-agent 加入该网络；
-  # 宿主机方式启动时由 deploy/remote/*.sh 先创建，确保容器内的探测任务也能访问 172.30.0.x。
+  # 使用独立项目名 domain-risk-threat-lab，避免和同机其他 dns-threat-lab 容器冲突；
+  # 宿主机方式启动时由 deploy/remote/*.sh 先创建，确保容器内的探测任务也能访问 10.250.30.x。
   dnslab:
     external: true
     name: domain-risk-dnslab

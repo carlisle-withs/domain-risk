@@ -197,7 +197,7 @@ PUBLIC_HOST=domain-risk.example.com
 
 - 靶场只在本地服务器 Docker 中运行，不对外开放
 - 通过前端页面调用本地 backend 的 API 启停；backend 用 `deploy/dns-threat-lab/docker-compose.yml` 和共享网络 `domain-risk-dnslab` 管理
-- 云服务器 nginx 只转发 `/api/`，不需要访问 `172.30.0.x` 靶场网段
+- 云服务器 nginx 只转发 `/api/`，不需要访问 `10.250.30.x` 靶场网段
 
 ## 安全建议
 

@@ -93,7 +93,7 @@ def rebind_reply(request):
         return reply
     if qtype == "NS":
         reply.add_answer(RR(rname=request.q.qname, rtype=QTYPE.NS, rclass=1, ttl=300, rdata=NS("ns1.rebind-0001.test.")))
-        reply.add_ar(RR(rname="ns1.rebind-0001.test.", rtype=QTYPE.A, rclass=1, ttl=300, rdata=A("172.30.0.13")))
+        reply.add_ar(RR(rname="ns1.rebind-0001.test.", rtype=QTYPE.A, rclass=1, ttl=300, rdata=A("10.250.30.13")))
         return reply
     if qtype == "TXT":
         reply.add_answer(RR(rname=request.q.qname, rtype=QTYPE.TXT, rclass=1, ttl=60, rdata=TXT("dns-rebind-lab")))

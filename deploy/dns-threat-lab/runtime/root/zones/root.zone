@@ -6,6 +6,6 @@ $TTL 300
   86400 ; Expire
   60 ) ; Minimum
 . IN NS ns-root.lab.
-ns-root.lab. IN A 172.30.0.54
+ns-root.lab. IN A 10.250.30.54
 test. IN NS ns1.test.
-ns1.test. IN A 172.30.0.55
+ns1.test. IN A 10.250.30.55

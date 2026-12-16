@@ -66,7 +66,7 @@ PUBLIC_ROOT_HINTS = [
     "199.7.83.42",
     "202.12.27.33",
 ]
-LAB_TRACE_ROOTS = {"test": ["172.30.0.54"]}
+LAB_TRACE_ROOTS = {"test": ["10.250.30.54"]}
 
 
 def normalize_trace_root_servers(values):

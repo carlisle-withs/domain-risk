@@ -87,7 +87,7 @@ class DnsLabServicesTestCase(TestCase):
         self.assertIn('  directory "/tmp";', named_conf)
         self.assertIn('  dnssec-validation no;', named_conf)
         self.assertIn('zone "unreach-0001.test"', named_conf)
-        self.assertIn("172.30.0.10", named_conf)
+        self.assertIn("10.250.30.10", named_conf)
         normal_zone = (self.zones_dir / "normal-0001.test.zone").read_text(encoding="utf-8")
         serial_line = next(line.strip() for line in normal_zone.splitlines() if "; Serial" in line)
         serial = int(serial_line.split()[0])

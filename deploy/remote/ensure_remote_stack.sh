@@ -294,7 +294,7 @@ ensure_dns_lab_network() {
   if docker network inspect domain-risk-dnslab >/dev/null 2>&1; then
     return 0
   fi
-  docker network create --driver bridge --subnet 172.30.0.0/24 --ip-range 172.30.0.128/25 domain-risk-dnslab >/dev/null 2>&1 || true
+  docker network create --driver bridge --subnet 10.250.30.0/24 --ip-range 10.250.30.128/25 domain-risk-dnslab >/dev/null 2>&1 || true
 }
 
 ensure_docker_stack() {

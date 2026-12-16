@@ -57,7 +57,7 @@ services:
     ports:
       - "${MYSQL_BIND_IP:-127.0.0.1}:${MYSQL_PORT_FORWARD:-3306}:3306"
     volumes:
-      - mysql_data:/var/lib/mysql
+      - ${MYSQL_DATA_DIR:-./data/mysql}:/var/lib/mysql
       - ./docker/mysql/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
@@ -74,7 +74,7 @@ services:
     ports:
       - "${REDIS_BIND_IP:-127.0.0.1}:${REDIS_PORT_FORWARD:-6379}:6379"
     volumes:
-      - redis_data:/data
+      - ${REDIS_DATA_DIR:-./data/redis}:/data
     healthcheck:
       test: ["CMD-SHELL", "redis-cli -a \"$${REDIS_PASSWORD}\" ping | grep PONG"]
       interval: 10s
@@ -156,11 +156,11 @@ services:
     image: emqx/emqx:5.7.0
     restart: unless-stopped
     ports:
-      - "${EMQX_BIND_IP:-0.0.0.0}:1883:1883"
-      - "${EMQX_BIND_IP:-0.0.0.0}:8083:8083"
-      - "${EMQX_BIND_IP:-0.0.0.0}:8084:8084"
-      - "${EMQX_BIND_IP:-0.0.0.0}:8883:8883"
-      - "${EMQX_BIND_IP:-0.0.0.0}:18083:18083"
+      - "${EMQX_BIND_IP:-0.0.0.0}:${EMQX_MQTT_PORT:-1883}:1883"
+      - "${EMQX_BIND_IP:-0.0.0.0}:${EMQX_WS_PORT:-8083}:8083"
+      - "${EMQX_BIND_IP:-0.0.0.0}:${EMQX_API_PORT:-8084}:8084"
+      - "${EMQX_BIND_IP:-0.0.0.0}:${EMQX_MQTTS_PORT:-8883}:8883"
+      - "${EMQX_BIND_IP:-0.0.0.0}:${EMQX_DASHBOARD_PORT:-18083}:18083"
 
   mqtt-bridge:
     build:
@@ -238,14 +238,11 @@ services:
 
 networks:
   # DNS 靶场容器（deploy/dns-threat-lab/docker-compose.yml）也接入这个网络，
-  # 这样 backend / celery-worker / probe-agent 可以直接访问 172.30.0.x 靶场地址。
+  # 这样 backend / celery-worker / probe-agent 可以直接访问 10.250.30.x 靶场地址。
   dnslab:
     name: domain-risk-dnslab
     ipam:
       config:
-        - subnet: 172.30.0.0/24
-          ip_range: 172.30.0.128/25
+        - subnet: 10.250.30.0/24
+          ip_range: 10.250.30.128/25
 
-volumes:
-  mysql_data:
-  redis_data:

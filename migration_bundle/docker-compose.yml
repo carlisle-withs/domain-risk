@@ -206,7 +206,7 @@ networks:
     name: domain-risk-dnslab
     ipam:
       config:
-        - subnet: 172.30.0.0/24
-          ip_range: 172.30.0.128/25
+        - subnet: 10.250.30.0/24
+          ip_range: 10.250.30.128/25
 
 volumes: {}

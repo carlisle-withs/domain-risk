@@ -208,7 +208,7 @@ const CONFIDENCE_COLORS: Record<string, string> = {
   review_required: "#f0a13a"
 };
 const FALLBACK_RISK_COLORS = ["#4a6fdc", "#3e8f87", "#b86a2e", "#7c8a96"];
-const DNS_LAB_RESOLVER_IP = "172.30.0.53";
+const DNS_LAB_RESOLVER_IP = "10.250.30.53";
 const DEFAULT_SCAN_FORM_BY_ENV: Record<ScanEnvironment, ScanFormDefaults> = {
   prod: {
     resolver: "8.8.8.8",

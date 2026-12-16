@@ -7,7 +7,7 @@
 2. 登录前端后打开:
    `/network-probe/dns-threat`
 3. 在页面里点 `启动环境`，或直接：
-   `docker network inspect domain-risk-dnslab >/dev/null 2>&1 || docker network create --driver bridge --subnet 172.30.0.0/24 --ip-range 172.30.0.128/25 domain-risk-dnslab`
+   `docker network inspect domain-risk-dnslab >/dev/null 2>&1 || docker network create --driver bridge --subnet 10.250.30.0/24 --ip-range 10.250.30.128/25 domain-risk-dnslab`
    `docker compose -f deploy/dns-threat-lab/docker-compose.yml up -d --build`
 4. 验证代表样例：
    `dig @127.0.0.1 -p 8053 www.normal-0001.test A`

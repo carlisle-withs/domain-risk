@@ -17,14 +17,14 @@ SUSPICIOUS_NS_NAMES = [
 ]
 
 STATIC_IPS = {
-    "resolver": "172.30.0.53",
-    "lab_root": "172.30.0.54",
-    "lab_tld": "172.30.0.55",
-    "blackhole": "172.30.0.10",
-    "no_service": "172.30.0.11",
-    "malicious": "172.30.0.12",
-    "rebind": "172.30.0.13",
-    "query": "172.30.0.60",
+    "resolver": "10.250.30.53",
+    "lab_root": "10.250.30.54",
+    "lab_tld": "10.250.30.55",
+    "blackhole": "10.250.30.10",
+    "no_service": "10.250.30.11",
+    "malicious": "10.250.30.12",
+    "rebind": "10.250.30.13",
+    "query": "10.250.30.60",
     "normal_ip": os.getenv("DNSLAB_NORMAL_IP", "203.0.113.100"),  # 靶场"正常"解析结果，默认为文档专用保留地址
     "malicious_ip": "6.6.6.6",
     "rebind_public_ip": "8.8.4.4",
