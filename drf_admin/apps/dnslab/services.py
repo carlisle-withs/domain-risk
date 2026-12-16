@@ -887,7 +887,7 @@ def start_lab(scale=None):
         state["scale"] = scale
         save_state(state)
     regenerate_artifacts(state["scale"], state=state)
-    run_process(compose_command("up", "-d", "--build", "--remove-orphans"))
+    run_process(compose_command("up", "-d", "--build", "--remove-orphans"), timeout=180)
     state = load_state()
     state["last_reload_at"] = now_iso()
     save_state(state)
