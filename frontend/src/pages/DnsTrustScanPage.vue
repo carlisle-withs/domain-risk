@@ -145,11 +145,11 @@ const RISK_CATALOG: RiskCatalogItem[] = [
   },
   {
     code: "ns_name_hijack",
-    label: "NS 名称异常",
+    label: "NS 变更（待确认）",
     severity: "high",
-    description: "权威 NS 主机名发生漂移或替换，说明权威链配置与可信库不一致。",
+    description: "权威 NS 名称与可信基线不一致，常见于域名更换 DNS 服务商，也可能是 NS 被篡改，需确认后刷新基线。",
     method: "权威链完整性校验",
-    signal: "NS 主机名与可信基线不一致",
+    signal: "NS 名称与可信基线不一致",
     color: "#3e8f87"
   },
   {

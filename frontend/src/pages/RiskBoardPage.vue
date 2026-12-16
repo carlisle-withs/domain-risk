@@ -147,7 +147,7 @@ const riskTypeLabels: Record<string, string> = {
   empty_answer: "空应答",
   record_deletion: "记录缺失",
   ns_ip_hijack: "NS IP 异常",
-  ns_name_hijack: "NS 名称异常",
+  ns_name_hijack: "NS 变更（待确认）",
   resolver_divergence: "跨解析器差异"
 };
 

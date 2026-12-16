@@ -1,8 +1,12 @@
+import functools
+import ipaddress
 import json
+import os
 import platform
 import re
 import socket
 import statistics
+import struct
 import subprocess
 import time
 from hashlib import sha256
@@ -67,6 +71,87 @@ PUBLIC_ROOT_HINTS = [
     "202.12.27.33",
 ]
 LAB_TRACE_ROOTS = {"test": ["172.30.0.54"]}
+
+# 探测发包绑定的源地址。机器上若开着代理 TUN（fake-ip），未绑定源地址的本机流量会被策略路由导入 TUN，
+# DNS 应答全部变成 198.18.x.x；绑定物理网卡地址后则按主路由表直连。见 get_probe_source_address。
+# PROBE_BIND_SOURCE_ADDRESS 设为 false 关闭绑定；PROBE_SOURCE_ADDRESS 可指定固定地址（否则自动获取）。
+PROBE_BIND_SOURCE_ENV = "PROBE_BIND_SOURCE_ADDRESS"
+# 单次 DNS 查询超时后的总尝试次数。单次超时多半是网络抖动，重试一次再判，避免把瞬时丢包记成"不可达"或"结果不一致"；设为 1 即不重试。
+PROBE_DNS_QUERY_ATTEMPTS_ENV = "PROBE_DNS_QUERY_ATTEMPTS"
+PROBE_SOURCE_ADDRESS_ENV = "PROBE_SOURCE_ADDRESS"
+PROBE_SOURCE_CACHE_SECONDS = 30
+FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
+_probe_source_cache = {"address": "", "expires_at": 0.0}
+
+
+def _default_route_gateway(route_file="/proc/net/route"):
+    """主路由表里默认路由的网关地址（IPv4），没有则返回空字符串。"""
+    try:
+        with open(route_file, "r", encoding="ascii") as handle:
+            for line in handle:
+                # 列依次为 网卡 目的 网关 标志 ...；目的为 00000000 即默认路由，网关是小端十六进制
+                fields = line.split()
+                if len(fields) >= 3 and fields[1] == "00000000" and fields[2] != "00000000":
+                    return socket.inet_ntoa(struct.pack("<L", int(fields[2], 16)))
+    except (OSError, ValueError):
+        return ""
+    return ""
+
+
+def get_probe_source_address():
+    """探测发包使用的源地址（IPv4），空字符串表示不绑定。
+
+    地址由内核按当前路由给出（默认路由所在网卡的地址），不写死 IP，网卡重连换址后自动跟随；
+    拿不到地址、或拿到的仍是代理 fake-ip 段的地址时返回空串，保持原有行为。
+    """
+    if str(os.getenv(PROBE_BIND_SOURCE_ENV, "true")).strip().lower() in {"0", "false", "no", "off"}:
+        return ""
+    configured = str(os.getenv(PROBE_SOURCE_ADDRESS_ENV, "")).strip()
+    if configured:
+        return configured
+    now = time.monotonic()
+    if now < _probe_source_cache["expires_at"]:
+        return _probe_source_cache["address"]
+    address = ""
+    gateway = _default_route_gateway()
+    if gateway:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            # UDP 的 connect 只做路由选择、不发包：让内核按主路由表挑出源地址
+            probe.connect((gateway, 9))
+            candidate = probe.getsockname()[0]
+            if candidate and ipaddress.ip_address(candidate) not in FAKE_IP_NETWORK:
+                address = candidate
+        except OSError:
+            address = ""
+        finally:
+            probe.close()
+    _probe_source_cache.update(address=address, expires_at=time.monotonic() + PROBE_SOURCE_CACHE_SECONDS)
+    return address
+
+
+def probe_source_for(target):
+    """目标可用的绑定源地址。目标不是 IPv4 字面量时返回空串：IPv6 目标绑不了 IPv4 源地址；
+    域名目标留给系统解析，否则经代理 fake-ip 映射出来的连通性会被破坏。"""
+    try:
+        socket.inet_pton(socket.AF_INET, str(target or "").strip())
+    except OSError:
+        return ""
+    return get_probe_source_address()
+
+
+def make_bound_resolver(host, port, timeout):
+    """配置好服务器的 dnspython Resolver；服务器是 IPv4 时，它发出的查询绑定探测源地址。"""
+    resolver = dns.resolver.Resolver(configure=False)
+    resolver.nameservers = [host]
+    resolver.port = port
+    resolver.timeout = timeout
+    resolver.lifetime = timeout
+    source_address = probe_source_for(host)
+    if source_address:
+        # dnspython 的源地址是 resolve() 的入参而不是属性，这里包一层，调用处不必各自传参
+        resolver.resolve = functools.partial(resolver.resolve, source=source_address, source_port=0)
+    return resolver
 
 
 def normalize_trace_root_servers(values):
@@ -273,11 +358,7 @@ def _resolve_ns_ips(ns_names, resolver_ip, timeout, max_ns_per_hop):
     if not resolver_ip or not ns_names:
         return []
     host, port = split_dns_server(resolver_ip)
-    resolver = dns.resolver.Resolver(configure=False)
-    resolver.nameservers = [host]
-    resolver.port = port
-    resolver.timeout = timeout
-    resolver.lifetime = timeout
+    resolver = make_bound_resolver(host, port, timeout)
     resolved = []
     for ns_name in ns_names[:max_ns_per_hop]:
         for rrtype in ("A", "AAAA"):
@@ -665,7 +746,11 @@ def execute_ping_probe(target, options, region=None, node=None):
     if system == "windows":
         command = ["ping", "-n", str(count), "-w", str(timeout * 1000), host_target]
     else:
-        command = ["ping", "-c", str(count), "-W", str(timeout), host_target]
+        command = ["ping", "-c", str(count), "-W", str(timeout)]
+        source_address = probe_source_for(host_target)
+        if source_address:
+            command += ["-I", source_address]
+        command.append(host_target)
 
     started = time.time()
     try:
@@ -678,7 +763,9 @@ def execute_ping_probe(target, options, region=None, node=None):
         stats = parser.parse(result.stdout or "").as_dict()
         transmitted = int(stats.get("packet_transmit") or 0)
         received = int(stats.get("packet_receive") or 0)
-        loss = float(stats.get("packet_loss_rate") or 100)
+        # 丢包率 0.0 是正常值，不能写成 "or 100"：0.0 会被当成缺失，无丢包反而记成 100%
+        loss_rate = stats.get("packet_loss_rate")
+        loss = float(loss_rate) if loss_rate is not None else 100.0
         avg = stats.get("rtt_avg")
         min_ms = stats.get("rtt_min")
         max_ms = stats.get("rtt_max")
@@ -986,6 +1073,9 @@ def execute_mtr_probe(target, options, region=None, node=None):
         command = ["mtr", "--report", "--json", "-c", str(query_count), "-m", str(max_hops)]
         if numeric:
             command.append("-n")
+        source_address = probe_source_for(host_target)
+        if source_address:
+            command += ["-a", source_address]
         command.append(host_target)
         timeout_seconds = max(20, int(query_count * max(timeout, 1)) + 15)
 
@@ -1075,6 +1165,9 @@ def execute_traceroute_probe(target, options, region=None, node=None):
         command = ["traceroute", "-m", str(max_hops), "-w", str(timeout), "-q", str(query_count)]
         if numeric:
             command.append("-n")
+        source_address = probe_source_for(host_target)
+        if source_address:
+            command += ["-s", source_address]
         command.append(host_target)
         timeout_seconds = max(15, int(max_hops * query_count * max(timeout, 0.2)) + 10)
 
@@ -1191,11 +1284,7 @@ def split_dns_server(value, default_port=53):
 def resolve_authoritative_server(query_name, resolver_ip, timeout):
     zone_domain = infer_zone_domain(query_name, fallback=query_name)
     resolver_host, resolver_port = split_dns_server(resolver_ip)
-    resolver = dns.resolver.Resolver(configure=False)
-    resolver.nameservers = [resolver_host]
-    resolver.port = resolver_port
-    resolver.timeout = timeout
-    resolver.lifetime = timeout
+    resolver = make_bound_resolver(resolver_host, resolver_port, timeout)
     ns_answer = resolver.resolve(zone_domain, "NS")
     ns_target = None
     for item in ns_answer:
@@ -1263,9 +1352,10 @@ def run_single_dns_query(query_name, record_type, resolver_ip, timeout, transpor
     if record_type == "AXFR":
         server = resolver_ip if server_mode == "resolver" else resolve_authoritative_server(query_name, resolver_ip, timeout)
         server, server_port = split_dns_server(server)
+        bind_kwargs = {"source": address} if (address := probe_source_for(server)) else {}
         started = time.time()
         try:
-            transfer = dns.query.xfr(server, query_name, timeout=timeout, lifetime=timeout, port=server_port)
+            transfer = dns.query.xfr(server, query_name, timeout=timeout, lifetime=timeout, port=server_port, **bind_kwargs)
             zone = dns.zone.from_xfr(transfer, relativize=False)
             answer_lines = []
             for name, ttl, rdata in zone.iterate_rdatas():
@@ -1314,10 +1404,35 @@ def run_single_dns_query(query_name, record_type, resolver_ip, timeout, transpor
     )
     if not recursion_desired:
         query.flags &= ~dns.flags.RD
-    started = time.time()
+    query_fn = dns.query.tcp if transport == "tcp" else dns.query.udp
+    # 绑定源地址以绕开代理 TUN（见 get_probe_source_address）
+    bind_kwargs = {"source": address} if (address := probe_source_for(server)) else {}
+    attempts = max(1, int(os.getenv(PROBE_DNS_QUERY_ATTEMPTS_ENV, "2") or 2))
+    response = None
+    for attempt in range(1, attempts + 1):
+        started = time.time()
+        try:
+            response = query_fn(query, server, timeout=timeout, port=server_port, **bind_kwargs)
+            break
+        except dns.exception.Timeout as exc:
+            if attempt >= attempts:
+                return {
+                    "rcode": "TIMEOUT",
+                    "latency_ms": None,
+                    "answer": [],
+                    "authority": [],
+                    "additional": [],
+                    "resolved_ips": [],
+                    "cname_chain": [],
+                    "error_kind": "timeout",
+                    "error_message": str(exc),
+                    "flags": {},
+                    "raw_output": str(exc),
+                    "success": False,
+                    "server_mode": server_mode,
+                }
+    latency_ms = round((time.time() - started) * 1000, 2)
     try:
-        response = dns.query.tcp(query, server, timeout=timeout, port=server_port) if transport == "tcp" else dns.query.udp(query, server, timeout=timeout, port=server_port)
-        latency_ms = round((time.time() - started) * 1000, 2)
         answer_lines = rrset_lines(response.answer)
         authority_lines = rrset_lines(response.authority)
         additional_lines = rrset_lines(response.additional)
@@ -1337,22 +1452,6 @@ def run_single_dns_query(query_name, record_type, resolver_ip, timeout, transpor
             "flags": response_flags_dict(response),
             "raw_output": format_dns_response_output(response, answer_lines, authority_lines, additional_lines, latency_ms),
             "success": rcode == "NOERROR" and bool(answer_lines),
-            "server_mode": server_mode,
-        }
-    except dns.exception.Timeout as exc:
-        return {
-            "rcode": "TIMEOUT",
-            "latency_ms": None,
-            "answer": [],
-            "authority": [],
-            "additional": [],
-            "resolved_ips": [],
-            "cname_chain": [],
-            "error_kind": "timeout",
-            "error_message": str(exc),
-            "flags": {},
-            "raw_output": str(exc),
-            "success": False,
             "server_mode": server_mode,
         }
     except Exception as exc:

@@ -32,7 +32,7 @@ RISK_LABELS = {
     "latency_distribution_anomaly": "延迟分布异常",
     "route_path_anomaly": "路由路径异常",
     "ns_ip_hijack": "NS IP 异常",
-    "ns_name_hijack": "NS 名称异常",
+    "ns_name_hijack": "NS 变更（待确认）",
     "resolver_divergence": "跨解析器结果差异",
     "wildcard_poisoning": "泛解析异常",
     "dns_rebind": "DNS Rebind",

@@ -1,10 +1,10 @@
 $TTL 300
-@ IN SOA ns1.hacker-server.lab. admin.demo-video-0191.test. (
-  2611301057 ; Serial
+@ IN SOA ns1.mining-pool.lab. admin.demo-video-0191.test. (
+  2612021615 ; Serial
   300 ; Refresh
   120 ; Retry
   86400 ; Expire
   60 ) ; Minimum
-@ IN NS ns1.hacker-server.lab.
-@ IN A 203.0.113.100
-www IN A 203.0.113.100
+@ IN NS ns1.mining-pool.lab.
+@ IN A 8.140.205.206
+www IN A 8.140.205.206

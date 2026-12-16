@@ -89,9 +89,9 @@ RISK_REPORT_META = {
         "recommendation": "核对注册局委派和 Glue 配置，确认 NS 地址归属与发布链路完整。",
     },
     "ns_name_hijack": {
-        "title": "重要域服务器篡改NS记录",
-        "description": "NS 主机名与可信基线不一致，权威链存在漂移或替换。",
-        "recommendation": "核查域名委派与权威 NS 名称配置，恢复到可信基线并持续监控。",
+        "title": "NS 变更（待确认）",
+        "description": "权威 NS 名称与可信基线不一致，常见于域名更换 DNS 服务商，也可能是 NS 被篡改。",
+        "recommendation": "先向域名负责人确认是否为预期变更：是则刷新基线；否则核查域名委派并恢复可信 NS 配置。",
     },
     "resolver_divergence": {
         "title": "跨解析器结果差异",

@@ -368,6 +368,9 @@ DNSRISK_DISPATCH_MAX_WORKERS = int(os.getenv('DNSRISK_DISPATCH_MAX_WORKERS', '32
 DNSRISK_TRUST_BUILD_MAX_WORKERS = int(os.getenv('DNSRISK_TRUST_BUILD_MAX_WORKERS', '2'))
 DNSRISK_TRUST_BUILD_EFFECTIVE_CHUNK_SIZE = int(os.getenv('DNSRISK_TRUST_BUILD_EFFECTIVE_CHUNK_SIZE', '100'))
 DNSRISK_TRUST_REVIEW_BATCH_SIZE = int(os.getenv('DNSRISK_TRUST_REVIEW_BATCH_SIZE', '100'))
+# 已关闭的检测方法对应的风险类型（逗号分隔，设为空串即全部恢复）。
+# 解析路径追踪与跨解析器差异对比在现有网络环境下结果不可信，默认关闭，见 dnsrisk/services.py 的 get_disabled_risk_types
+DNSRISK_DISABLED_RISKS = os.getenv('DNSRISK_DISABLED_RISKS', 'resolution_path_anomaly,resolver_divergence')
 # PDF 报告渲染依赖（dnsrisk/reporting.py）：DEBUG 关闭时不再回退到默认的 node / 脚本路径，必须显式配置
 DNSRISK_REPORT_NODE_BIN = os.getenv('DNSRISK_REPORT_NODE_BIN', '').strip()
 DNSRISK_REPORT_PLAYWRIGHT_SCRIPT = os.getenv('DNSRISK_REPORT_PLAYWRIGHT_SCRIPT', '').strip()

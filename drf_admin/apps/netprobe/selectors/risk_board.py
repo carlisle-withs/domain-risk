@@ -122,9 +122,9 @@ DNS_RISK_META = {
         "confidenceTier": "review_required",
     },
     "ns_name_hijack": {
-        "label": "NS 名称异常",
-        "description": "NS 主机名与可信基线不一致，权威链存在漂移或替换。",
-        "recommendation": "核查域名委派与权威 NS 名称配置，恢复到可信基线并持续监控。",
+        "label": "NS 变更（待确认）",
+        "description": "权威 NS 名称与可信基线不一致，常见于域名更换 DNS 服务商，也可能是 NS 被篡改。",
+        "recommendation": "先向域名负责人确认是否为预期变更：是则刷新基线；否则核查域名委派并恢复可信 NS 配置。",
         "severity": "medium",
         "confidenceTier": "review_required",
     },

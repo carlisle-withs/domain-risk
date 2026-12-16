@@ -229,7 +229,34 @@ def get_highest_confidence_tier(risk_types):
 
 
 def build_method_catalog():
-    return [dict(item) for item in OWNERSHIP_METHOD_CATALOG]
+    return get_active_method_catalog()
+
+
+# 已关闭的检测方法所对应的风险类型（环境变量 DNSRISK_DISABLED_RISKS，逗号分隔；设为空串即全部恢复）。
+# 解析路径追踪与跨解析器差异对比在云机和校园网环境下都得不到可信结果：追踪查询被网络侧代答或超时即判异常，
+# 多解析器的差异多来自 CDN 就近解析和单次超时。默认关闭：不再产生这两类判定，也不再发起对应查询。
+DEFAULT_DISABLED_RISKS = ["resolution_path_anomaly", "resolver_divergence"]
+
+
+def get_disabled_risk_types():
+    raw = getattr(settings, "DNSRISK_DISABLED_RISKS", None)
+    if raw is None:
+        raw = ",".join(DEFAULT_DISABLED_RISKS)
+    items = raw if isinstance(raw, (list, tuple, set)) else str(raw).replace("，", ",").split(",")
+    return {str(item).strip().lower() for item in items if str(item).strip()}
+
+
+def is_risk_disabled(risk_type):
+    return str(risk_type or "").strip().lower() in get_disabled_risk_types()
+
+
+def get_active_stable_risks():
+    return [item for item in STABLE_BATCH_RISKS if not is_risk_disabled(item)]
+
+
+def get_active_method_catalog():
+    disabled = get_disabled_risk_types()
+    return [dict(item) for item in OWNERSHIP_METHOD_CATALOG if not set(item["riskTypes"]) <= disabled]
 
 
 def get_method_code_by_risk(risk_type):
@@ -1077,6 +1104,8 @@ def create_or_update_verdict(host, snapshot, risk_type, status, summary_message,
 
 
 def _evaluate_risk(snapshot, allowed_risks, risk_type, status, summary_message, evidence):
+    if is_risk_disabled(risk_type):
+        return
     if allowed_risks is not None and risk_type not in allowed_risks:
         return
     create_or_update_verdict(snapshot.host, snapshot, risk_type, status, summary_message, evidence)
@@ -1244,7 +1273,7 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         allowed_risks,
         "ns_name_hijack",
         DnsRiskVerdictLatest.STATUS_SUSPICIOUS if baseline_ns_names and observed_ns_names and baseline_ns_names != observed_ns_names else DnsRiskVerdictLatest.STATUS_NORMAL,
-        "需复核异常：权威 NS 名称与可信基线不一致，需复核是否为预期变更" if baseline_ns_names and observed_ns_names and baseline_ns_names != observed_ns_names else "未发现需要复核的 NS 名称偏差",
+        "需复核异常：NS 变更，待确认。权威 NS 名称与可信基线不一致（常见于域名更换 DNS 服务商），确认后请刷新基线" if baseline_ns_names and observed_ns_names and baseline_ns_names != observed_ns_names else "未发现需要复核的 NS 名称变更",
         ns_name_evidence,
     )
     _evaluate_risk(
@@ -1468,6 +1497,8 @@ def _probe_resolver_consensus(host, resolver_pool, timeout_seconds):
 
 
 def evaluate_resolver_divergence(snapshot, resolver_pool, timeout_seconds=3, allowed_risks=None):
+    if is_risk_disabled("resolver_divergence"):
+        return None
     if allowed_risks is not None and "resolver_divergence" not in allowed_risks:
         return None
     if not snapshot or not snapshot.host_id:
@@ -2658,6 +2689,8 @@ def _build_scan_probe_options(job, host):
         "transport": "udp",
         "server_mode": "resolver",
         "compare_with_trust": True,
+        # 解析路径分析关闭时不必再做链路追踪（批量扫描里追踪结果只供该方法使用）
+        "trace_resolution_path": not is_risk_disabled("resolution_path_anomaly"),
         "query_plan": build_batch_scan_query_plan(host),
     }
 
@@ -3378,7 +3411,7 @@ def create_scan_job(
         "resolverPool": normalize_resolver_pool(resolver, resolver_pool),
         "keyword": str(keyword or ""),
         "limit": int(limit or 0),
-        "stableRisks": STABLE_BATCH_RISKS,
+        "stableRisks": get_active_stable_risks(),
     }
     if extra_filters:
         filters_payload.update(dict(extra_filters or {}))
@@ -3878,8 +3911,8 @@ def get_ownership_kpi_payload(environment=DnsTrustDomain.ENV_PROD):
         "estimatedDetectionSeconds": estimated_detection_seconds,
         "detectionQualified": estimated_detection_seconds is not None and estimated_detection_seconds <= 120,
         "methodTargetCount": 3,
-        "supportedMethodCount": len(OWNERSHIP_METHOD_CATALOG),
-        "methodQualified": len(OWNERSHIP_METHOD_CATALOG) >= 3,
+        "supportedMethodCount": len(get_active_method_catalog()),
+        "methodQualified": len(get_active_method_catalog()) >= 3,
         "accuracyPercent": accuracy_percent,
         "methodCatalog": build_method_catalog(),
         "enabledProfileCount": len(profiles),

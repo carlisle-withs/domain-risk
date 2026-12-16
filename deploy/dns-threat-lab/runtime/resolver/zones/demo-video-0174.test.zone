@@ -1,10 +1,10 @@
 $TTL 300
 @ IN SOA ns1.demo-video-0174.test. admin.demo-video-0174.test. (
-  2611301057 ; Serial
+  2612021615 ; Serial
   300 ; Refresh
   120 ; Retry
   86400 ; Expire
   60 ) ; Minimum
 @ IN NS ns1.demo-video-0174.test.
-ns1 IN A 203.0.113.100
-@ IN A 203.0.113.100
+ns1 IN A 8.140.205.206
+@ IN A 8.140.205.206

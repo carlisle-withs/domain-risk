@@ -2,7 +2,7 @@ import json
 from unittest import mock
 
 from django.db import models
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from dnsrisk import services as dnsrisk_services
@@ -365,6 +365,7 @@ class DnsRiskServicesTestCase(TestCase):
             )
         return snapshot
 
+    @override_settings(DNSRISK_DISABLED_RISKS="")
     def test_resolution_trace_normal_does_not_mark_anomaly(self):
         snapshot = self._create_trace_snapshot(
             {
@@ -379,6 +380,7 @@ class DnsRiskServicesTestCase(TestCase):
         verdict = DnsRiskVerdictLatest.objects.get(host=snapshot.host, risk_type="resolution_path_anomaly")
         self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
 
+    @override_settings(DNSRISK_DISABLED_RISKS="")
     def test_resolution_trace_failure_marks_anomaly_with_method(self):
         snapshot = self._create_trace_snapshot(
             {
@@ -397,6 +399,7 @@ class DnsRiskServicesTestCase(TestCase):
         self.assertEqual(summary["methodCode"], "resolution_path_analysis")
         self.assertEqual(summary["methodLabel"], "解析路径分析")
 
+    @override_settings(DNSRISK_DISABLED_RISKS="")
     def test_resolution_trace_terminal_ns_mismatch_marks_anomaly(self):
         snapshot = self._create_trace_snapshot(
             {
@@ -412,6 +415,7 @@ class DnsRiskServicesTestCase(TestCase):
         self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_SUSPICIOUS)
         self.assertIn("terminal_ns_mismatch", verdict.evidence["traceMismatchReasons"])
 
+    @override_settings(DNSRISK_DISABLED_RISKS="")
     def test_resolution_trace_terminal_ip_mismatch_marks_anomaly(self):
         snapshot = self._create_trace_snapshot(
             {
@@ -467,6 +471,7 @@ class DnsRiskServicesTestCase(TestCase):
         self.assertGreater(verdict.update_time, stale + timezone.timedelta(days=29))
         self.assertEqual(verdict.update_time, verdict.detected_at)
 
+    @override_settings(DNSRISK_DISABLED_RISKS="")
     def test_resolution_trace_ignores_timeout_recovered_by_next_server(self):
         snapshot = self._create_trace_snapshot(
             {
@@ -487,6 +492,7 @@ class DnsRiskServicesTestCase(TestCase):
         self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
         self.assertEqual(verdict.evidence["traceMismatchReasons"], [])
 
+    @override_settings(DNSRISK_DISABLED_RISKS="")
     def test_resolution_trace_whole_hop_timeout_still_marks_anomaly(self):
         snapshot = self._create_trace_snapshot(
             {
@@ -509,6 +515,7 @@ class DnsRiskServicesTestCase(TestCase):
         self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_SUSPICIOUS)
         self.assertEqual(verdict.evidence["traceMismatchReasons"], ["critical_path_failed", "root_timeout"])
 
+    @override_settings(DNSRISK_DISABLED_RISKS="")
     def test_resolution_trace_terminal_ns_prefers_authoritative_ns(self):
         snapshot = self._create_trace_snapshot(
             {
@@ -525,6 +532,7 @@ class DnsRiskServicesTestCase(TestCase):
         self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
         self.assertEqual(verdict.evidence["terminalNs"], ["ns1.example.com"])
 
+    @override_settings(DNSRISK_DISABLED_RISKS="")
     def test_resolution_trace_terminal_ns_falls_back_to_referral_without_authority_ns(self):
         snapshot = self._create_trace_snapshot(
             {
@@ -658,6 +666,7 @@ class DnsRiskServicesTestCase(TestCase):
         self.assertEqual(verdict.evidence["collectionStatus"], "failed")
         self.assertEqual(verdict.evidence["baselineStatus"], "ready")
 
+    @override_settings(DNSRISK_DISABLED_RISKS="")
     def test_evaluate_resolver_divergence_marks_suspicious(self):
         snapshot = record_dns_observation(
             None,
@@ -711,6 +720,7 @@ class DnsRiskServicesTestCase(TestCase):
         verdict = DnsRiskVerdictLatest.objects.get(host=self.host, risk_type="resolver_divergence")
         self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_SUSPICIOUS)
 
+    @override_settings(DNSRISK_DISABLED_RISKS="")
     def test_evaluate_resolver_divergence_ignores_public_a_pool_variance(self):
         snapshot = record_dns_observation(
             None,
@@ -747,6 +757,7 @@ class DnsRiskServicesTestCase(TestCase):
         verdict = DnsRiskVerdictLatest.objects.get(host=self.host, risk_type="resolver_divergence")
         self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
 
+    @override_settings(DNSRISK_DISABLED_RISKS="")
     def test_evaluate_resolver_divergence_ignores_cname_flattening_variance(self):
         snapshot = record_dns_observation(
             None,
@@ -1573,3 +1584,43 @@ class DnsRiskServicesTestCase(TestCase):
         self.assertEqual(payload["recentNormalHostCount"], 1)
         self.assertGreaterEqual(payload["supportedMethodCount"], 3)
         self.assertTrue(payload["methodQualified"])
+
+    # 关闭的检测方法不再产生判定（见 services.get_disabled_risk_types）
+    def test_disabled_methods_produce_no_verdict_by_default(self):
+        self.assertEqual(
+            {item["code"] for item in dnsrisk_services.get_active_method_catalog()},
+            {"availability_baseline_validation", "authority_chain_integrity", "latency_distribution_analysis", "route_path_analysis"},
+        )
+        snapshot = self._create_trace_snapshot(
+            {"status": "failed", "terminalNs": [], "terminalIps": [], "errors": [{"role": "tld", "type": "timeout", "message": "timed out"}], "rawSummary": "status=failed"}
+        )
+        evaluate_snapshot(snapshot, allowed_risks=["resolution_path_anomaly"])
+        self.assertFalse(DnsRiskVerdictLatest.objects.filter(host=snapshot.host, risk_type="resolution_path_anomaly").exists())
+        self.assertIsNone(evaluate_resolver_divergence(snapshot, resolver_pool=["223.5.5.5", "119.29.29.29"], allowed_risks=["resolver_divergence"]))
+
+    def test_disabled_methods_can_be_reenabled_by_setting(self):
+        with override_settings(DNSRISK_DISABLED_RISKS=""):
+            self.assertEqual(dnsrisk_services.get_disabled_risk_types(), set())
+            self.assertEqual(len(dnsrisk_services.build_method_catalog()), len(dnsrisk_services.OWNERSHIP_METHOD_CATALOG))
+        with override_settings(DNSRISK_DISABLED_RISKS="unreach"):
+            self.assertEqual(dnsrisk_services.get_disabled_risk_types(), {"unreach"})
+            self.assertNotIn("unreach", dnsrisk_services.get_active_stable_risks())
+
+    def test_scan_probe_options_skip_trace_when_resolution_path_disabled(self):
+        job = DnsBatchScanJob.objects.create(
+            environment="prod", resolver_ip="223.5.5.5", timeout_seconds=3, concurrency=1, total_hosts=1, total_domains=1
+        )
+        with override_settings(DNSRISK_DISABLED_RISKS="resolution_path_anomaly"):
+            self.assertFalse(dnsrisk_services._build_scan_probe_options(job, self.host)["trace_resolution_path"])
+        with override_settings(DNSRISK_DISABLED_RISKS=""):
+            self.assertTrue(dnsrisk_services._build_scan_probe_options(job, self.host)["trace_resolution_path"])
+
+    def test_ns_name_change_is_reported_as_change_to_confirm(self):
+        snapshot = self._create_trace_snapshot({"status": "complete", "terminalNs": ["ns2.example.com"], "terminalIps": ["1.1.1.54"], "errors": [], "rawSummary": "status=complete"})
+        snapshot.records.filter(rrtype="NS").update(rrvalue="ns2.example.com")
+        evaluate_snapshot(snapshot, allowed_risks=["ns_name_hijack"])
+        verdict = DnsRiskVerdictLatest.objects.get(host=snapshot.host, risk_type="ns_name_hijack")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_SUSPICIOUS)
+        self.assertIn("NS 变更，待确认", verdict.summary_message)
+        self.assertNotIn("劫持", verdict.summary_message)
+        self.assertEqual(dnsrisk_services.get_risk_confidence_tier("ns_name_hijack"), "review_required")
