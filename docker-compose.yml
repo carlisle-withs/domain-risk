@@ -47,6 +47,9 @@ services:
       - --collation-server=utf8mb4_general_ci
       - --max_allowed_packet=512M
       - --innodb_buffer_pool_size=1G
+      - --innodb-flush-log-at-trx-commit=2
+      - --innodb-redo-log-capacity=1G
+      - --skip-log-bin
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-${DB_PASSWORD}}
       MYSQL_DATABASE: ${DB_NAME:-dns}
