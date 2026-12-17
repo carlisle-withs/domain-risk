@@ -201,3 +201,44 @@ class ResolverConsensusNoiseTests(TestCase):
         with mock.patch("dnsrisk.risk_rules.settings") as settings_mock:
             settings_mock.DNSRISK_DEFAULT_RESOLVER_POOL = ["223.5.5.5", "8.8.8.8"]
             self.assertEqual(normalize_resolver_pool("223.5.5.5"), ["223.5.5.5", "8.8.8.8"])
+
+
+class ResolverConsensusMalformedNsTests(TestCase):
+    def test_cname_only_ns_answer_is_not_divergence(self):
+        from unittest import mock
+        from dnsrisk.risk_rules import probe_resolver_consensus
+
+        domain = DnsTrustDomain.objects.create(domain="ns-malformed.example", environment="prod")
+        host = DnsTrustHost.objects.create(domain=domain, fqdn="ns-malformed.example")
+
+        def fake_query(**kwargs):
+            if kwargs["resolver_ip"] == "8.8.8.8" and kwargs["record_type"] == "NS":
+                return {
+                    "rcode": "NOERROR",
+                    "answer": ["ns-malformed.example. 60 IN CNAME target.example."],
+                    "error_kind": "",
+                    "error_message": "",
+                }
+            if kwargs["record_type"] == "NS":
+                return {
+                    "rcode": "NOERROR",
+                    "answer": ["ns-malformed.example. 60 IN NS ns1.example."],
+                    "error_kind": "",
+                    "error_message": "",
+                }
+            return {
+                "rcode": "NOERROR",
+                "answer": ["ns-malformed.example. 60 IN CNAME target.example."],
+                "error_kind": "",
+                "error_message": "",
+            }
+
+        with mock.patch("netprobe.services.executors.run_single_dns_query", side_effect=fake_query), mock.patch(
+            "dnsrisk.risk_rules.settings"
+        ) as settings_mock:
+            settings_mock.DNSRISK_RESOLVER_TRANSPORT = "tcp"
+            settings_mock.DNSRISK_DEFAULT_RESOLVER_POOL = ["223.5.5.5", "8.8.8.8"]
+            consensus = probe_resolver_consensus(host, ["223.5.5.5", "8.8.8.8"], 2)
+
+        self.assertFalse(consensus["divergence"])
+        self.assertEqual(consensus["divergentKeys"], [])

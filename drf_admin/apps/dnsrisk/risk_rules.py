@@ -1199,8 +1199,21 @@ def probe_resolver_consensus(host, resolver_pool, timeout_seconds):
                     }
                 )
                 continue
+            signature = _extract_signature_from_dns_result(probe["query_name"], probe["record_type"], result)
+            if probe["record_type"] == "NS" and not any(str(v).startswith("NS:") for v in (signature.get("values") or [])):
+                # 部分解析器对畸形 CNAME@apex 只返回 CNAME、不返回 NS，属于解析器行为差异/无效样本，不作为分歧
+                errors.append(
+                    {
+                        "resolver": resolver_ip,
+                        "queryName": probe["query_name"],
+                        "recordType": probe["record_type"],
+                        "error": "no NS answer",
+                        "rcode": rcode,
+                    }
+                )
+                continue
             key = "%s/%s" % (probe["query_name"], probe["record_type"])
-            resolver_signatures[key] = _extract_signature_from_dns_result(probe["query_name"], probe["record_type"], result)
+            resolver_signatures[key] = signature
         if resolver_signatures:
             signatures[resolver_ip] = resolver_signatures
     divergent_keys = _find_material_resolver_divergence_keys(signatures)
