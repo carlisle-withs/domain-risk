@@ -29,13 +29,13 @@ class AgentConfig(object):
         self.celery_concurrency = int(
             os.getenv("PROBE_AGENT_CELERY_CONCURRENCY", str(max(self.step_workers, 1)))
         )
-        self.celery_task_timeout = int(os.getenv("PROBE_AGENT_CELERY_TASK_TIMEOUT", "60"))
+        self.celery_task_timeout = int(os.getenv("PROBE_AGENT_CELERY_TASK_TIMEOUT", "600"))
         self.celery_prefetch_multiplier = int(os.getenv("PROBE_AGENT_CELERY_PREFETCH_MULTIPLIER", "1"))
         # 生成到 .env 里的值可能是空串，空串也按"未配置"处理，退回上一级
         self.celery_broker_url = (
             os.getenv("PROBE_AGENT_CELERY_BROKER_URL")
             or os.getenv("CELERY_BROKER_URL")
-            or "redis://127.0.0.1:6379/2"
+            or "redis://127.0.0.1:6379/5"
         )
         self.celery_result_backend = (
             os.getenv("PROBE_AGENT_CELERY_RESULT_BACKEND")

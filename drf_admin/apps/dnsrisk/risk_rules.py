@@ -1,0 +1,1224 @@
+# -*- coding: utf-8 -*-
+"""DNS 风险判定规则模块（由 services.py 拆分而来）。
+
+本模块只承载“风险判定”相关职责：
+- 风险常量目录（风险顺序/严重级别/置信分层/方法目录/默认解析器池）
+- 置信分层与方法标签辅助函数
+- 证据构建：记录指纹与缺失判定、NS/IP 失配判定、解析路径证据、延迟分布证据、路由路径证据
+- 快照判定入口 evaluate_snapshot
+- 跨解析器分歧判定 evaluate_resolver_divergence 及其辅助函数
+
+dnsrisk.services 仍然按原名再导出这里的全部符号，
+因此 `from dnsrisk.services import evaluate_snapshot` 等既有调用点与测试无需改动。
+"""
+import json
+import statistics
+import sys
+from collections import OrderedDict, defaultdict
+
+import tldextract
+from django.db import IntegrityError
+from django.utils import timezone
+
+from dnsrisk.models import (
+    DnsBatchScanResult,
+    DnsObservationMethodEvidence,
+    DnsRiskVerdictLatest,
+    DnsTrustRecordBaseline,
+)
+
+RISK_ORDER = [
+    "unreach",
+    "no_service",
+    "refused",
+    "empty_answer",
+    "record_deletion",
+    "resolution_path_anomaly",
+    "latency_distribution_anomaly",
+    "route_path_anomaly",
+    "ns_ip_hijack",
+    "ns_name_hijack",
+    "resolver_divergence",
+    "wildcard_poisoning",
+    "dns_rebind",
+    "axfr_exposed",
+]
+
+
+RISK_SEVERITY = {
+    "unreach": "high",
+    "no_service": "high",
+    "refused": "high",
+    "empty_answer": "medium",
+    "record_deletion": "medium",
+    "resolution_path_anomaly": "high",
+    "latency_distribution_anomaly": "medium",
+    "route_path_anomaly": "medium",
+    "ns_ip_hijack": "medium",
+    "ns_name_hijack": "medium",
+    "resolver_divergence": "medium",
+    "wildcard_poisoning": "high",
+    "dns_rebind": "critical",
+    "axfr_exposed": "high",
+}
+
+HIGH_CONFIDENCE_RISKS = {
+    "unreach",
+    "no_service",
+    "refused",
+}
+
+REVIEW_REQUIRED_RISKS = {
+    "empty_answer",
+    "record_deletion",
+    "resolution_path_anomaly",
+    "latency_distribution_anomaly",
+    "route_path_anomaly",
+    "ns_ip_hijack",
+    "ns_name_hijack",
+    "resolver_divergence",
+}
+
+
+STABLE_BATCH_RISKS = [
+    "unreach",
+    "no_service",
+    "refused",
+    "empty_answer",
+    "record_deletion",
+    "resolution_path_anomaly",
+    "latency_distribution_anomaly",
+    "route_path_anomaly",
+    "ns_ip_hijack",
+    "ns_name_hijack",
+    "resolver_divergence",
+]
+
+UNSUPPORTED_PUBLIC_RISKS = [
+    "wildcard_poisoning",
+    "axfr_exposed",
+    "dns_rebind",
+]
+
+SEVERITY_RANK = {
+    "critical": 4,
+    "high": 3,
+    "medium": 2,
+    "low": 1,
+    "": 0,
+}
+
+
+OWNERSHIP_METHOD_CATALOG = [
+    {
+        "code": "availability_baseline_validation",
+        "label": "服务可达性与记录基线校验",
+        "description": "通过可达性、RCODE 和主记录基线比对发现停服、拒绝服务、空应答与记录缺失。",
+        "riskTypes": ["unreach", "no_service", "refused", "empty_answer", "record_deletion"],
+    },
+    {
+        "code": "authority_chain_integrity",
+        "label": "权威链完整性校验",
+        "description": "通过 NS / SOA / Glue / AXFR / 泛解析 等链路特征识别所有权相关权威链异常。",
+        "riskTypes": ["ns_ip_hijack", "ns_name_hijack", "wildcard_poisoning", "dns_rebind", "axfr_exposed"],
+    },
+    {
+        "code": "resolution_path_analysis",
+        "label": "解析路径分析",
+        "description": "从 Root/TLD/Auth 逐跳追踪解析路径，识别关键路径失败、终端 NS 偏离和 Glue/Auth IP 完全失配。",
+        "riskTypes": ["resolution_path_anomaly"],
+    },
+    {
+        "code": "latency_distribution_analysis",
+        "label": "延迟分布分析",
+        "description": "对终端权威 NS/Auth IP 进行多次 DNS 查询采样，基于历史正常基线识别延迟分布异常。",
+        "riskTypes": ["latency_distribution_anomaly"],
+    },
+    {
+        "code": "route_path_analysis",
+        "label": "路由路径分析",
+        "description": "对终端权威 NS/Auth IP 执行 MTR/Traceroute，基于历史正常基线识别路径不可达、跳数和路径指纹异常。",
+        "riskTypes": ["route_path_anomaly"],
+    },
+    {
+        "code": "cross_resolver_consensus",
+        "label": "跨解析器差异对比",
+        "description": "使用多家公共解析器交叉复核同一域名的应答是否收敛，用于识别运营实体间的异常解析差异。",
+        "riskTypes": ["resolver_divergence"],
+    },
+]
+
+DEFAULT_MONITOR_RESOLVER_POOL = ["223.5.5.5", "119.29.29.29", "180.76.76.76"]
+
+
+def json_dumps(value, default):
+    return json.dumps(value if value is not None else default, ensure_ascii=False)
+
+
+def get_risk_confidence_tier(risk_type):
+    if risk_type in HIGH_CONFIDENCE_RISKS:
+        return "high_confidence"
+    if risk_type in REVIEW_REQUIRED_RISKS:
+        return "review_required"
+    return ""
+
+
+def get_risk_confidence_label(risk_type):
+    tier = get_risk_confidence_tier(risk_type)
+    if tier == "high_confidence":
+        return "高置信异常"
+    if tier == "review_required":
+        return "需复核异常"
+    return ""
+
+
+def get_highest_confidence_tier(risk_types):
+    normalized = [get_risk_confidence_tier(item) for item in (risk_types or []) if get_risk_confidence_tier(item)]
+    if "high_confidence" in normalized:
+        return "high_confidence"
+    if "review_required" in normalized:
+        return "review_required"
+    return ""
+
+
+def build_method_catalog():
+    return [dict(item) for item in OWNERSHIP_METHOD_CATALOG]
+
+
+def get_method_code_by_risk(risk_type):
+    for item in OWNERSHIP_METHOD_CATALOG:
+        if risk_type in item["riskTypes"]:
+            return item["code"]
+    return ""
+
+
+def get_method_label_by_code(method_code):
+    for item in OWNERSHIP_METHOD_CATALOG:
+        if item["code"] == method_code:
+            return item["label"]
+    return ""
+
+
+def normalize_resolver_pool(primary_resolver, resolver_pool=None):
+    """归一化解析器池：主解析器在前，去重后最多保留 5 个。
+
+    空池（None、[] 或全是空白）等价于“用默认池”。扫描任务 API、监测 profile、情报扫描
+    三个入口因此行为一致，跨解析器分歧复核不会因为调用方传了空列表而被静默跳过。
+    需要显式关闭跨解析器复核时，传入只含主解析器自身的池（归一化后不足 2 个，
+    evaluate_resolver_divergence 会跳过），或从 allowed_risks 里去掉 resolver_divergence。
+    """
+    values = []
+    seen = set()
+    pool = [str(item or "").strip() for item in (resolver_pool or [])]
+    pool = [item for item in pool if item]
+    if not pool:
+        pool = list(DEFAULT_MONITOR_RESOLVER_POOL)
+    for resolver in [primary_resolver] + pool:
+        current = str(resolver or "").strip()
+        if not current or current in seen:
+            continue
+        seen.add(current)
+        values.append(current)
+    return values[:5]
+
+
+def normalize_name(value):
+    return str(value or "").strip().rstrip(".").lower()
+
+
+def infer_zone_domain(fqdn, fallback=""):
+    value = normalize_name(fqdn)
+    if not value:
+        value = normalize_name(fallback)
+    if not value:
+        return ""
+    extracted = tldextract.extract(value)
+    if extracted.domain and extracted.suffix:
+        return normalize_name("%s.%s" % (extracted.domain, extracted.suffix))
+    labels = value.split(".")
+    if len(labels) <= 2:
+        return value
+    return ".".join(labels[-2:])
+
+
+def classify_ip_class(value):
+    import ipaddress
+
+    try:
+        ip_obj = ipaddress.ip_address(str(value).strip())
+    except ValueError:
+        return ""
+    if ip_obj.is_private:
+        return "private"
+    if ip_obj.is_global:
+        return "public"
+    return "reserved"
+
+
+def classify_value_kind(rrtype, rrvalue):
+    rrtype = str(rrtype or "").upper()
+    if rrtype in {"A", "AAAA"}:
+        return "ip"
+    if rrtype in {"NS", "CNAME", "PTR"}:
+        return "domain"
+    return "text"
+
+
+def parse_rr_line(line):
+    text = str(line or "").strip()
+    if not text:
+        return None
+    parts = text.split()
+    if len(parts) < 4:
+        return None
+    rrname = normalize_name(parts[0])
+    ttl = None
+    cursor = 1
+    if cursor < len(parts) and parts[cursor].isdigit():
+        ttl = int(parts[cursor])
+        cursor += 1
+    if cursor < len(parts) and parts[cursor].upper() == "IN":
+        cursor += 1
+    if cursor >= len(parts):
+        return None
+    rrtype = parts[cursor].upper()
+    rrvalue = " ".join(parts[cursor + 1 :]).strip()
+    value_kind = classify_value_kind(rrtype, rrvalue)
+    return {
+        "rrname": rrname,
+        "rrtype": rrtype,
+        "rrvalue": rrvalue,
+        "ttl": ttl,
+        "value_kind": value_kind,
+        "ip_class": classify_ip_class(rrvalue) if value_kind == "ip" else "",
+        "raw_line": text,
+    }
+
+
+def get_zone_reference_host(host):
+    if not host or not host.domain_id:
+        return host
+    exact = host.domain.hosts.filter(fqdn=host.domain.domain, enabled=True).first()
+    return exact or host
+
+
+def get_zone_related_baseline_records(zone_host, zone_domain):
+    if not zone_host:
+        return []
+    apex_records = list(zone_host.baseline_records.all())
+    baseline_ns_names = {
+        normalize_name(value)
+        for value in values_from_records(apex_records, rrtype="NS", rrname=zone_domain)
+        if normalize_name(value)
+    }
+    if not baseline_ns_names:
+        return apex_records
+    related_records = list(apex_records)
+    for ns_host in zone_host.domain.hosts.filter(fqdn__in=list(baseline_ns_names), enabled=True).prefetch_related("baseline_records"):
+        related_records.extend(list(ns_host.baseline_records.all()))
+    return related_records
+
+
+def values_from_records(records, rrtype=None, rrname=None, section=None):
+    result = []
+    for record in records:
+        if rrtype and record.rrtype.upper() != rrtype.upper():
+            continue
+        if section and record.section != section:
+            continue
+        if rrname and normalize_name(record.rrname) != normalize_name(rrname):
+            continue
+        result.append(record.rrvalue.strip())
+    return result
+
+
+def _normalize_primary_record_fingerprint(rrtype, rrvalue):
+    record_type = str(rrtype or "").upper().strip()
+    record_value = str(rrvalue or "").strip()
+    if not record_type or not record_value:
+        return None
+    if record_type in {"A", "AAAA"}:
+        return (record_type, "__present__")
+    if record_type == "SOA":
+        parts = record_value.split()
+        return (record_type, normalize_name(parts[0]) if parts else "")
+    if record_type in {"NS", "CNAME", "PTR"}:
+        return (record_type, normalize_name(record_value))
+    return (record_type, record_value)
+
+
+def _build_primary_record_fingerprints(records, fqdn, required_only=False):
+    fingerprints = set()
+    normalized_fqdn = normalize_name(fqdn)
+    for record in records:
+        if getattr(record, "section", "") != DnsTrustRecordBaseline.SECTION_ANSWER:
+            continue
+        if normalize_name(getattr(record, "rrname", "")) != normalized_fqdn:
+            continue
+        if required_only and getattr(record, "is_required", True) is False:
+            continue
+        fingerprint = _normalize_primary_record_fingerprint(
+            getattr(record, "rrtype", ""),
+            getattr(record, "rrvalue", ""),
+        )
+        if fingerprint:
+            fingerprints.add(fingerprint)
+    return fingerprints
+
+
+def _material_record_deletion_state(host_records, observed_records, fqdn, rcode):
+    expected_fingerprints = _build_primary_record_fingerprints(host_records, fqdn, required_only=True)
+    observed_fingerprints = _build_primary_record_fingerprints(observed_records, fqdn)
+    if not expected_fingerprints:
+        return False, expected_fingerprints, observed_fingerprints
+    if str(rcode or "").upper() == "NXDOMAIN":
+        return True, expected_fingerprints, observed_fingerprints
+    return False, expected_fingerprints, observed_fingerprints
+
+
+def _material_ns_ip_mismatch(expected_ips, observed_ips):
+    normalized_expected = {str(item or "").strip() for item in expected_ips if str(item or "").strip()}
+    normalized_observed = {str(item or "").strip() for item in observed_ips if str(item or "").strip()}
+    if not normalized_expected or not normalized_observed:
+        return False
+    return normalized_expected.isdisjoint(normalized_observed)
+
+
+def _normalize_dns_value_set(values):
+    return {normalize_name(item) for item in values or [] if normalize_name(item)}
+
+
+def _normalize_ip_value_set(values):
+    return {str(item or "").strip() for item in values or [] if str(item or "").strip()}
+
+
+def _resolution_trace_summary(trace):
+    if not isinstance(trace, dict):
+        return ""
+    return str(trace.get("rawSummary") or "").strip()
+
+
+_TRACE_ERROR_RCODES = {"TIMEOUT", "DNSERROR", "SERVFAIL", "REFUSED"}
+
+
+def _trace_hops(trace):
+    hops = trace.get("hops") if isinstance(trace, dict) else None
+    return [hop for hop in (hops or []) if isinstance(hop, dict)]
+
+
+def _trace_hop_failed(hop):
+    return bool(str(hop.get("errorKind") or "")) or str(hop.get("rcode") or "") in _TRACE_ERROR_RCODES
+
+
+def _trace_recovered_hop_indexes(trace):
+    # 同一跳里只要有服务器成功应答，其余服务器的超时/错误已被兜底，不算路径异常
+    return {hop.get("index") for hop in _trace_hops(trace) if not _trace_hop_failed(hop)}
+
+
+def _trace_terminal_ns(trace):
+    # 终端 NS 以最终应答的权威自己给出的 NS 为准，权威没带 NS 时才退回上级委派
+    for hop in reversed(_trace_hops(trace)):
+        flags = hop.get("flags") if isinstance(hop.get("flags"), dict) else {}
+        if _trace_hop_failed(hop) or not (flags.get("aa") or hop.get("answer")):
+            continue
+        values = sorted(_normalize_dns_value_set(hop.get("answerNs") or hop.get("ns") or []))
+        if values:
+            return values
+    return sorted(_normalize_dns_value_set(trace.get("terminalNs") or []))
+
+
+def _ns_provider_zones(names):
+    # NS 主机名所属的注册域，如 a1.share-dns.com -> share-dns.com，用于判断是否同一批 NS 服务商
+    zones = set()
+    for name in names:
+        zones.add(infer_zone_domain(name) or normalize_name(name))
+    return zones
+
+
+def _ns_sets_materially_differ(baseline_ns, terminal_ns, zone_domain=""):
+    # 权威自报的 NS 与基线不完全相等很常见：子集、第三方服务商按套餐/节点分配的主机名不同（a1/a12）。
+    # 有交集不算；没有交集时，只要还落在同一家 NS 服务商（注册域有重合）也不算。
+    # 域名自己的 NS 主机（与域名同注册域）改名不在此列：那是域名所有者才会做的改动，照常报出
+    if set(baseline_ns) & set(terminal_ns):
+        return False
+    baseline_zones = _ns_provider_zones(baseline_ns)
+    terminal_zones = _ns_provider_zones(terminal_ns)
+    asset_zone = infer_zone_domain(zone_domain)
+    if asset_zone and asset_zone in baseline_zones | terminal_zones:
+        return True
+    return baseline_zones.isdisjoint(terminal_zones)
+
+
+def _build_resolution_path_evidence(snapshot, zone_domain, baseline_ns_names, baseline_ns_glue):
+    trace = (snapshot.flags or {}).get("resolutionTrace") if snapshot else None
+    evidence = {
+        "resolutionTraceSummary": _resolution_trace_summary(trace),
+        "baselineChain": [],
+        "observedChain": [],
+        "traceMismatchReasons": [],
+    }
+    if not isinstance(trace, dict):
+        return False, evidence, "未采集解析路径追踪证据"
+
+    baseline_ns = sorted(_normalize_dns_value_set(baseline_ns_names))
+    baseline_ips = sorted(_normalize_ip_value_set(baseline_ns_glue))
+    terminal_ns = _trace_terminal_ns(trace)
+    terminal_ips = sorted(_normalize_ip_value_set(trace.get("terminalIps") or []))
+    trace_status = str(trace.get("status") or "")
+    errors = trace.get("errors") or []
+    observed_hops = []
+    for hop in trace.get("hops") or []:
+        role = str(hop.get("role") or "hop")
+        ns_values = hop.get("answerNs") or hop.get("ns") or []
+        glue_values = hop.get("glueIps") or []
+        observed_hops.append(
+            {
+                "role": role,
+                "server": hop.get("server") or "",
+                "rcode": hop.get("rcode") or "",
+                "ns": sorted(_normalize_dns_value_set(ns_values)),
+                "glueIps": sorted(_normalize_ip_value_set(glue_values)),
+                "latencyMs": hop.get("latencyMs"),
+                "errorKind": hop.get("errorKind") or "",
+            }
+        )
+
+    evidence.update(
+        {
+            "traceStatus": trace_status,
+            "baselineChain": ["Root", "%s TLD" % (zone_domain.split(".")[-1] if zone_domain else "TLD")]
+            + baseline_ns
+            + baseline_ips,
+            "observedChain": ["Root"]
+            + [
+                "%s:%s" % (hop["role"], ",".join(hop["ns"] or hop["glueIps"] or [hop["server"]]))
+                for hop in observed_hops
+                if hop.get("server") or hop.get("ns") or hop.get("glueIps")
+            ],
+            "observedTraceHops": observed_hops,
+            "terminalNs": terminal_ns,
+            "terminalIps": terminal_ips,
+            "traceErrors": errors,
+        }
+    )
+
+    reasons = []
+    if trace_status in {"failed", "error"}:
+        reasons.append("critical_path_failed")
+    recovered_hops = _trace_recovered_hop_indexes(trace)
+    for error in errors:
+        if error.get("hop") in recovered_hops:
+            continue
+        error_type = str(error.get("type") or "").lower()
+        error_role = str(error.get("role") or "")
+        if error_type in {"timeout", "servfail", "refused", "connection_refused", "timeouterror", "dns_error"}:
+            reasons.append("%s_%s" % (error_role or "path", error_type))
+    if baseline_ns and terminal_ns and _ns_sets_materially_differ(baseline_ns, terminal_ns, zone_domain):
+        reasons.append("terminal_ns_mismatch")
+    if baseline_ips and terminal_ips and set(baseline_ips).isdisjoint(set(terminal_ips)):
+        reasons.append("terminal_ip_mismatch")
+
+    evidence["traceMismatchReasons"] = sorted(set(reasons))
+    hit = bool(reasons)
+    if hit:
+        summary = "需复核异常：解析路径追踪发现 %s" % ", ".join(evidence["traceMismatchReasons"])
+    else:
+        summary = "未发现解析路径异常"
+    return hit, evidence, summary
+
+
+def _safe_metric_float(value):
+    try:
+        if value is None or value == "":
+            return None
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _method_evidence_summary_payload(item):
+    if not item:
+        return {}
+    return {
+        "id": item.id,
+        "methodCode": item.method_code,
+        "targetKind": item.target_kind,
+        "targetName": item.target_name,
+        "targetIp": item.target_ip,
+        "status": item.status,
+        "summary": item.summary_message,
+        "metrics": item.metrics,
+        "evidence": item.evidence,
+    }
+
+
+def _historical_method_evidence(snapshot, method_code, target_ip, limit=20):
+    if not snapshot or not snapshot.host_id or not target_ip:
+        return []
+    normal_snapshot_ids = list(
+        DnsBatchScanResult.objects.filter(
+            host_id=snapshot.host_id,
+            status=DnsBatchScanResult.STATUS_NORMAL,
+            snapshot_id__isnull=False,
+        )
+        .exclude(snapshot_id=snapshot.id)
+        .values_list("snapshot_id", flat=True)[:100]
+    )
+    if not normal_snapshot_ids:
+        return []
+    return list(
+        DnsObservationMethodEvidence.objects.filter(
+            host_id=snapshot.host_id,
+            method_code=method_code,
+            target_ip=target_ip,
+            status=DnsObservationMethodEvidence.STATUS_SUCCESS,
+            snapshot_id__in=normal_snapshot_ids,
+        )
+        .exclude(snapshot_id=snapshot.id)
+        .order_by("-id")[:limit]
+    )
+
+
+def _latency_baseline_from_history(snapshot, target_ip):
+    rows = _historical_method_evidence(snapshot, "latency_distribution_analysis", target_ip)
+    p95_values = [_safe_metric_float(row.metrics.get("p95Ms")) for row in rows]
+    avg_values = [_safe_metric_float(row.metrics.get("avgMs")) for row in rows]
+    p95_values = [item for item in p95_values if item is not None]
+    avg_values = [item for item in avg_values if item is not None]
+    sample_count = min(len(p95_values), len(avg_values))
+    baseline = {
+        "sampleCount": sample_count,
+        "p95AvgMs": round(statistics.mean(p95_values), 2) if p95_values else None,
+        "avgAvgMs": round(statistics.mean(avg_values), 2) if avg_values else None,
+        "p95StddevMs": round(statistics.pstdev(p95_values), 2) if len(p95_values) > 1 else 0,
+        "avgStddevMs": round(statistics.pstdev(avg_values), 2) if len(avg_values) > 1 else 0,
+    }
+    baseline["status"] = "ready" if sample_count >= 3 else "insufficient"
+    return baseline
+
+
+def _route_fingerprint(hops):
+    values = []
+    for hop in hops or []:
+        address = str((hop or {}).get("address") or "").strip()
+        if address:
+            values.append(address)
+    return values
+
+
+def _route_baseline_from_history(snapshot, target_ip):
+    rows = _historical_method_evidence(snapshot, "route_path_analysis", target_ip)
+    hop_counts = []
+    reached_count = 0
+    fingerprints = []
+    for row in rows:
+        metrics = row.metrics
+        hop_count = _safe_metric_float(metrics.get("hopCount"))
+        if hop_count is not None:
+            hop_counts.append(hop_count)
+        if metrics.get("destinationReached"):
+            reached_count += 1
+        fingerprints.append(_route_fingerprint(row.evidence.get("hops") or []))
+    baseline = {
+        "sampleCount": len(rows),
+        "hopAvg": round(statistics.mean(hop_counts), 2) if hop_counts else None,
+        "hopStddev": round(statistics.pstdev(hop_counts), 2) if len(hop_counts) > 1 else 0,
+        "destinationReachedRatio": round(reached_count / len(rows), 4) if rows else None,
+        "fingerprints": fingerprints[:5],
+    }
+    baseline["status"] = "ready" if len(rows) >= 3 else "insufficient"
+    return baseline
+
+
+def _evaluate_latency_distribution_evidence(snapshot):
+    item = snapshot.method_evidence.filter(method_code="latency_distribution_analysis").order_by("-id").first()
+    if not item:
+        evidence = {"baselineStatus": "insufficient", "anomalyReasons": ["missing_method_evidence"], "methodEvidenceIds": []}
+        return False, evidence, "未采集延迟分布分析证据"
+    metrics = item.metrics
+    baseline = _latency_baseline_from_history(snapshot, item.target_ip)
+    reasons = []
+    if item.status != DnsObservationMethodEvidence.STATUS_SUCCESS:
+        evidence = {
+            "latencyDistributionSummary": item.summary_message,
+            "latencyMetrics": metrics,
+            "latencyBaseline": baseline,
+            "methodEvidenceIds": [item.id],
+            "baselineStatus": baseline["status"],
+            "anomalyReasons": [],
+            "collectionStatus": item.status,
+        }
+        return False, evidence, "延迟分布采集失败，已保存证据但不直接判定异常"
+    if baseline["status"] != "ready":
+        evidence = {
+            "latencyDistributionSummary": item.summary_message,
+            "latencyMetrics": metrics,
+            "latencyBaseline": baseline,
+            "methodEvidenceIds": [item.id],
+            "baselineStatus": "insufficient",
+            "anomalyReasons": [],
+        }
+        return False, evidence, "延迟分布基线样本不足，暂不判定异常"
+    current_p95 = _safe_metric_float(metrics.get("p95Ms"))
+    current_avg = _safe_metric_float(metrics.get("avgMs"))
+    timeout_count = int(metrics.get("timeoutCount") or 0)
+    if current_p95 is not None and baseline["p95AvgMs"] is not None:
+        p95_threshold = max(baseline["p95AvgMs"] * 1.8, baseline["p95AvgMs"] + max(baseline["p95StddevMs"] * 3, 50))
+        if current_p95 > p95_threshold:
+            reasons.append("p95_latency_regression")
+    if current_avg is not None and baseline["avgAvgMs"] is not None:
+        avg_threshold = max(baseline["avgAvgMs"] * 1.8, baseline["avgAvgMs"] + max(baseline["avgStddevMs"] * 3, 30))
+        if current_avg > avg_threshold:
+            reasons.append("avg_latency_regression")
+    if timeout_count >= max(2, int(metrics.get("sampleCount") or 0) // 2):
+        reasons.append("authority_latency_timeouts")
+    evidence = {
+        "latencyDistributionSummary": item.summary_message,
+        "latencyMetrics": metrics,
+        "latencyBaseline": baseline,
+        "methodEvidenceIds": [item.id],
+        "baselineStatus": "ready",
+        "anomalyReasons": sorted(set(reasons)),
+    }
+    return bool(reasons), evidence, (
+        "需复核异常：权威链延迟分布偏离历史基线" if reasons else "未发现权威链延迟分布异常"
+    )
+
+
+def _evaluate_route_path_evidence(snapshot):
+    item = snapshot.method_evidence.filter(method_code="route_path_analysis").order_by("-id").first()
+    if not item:
+        evidence = {"baselineStatus": "insufficient", "anomalyReasons": ["missing_method_evidence"], "methodEvidenceIds": []}
+        return False, evidence, "未采集路由路径分析证据"
+    metrics = item.metrics
+    route_hops = item.evidence.get("hops") or []
+    baseline = _route_baseline_from_history(snapshot, item.target_ip)
+    if item.status != DnsObservationMethodEvidence.STATUS_SUCCESS:
+        evidence = {
+            "routePathSummary": item.summary_message,
+            "routeHops": route_hops,
+            "routeBaseline": baseline,
+            "methodEvidenceIds": [item.id],
+            "baselineStatus": baseline["status"],
+            "anomalyReasons": [],
+            "collectionStatus": item.status,
+        }
+        return False, evidence, "路由路径采集失败，已保存证据但不直接判定异常"
+    if baseline["status"] != "ready":
+        evidence = {
+            "routePathSummary": item.summary_message,
+            "routeHops": route_hops,
+            "routeBaseline": baseline,
+            "methodEvidenceIds": [item.id],
+            "baselineStatus": "insufficient",
+            "anomalyReasons": [],
+        }
+        return False, evidence, "路由路径基线样本不足，暂不判定异常"
+    reasons = []
+    current_hop = _safe_metric_float(metrics.get("hopCount"))
+    baseline_hop = _safe_metric_float(baseline.get("hopAvg"))
+    reached_ratio = _safe_metric_float(baseline.get("destinationReachedRatio"))
+    if reached_ratio is not None and reached_ratio >= 0.67 and not metrics.get("destinationReached"):
+        reasons.append("authority_route_unreached")
+    if current_hop is not None and baseline_hop is not None:
+        hop_threshold = max(4, (baseline.get("hopStddev") or 0) * 3)
+        if abs(current_hop - baseline_hop) > hop_threshold:
+            reasons.append("hop_count_regression")
+    current_fingerprint = _route_fingerprint(route_hops)
+    baseline_fingerprints = baseline.get("fingerprints") or []
+    if current_fingerprint and baseline_fingerprints:
+        prefix = current_fingerprint[: min(3, len(current_fingerprint))]
+        if not any(prefix == fingerprint[: len(prefix)] for fingerprint in baseline_fingerprints if fingerprint):
+            if not metrics.get("destinationReached") or "hop_count_regression" in reasons:
+                reasons.append("route_fingerprint_changed")
+    evidence = {
+        "routePathSummary": item.summary_message,
+        "routeHops": route_hops,
+        "routeBaseline": baseline,
+        "methodEvidenceIds": [item.id],
+        "baselineStatus": "ready",
+        "anomalyReasons": sorted(set(reasons)),
+    }
+    return bool(reasons), evidence, (
+        "需复核异常：权威链路由路径偏离历史基线" if reasons else "未发现权威链路由路径异常"
+    )
+
+
+def create_or_update_verdict(host, snapshot, risk_type, status, summary_message, evidence):
+    detected_at = timezone.now()
+    defaults = {
+        "snapshot": snapshot,
+        "status": status,
+        "severity": RISK_SEVERITY.get(risk_type, ""),
+        "summary_message": summary_message[:255],
+        "detected_at": detected_at,
+        "evidence_text": json_dumps(evidence, {}),
+        # QuerySet.update() 不触发 auto_now，必须显式写入；否则情报接口按 update_time 的排序和 updated_since 增量拿不到重新检测的结论
+        "update_time": detected_at,
+    }
+    updated = DnsRiskVerdictLatest.objects.filter(host=host, risk_type=risk_type).update(**defaults)
+    if updated:
+        return
+    try:
+        DnsRiskVerdictLatest.objects.create(host=host, risk_type=risk_type, **defaults)
+    except IntegrityError:
+        DnsRiskVerdictLatest.objects.filter(host=host, risk_type=risk_type).update(**defaults)
+
+
+def _evaluate_risk(snapshot, allowed_risks, risk_type, status, summary_message, evidence):
+    if allowed_risks is not None and risk_type not in allowed_risks:
+        return
+    create_or_update_verdict(snapshot.host, snapshot, risk_type, status, summary_message, evidence)
+
+
+def evaluate_snapshot(snapshot, allowed_risks=None):
+    host = snapshot.host
+    if not host:
+        return
+    zone_host = get_zone_reference_host(host)
+    host_records = list(host.baseline_records.all())
+    zone_records = get_zone_related_baseline_records(zone_host, normalize_name(snapshot.zone_domain or host.domain.domain)) if zone_host else host_records
+    observed_records = list(snapshot.records.all())
+    fqdn = normalize_name(snapshot.fqdn)
+    zone_domain = normalize_name(snapshot.zone_domain or host.domain.domain)
+
+    primary_expected = set(values_from_records(host_records, rrname=fqdn, section=DnsTrustRecordBaseline.SECTION_ANSWER))
+    primary_observed = set(values_from_records(observed_records, rrname=fqdn, section=DnsTrustRecordBaseline.SECTION_ANSWER))
+    record_deletion_hit, expected_fingerprints, observed_fingerprints = _material_record_deletion_state(
+        host_records,
+        observed_records,
+        fqdn,
+        snapshot.rcode,
+    )
+    primary_ttls = [
+        item.ttl
+        for item in observed_records
+        if normalize_name(item.rrname) == fqdn and item.section == DnsTrustRecordBaseline.SECTION_ANSWER and item.ttl is not None
+    ]
+
+    baseline_ns_names = set(values_from_records(zone_records, rrtype="NS", rrname=zone_domain))
+    observed_ns_names = set(values_from_records(observed_records, rrtype="NS", rrname=zone_domain))
+    baseline_ns_glue = {
+        item.rrvalue.strip()
+        for item in zone_records
+        if item.rrtype in {"A", "AAAA"} and normalize_name(item.rrname) in {normalize_name(x) for x in baseline_ns_names}
+    }
+    observed_ns_glue = {
+        item.rrvalue.strip()
+        for item in observed_records
+        if item.rrtype in {"A", "AAAA"} and normalize_name(item.rrname) in {normalize_name(x) for x in observed_ns_names}
+    }
+    resolution_path_hit, resolution_path_evidence, resolution_path_summary = _build_resolution_path_evidence(
+        snapshot,
+        zone_domain,
+        baseline_ns_names,
+        baseline_ns_glue,
+    )
+    latency_distribution_hit, latency_distribution_evidence, latency_distribution_summary = _evaluate_latency_distribution_evidence(snapshot)
+    route_path_hit, route_path_evidence, route_path_summary = _evaluate_route_path_evidence(snapshot)
+
+    unique_ip_set = set(snapshot.unique_ip_set)
+    ip_classes = {classify_ip_class(item) for item in unique_ip_set if item}
+    # TTL 边界只取该 fqdn 主记录（answer 段、rrname==fqdn）的基线，与被比较的 primary_ttls 口径一致；
+    # 否则同名主机下其它 rrname 的基线会把主记录的越界拖宽（漏报）或凭空造出边界（误报）
+    primary_baseline_records = [
+        item
+        for item in host_records
+        if normalize_name(item.rrname) == fqdn and item.section == DnsTrustRecordBaseline.SECTION_ANSWER
+    ]
+    ttl_min = min([item.ttl_min for item in primary_baseline_records if item.ttl_min is not None] or [0])
+    ttl_max = max([item.ttl_max for item in primary_baseline_records if item.ttl_max is not None] or [0])
+    ns_ip_hijack_hit = _material_ns_ip_mismatch(baseline_ns_glue, observed_ns_glue) or (
+        _is_ns_host(host) and _material_ns_ip_mismatch(primary_expected, primary_observed)
+    )
+    ns_name_hijack_hit = bool(
+        baseline_ns_names
+        and observed_ns_names
+        and _ns_sets_materially_differ(
+            sorted(_normalize_dns_value_set(baseline_ns_names)),
+            sorted(_normalize_dns_value_set(observed_ns_names)),
+            zone_domain,
+        )
+    )
+    ns_ip_evidence = {
+        "baselineGlueIps": sorted(baseline_ns_glue),
+        "observedGlueIps": sorted(observed_ns_glue),
+        "expected": sorted(primary_expected),
+        "observed": sorted(primary_observed),
+    }
+    ns_name_evidence = {"baselineNs": sorted(baseline_ns_names), "observedNs": sorted(observed_ns_names)}
+    if resolution_path_evidence.get("resolutionTraceSummary"):
+        trace_support = {
+            key: resolution_path_evidence.get(key)
+            for key in (
+                "resolutionTraceSummary",
+                "baselineChain",
+                "observedChain",
+                "traceMismatchReasons",
+                "traceStatus",
+                "observedTraceHops",
+                "terminalNs",
+                "terminalIps",
+            )
+        }
+        trace_support["supportingMethodCodes"] = ["resolution_path_analysis"]
+        trace_support["supportingMethodLabels"] = [get_method_label_by_code("resolution_path_analysis")]
+        ns_ip_evidence.update(trace_support)
+        ns_name_evidence.update(trace_support)
+
+    _evaluate_risk(
+        snapshot,
+        allowed_risks,
+        "unreach",
+        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if primary_expected and snapshot.error_kind == "timeout" else DnsRiskVerdictLatest.STATUS_NORMAL,
+        "高置信异常：查询超时，建议优先排查解析链路" if primary_expected and snapshot.error_kind == "timeout" else "未发现不可达异常",
+        {"expected": sorted(primary_expected), "errorKind": snapshot.error_kind, "rcode": snapshot.rcode},
+    )
+    _evaluate_risk(
+        snapshot,
+        allowed_risks,
+        "no_service",
+        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if primary_expected and snapshot.error_kind in {"servfail", "connection_refused"} else DnsRiskVerdictLatest.STATUS_NORMAL,
+        "高置信异常：目标 DNS 服务返回 SERVFAIL 或连接被拒绝" if primary_expected and snapshot.error_kind in {"servfail", "connection_refused"} else "未发现 no-service 异常",
+        {"expected": sorted(primary_expected), "errorKind": snapshot.error_kind, "rcode": snapshot.rcode},
+    )
+    _evaluate_risk(
+        snapshot,
+        allowed_risks,
+        "refused",
+        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if snapshot.rcode == "REFUSED" else DnsRiskVerdictLatest.STATUS_NORMAL,
+        "高置信异常：目标返回 REFUSED" if snapshot.rcode == "REFUSED" else "未发现拒绝查询异常",
+        {"rcode": snapshot.rcode},
+    )
+    _evaluate_risk(
+        snapshot,
+        allowed_risks,
+        "empty_answer",
+        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if primary_expected and snapshot.rcode == "NOERROR" and not primary_observed else DnsRiskVerdictLatest.STATUS_NORMAL,
+        "需复核异常：基线要求存在记录，但本次为空，应结合业务变更复核" if primary_expected and snapshot.rcode == "NOERROR" and not primary_observed else "未发现需要复核的空应答异常",
+        {"expected": sorted(primary_expected), "observed": sorted(primary_observed), "rcode": snapshot.rcode},
+    )
+    _evaluate_risk(
+        snapshot,
+        allowed_risks,
+        "record_deletion",
+        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if record_deletion_hit else DnsRiskVerdictLatest.STATUS_NORMAL,
+        "需复核异常：结构性基线记录缺失，需结合基线完整性与变更记录复核" if record_deletion_hit else "未发现需要复核的记录缺失异常",
+        {
+            "expected": sorted(primary_expected),
+            "observed": sorted(primary_observed),
+            "expectedFingerprints": [list(item) for item in sorted(expected_fingerprints)],
+            "observedFingerprints": [list(item) for item in sorted(observed_fingerprints)],
+            "rcode": snapshot.rcode,
+        },
+    )
+    _evaluate_risk(
+        snapshot,
+        allowed_risks,
+        "resolution_path_anomaly",
+        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if resolution_path_hit else DnsRiskVerdictLatest.STATUS_NORMAL,
+        resolution_path_summary,
+        resolution_path_evidence,
+    )
+    _evaluate_risk(
+        snapshot,
+        allowed_risks,
+        "latency_distribution_anomaly",
+        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if latency_distribution_hit else DnsRiskVerdictLatest.STATUS_NORMAL,
+        latency_distribution_summary,
+        latency_distribution_evidence,
+    )
+    _evaluate_risk(
+        snapshot,
+        allowed_risks,
+        "route_path_anomaly",
+        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if route_path_hit else DnsRiskVerdictLatest.STATUS_NORMAL,
+        route_path_summary,
+        route_path_evidence,
+    )
+    _evaluate_risk(
+        snapshot,
+        allowed_risks,
+        "ns_ip_hijack",
+        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if ns_ip_hijack_hit else DnsRiskVerdictLatest.STATUS_NORMAL,
+        "需复核异常：NS 主机 IP 与可信集合完全失配，需复核是否为预期变更" if ns_ip_hijack_hit else "未发现需要复核的 NS IP 偏差",
+        ns_ip_evidence,
+    )
+    _evaluate_risk(
+        snapshot,
+        allowed_risks,
+        "ns_name_hijack",
+        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if ns_name_hijack_hit else DnsRiskVerdictLatest.STATUS_NORMAL,
+        "需复核异常：权威 NS 名称与可信基线存在实质性差异，需复核是否为预期变更" if ns_name_hijack_hit else "未发现需要复核的 NS 名称偏差",
+        ns_name_evidence,
+    )
+    _evaluate_risk(
+        snapshot,
+        allowed_risks,
+        "wildcard_poisoning",
+        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if (not zone_host.allow_wildcard and snapshot.wildcard_hit) else DnsRiskVerdictLatest.STATUS_NORMAL,
+        "随机子域命中有效 RRSet" if (not zone_host.allow_wildcard and snapshot.wildcard_hit) else "未发现泛解析污染风险",
+        {"allowWildcard": zone_host.allow_wildcard, "wildcardHit": snapshot.wildcard_hit, "randomLabel": snapshot.random_label},
+    )
+    dns_rebind_hit = bool(
+        not host.allow_rebind
+        and len(unique_ip_set) > 1
+        and (
+            len(ip_classes) > 1
+            or (primary_expected and not unique_ip_set.issubset(primary_expected))
+            or (ttl_min and any((item or 0) < ttl_min for item in primary_ttls))
+            or (ttl_max and any((item or 0) > ttl_max for item in primary_ttls))
+        )
+    )
+    _evaluate_risk(
+        snapshot,
+        allowed_risks,
+        "dns_rebind",
+        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if dns_rebind_hit else DnsRiskVerdictLatest.STATUS_NORMAL,
+        "同一主机名在短窗口返回异常多值 IP" if dns_rebind_hit else "未发现 DNS Rebind 风险",
+        {"allowRebind": host.allow_rebind, "expected": sorted(primary_expected), "observedUniqueIps": sorted(unique_ip_set), "ipClasses": sorted([item for item in ip_classes if item]), "ttls": primary_ttls},
+    )
+    _evaluate_risk(
+        snapshot,
+        allowed_risks,
+        "axfr_exposed",
+        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if (not zone_host.allow_axfr and snapshot.axfr_success) else DnsRiskVerdictLatest.STATUS_NORMAL,
+        "AXFR 可成功传送整区" if (not zone_host.allow_axfr and snapshot.axfr_success) else "未发现 AXFR 暴露风险",
+        {"allowAxfr": zone_host.allow_axfr, "axfrSuccess": snapshot.axfr_success, "axfrRecordCount": snapshot.axfr_record_count, "axfrZoneHash": snapshot.axfr_zone_hash},
+    )
+
+
+def _extract_signature_from_dns_result(query_name, record_type, step_result):
+    values = []
+    for row in step_result.get("answer") or []:
+        parsed = parse_rr_line(row)
+        if not parsed:
+            continue
+        if normalize_name(parsed["rrname"]) != normalize_name(query_name):
+            continue
+        values.append("%s:%s" % (parsed["rrtype"], normalize_name(parsed["rrvalue"]) if parsed["value_kind"] == "domain" else parsed["rrvalue"].strip()))
+    return {
+        "rcode": str(step_result.get("rcode") or ""),
+        "recordType": str(record_type or "").upper(),
+        "values": sorted(set(values)),
+    }
+
+
+def _build_resolver_consensus_plan(host):
+    zone_domain = normalize_name(host.domain.domain)
+    fqdn = normalize_name(host.fqdn)
+    if fqdn == zone_domain:
+        return [
+            {"query_name": zone_domain, "record_type": "A"},
+            {"query_name": zone_domain, "record_type": "NS"},
+        ]
+    if _is_ns_host(host):
+        return [
+            {"query_name": fqdn, "record_type": "A"},
+            {"query_name": fqdn, "record_type": "AAAA"},
+        ]
+    return [
+        {"query_name": fqdn, "record_type": "A"},
+        {"query_name": fqdn, "record_type": "CNAME"},
+    ]
+
+
+def _split_resolver_signature_values(values):
+    grouped = defaultdict(set)
+    for item in values or []:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        if ":" in text:
+            rrtype, rrvalue = text.split(":", 1)
+        else:
+            rrtype, rrvalue = "", text
+        rrtype = rrtype.upper().strip()
+        rrvalue = rrvalue.strip()
+        if rrtype in {"NS", "CNAME", "PTR"}:
+            rrvalue = normalize_name(rrvalue)
+        if rrtype and rrvalue:
+            grouped[rrtype].add(rrvalue)
+    return grouped
+
+
+def _resolver_signature_payload(signature):
+    payload = signature or {}
+    values = sorted(set(payload.get("values") or []))
+    return {
+        "rcode": str(payload.get("rcode") or "").upper(),
+        "recordType": str(payload.get("recordType") or "").upper(),
+        "values": values,
+        "groups": _split_resolver_signature_values(values),
+    }
+
+
+def _has_terminal_ip_values(groups):
+    return bool(groups.get("A") or groups.get("AAAA"))
+
+
+def _has_non_public_terminal_ip(groups):
+    for rrtype in ("A", "AAAA"):
+        for value in groups.get(rrtype, set()):
+            if classify_ip_class(value) in {"private", "reserved"}:
+                return True
+    return False
+
+
+def _is_material_query_divergence(signatures):
+    normalized = [_resolver_signature_payload(item) for item in signatures]
+    if len(normalized) < 2:
+        return False
+    comparable = [
+        {
+            "rcode": item["rcode"],
+            "recordType": item["recordType"],
+            "values": item["values"],
+        }
+        for item in normalized
+    ]
+    if len({json.dumps(item, ensure_ascii=False, sort_keys=True) for item in comparable}) <= 1:
+        return False
+    record_type = next((item["recordType"] for item in normalized if item["recordType"]), "")
+    rcodes = {item["rcode"] for item in normalized}
+    if record_type == "AAAA" and not any(item["values"] for item in normalized):
+        return False
+    if record_type in {"A", "AAAA"}:
+        if any(_has_non_public_terminal_ip(item["groups"]) for item in normalized):
+            return True
+        if any(not item["values"] for item in normalized):
+            return True
+        if any(item["rcode"] not in {"", "NOERROR"} for item in normalized):
+            return True
+        cname_sets = {
+            tuple(sorted(item["groups"].get("CNAME", set())))
+            for item in normalized
+            if item["groups"].get("CNAME")
+        }
+        if len(cname_sets) > 1:
+            return True
+        if any(_has_terminal_ip_values(item["groups"]) for item in normalized):
+            return False
+        return False
+    if record_type == "CNAME":
+        if any(item["rcode"] not in {"", "NOERROR"} for item in normalized):
+            return True
+        cname_sets = {tuple(sorted(item["groups"].get("CNAME", set()))) for item in normalized}
+        return len(cname_sets) > 1
+    if record_type == "NS":
+        if any(item["rcode"] not in {"", "NOERROR"} for item in normalized):
+            return True
+        ns_sets = {tuple(sorted(item["groups"].get("NS", set()))) for item in normalized}
+        return len(ns_sets) > 1
+    return len({json.dumps(item, ensure_ascii=False, sort_keys=True) for item in comparable}) > 1
+
+
+def _find_material_resolver_divergence_keys(signatures):
+    if len(signatures or {}) < 2:
+        return []
+    query_keys = []
+    for payload in signatures.values():
+        for key in payload.keys():
+            if key not in query_keys:
+                query_keys.append(key)
+    divergent_keys = []
+    for query_key in query_keys:
+        query_signatures = [payload.get(query_key) or {} for payload in signatures.values() if payload.get(query_key) is not None]
+        if _is_material_query_divergence(query_signatures):
+            divergent_keys.append(query_key)
+    return divergent_keys
+
+
+def probe_resolver_consensus(host, resolver_pool, timeout_seconds):
+    from netprobe.services.executors import run_single_dns_query
+
+    signatures = OrderedDict()
+    errors = []
+    for resolver_ip in normalize_resolver_pool("", resolver_pool):
+        resolver_signatures = OrderedDict()
+        for probe in _build_resolver_consensus_plan(host):
+            try:
+                result = run_single_dns_query(
+                    query_name=probe["query_name"],
+                    record_type=probe["record_type"],
+                    resolver_ip=resolver_ip,
+                    timeout=timeout_seconds,
+                    transport="udp",
+                    server_mode="resolver",
+                    edns=True,
+                    dnssec=False,
+                )
+            except Exception as exc:
+                errors.append(
+                    {
+                        "resolver": resolver_ip,
+                        "queryName": probe["query_name"],
+                        "recordType": probe["record_type"],
+                        "error": str(exc),
+                    }
+                )
+                continue
+            key = "%s/%s" % (probe["query_name"], probe["record_type"])
+            resolver_signatures[key] = _extract_signature_from_dns_result(probe["query_name"], probe["record_type"], result)
+        if resolver_signatures:
+            signatures[resolver_ip] = resolver_signatures
+    divergent_keys = _find_material_resolver_divergence_keys(signatures)
+    return {
+        "resolverCount": len(signatures),
+        "divergence": bool(divergent_keys),
+        "divergentKeys": divergent_keys,
+        "signatures": signatures,
+        "errors": errors,
+    }
+
+
+def _resolve_resolver_consensus_probe():
+    """定位真正要调用的跨解析器探测实现。
+
+    真实实现是本模块的 probe_resolver_consensus，但历史调用点和测试会 patch
+    dnsrisk.services._probe_resolver_consensus（services 里是转发函数），
+    因此这里优先走 services 的同名函数，保证拆分后这些 patch 依然生效。
+    """
+    services_module = sys.modules.get("dnsrisk.services")
+    probe = getattr(services_module, "_probe_resolver_consensus", None)
+    if callable(probe):
+        return probe
+    return probe_resolver_consensus
+
+
+def evaluate_resolver_divergence(snapshot, resolver_pool, timeout_seconds=3, allowed_risks=None):
+    if allowed_risks is not None and "resolver_divergence" not in allowed_risks:
+        return None
+    if not snapshot or not snapshot.host_id:
+        return None
+    normalized_pool = normalize_resolver_pool(snapshot.resolver_ip, resolver_pool)
+    if len(normalized_pool) < 2:
+        return None
+    consensus = _resolve_resolver_consensus_probe()(snapshot.host, normalized_pool, timeout_seconds)
+    divergent_keys = _find_material_resolver_divergence_keys(consensus.get("signatures") or {})
+    divergence = bool(divergent_keys)
+    create_or_update_verdict(
+        snapshot.host,
+        snapshot,
+        "resolver_divergence",
+        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if divergence else DnsRiskVerdictLatest.STATUS_NORMAL,
+        "需复核异常：跨公共解析器结果不一致，疑似存在跨运营实体解析差异" if divergence else "未发现跨解析器差异异常",
+        {
+            "resolverPool": normalized_pool,
+            "resolverCount": consensus["resolverCount"],
+            "divergentKeys": divergent_keys,
+            "signatures": consensus["signatures"],
+            "errors": consensus["errors"],
+        },
+    )
+    return consensus
+
+
+def _is_ns_host(host):
+    role_notes = str(host.notes or "").lower()
+    fqdn = normalize_name(host.fqdn)
+    zone_domain = normalize_name(host.domain.domain)
+    first_label = fqdn.split(".", 1)[0]
+    return "role=ns_host" in role_notes or role_notes.startswith("ns host") or (
+        fqdn != zone_domain and first_label.startswith("ns")
+    )

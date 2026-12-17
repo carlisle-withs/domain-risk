@@ -1,9 +1,11 @@
+from django.conf import settings
 from django.http import HttpResponse
 from rest_framework import status
 from rest_framework.exceptions import APIException, NotFound
 from rest_framework.permissions import AllowAny
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.throttling import SimpleRateThrottle
 from rest_framework.views import APIView
 from rest_framework_jwt.authentication import JSONWebTokenAuthentication
 
@@ -55,9 +57,36 @@ class BaseDnsLabAPIView(APIView):
     permission_classes = (IsAuthenticated,)
 
 
+class PublicDnsLabThrottle(SimpleRateThrottle):
+    """公开演示接口的限流器，速率由 ``DNSLAB_PUBLIC_API_THROTTLE_RATE`` 控制。"""
+
+    scope = 'dns_lab_public'
+
+    def get_rate(self):
+        return getattr(settings, 'DNSLAB_PUBLIC_API_THROTTLE_RATE', '30/min')
+
+    def get_cache_key(self, request, view):
+        return self.cache_format % {
+            'scope': self.scope,
+            'ident': self.get_ident(request),
+        }
+
+
 class PublicDnsLabAPIView(APIView):
+    """公开演示接口（/dns_threat/ 前缀）。
+
+    演示页面需要匿名访问，但这些接口会重建靶场 zone、重启 BIND 容器，
+    因此：默认限流、可用 ``DNSLAB_PUBLIC_API_ENABLED=false`` 整体关闭。
+    """
+
     authentication_classes = ()
     permission_classes = (AllowAny,)
+    throttle_classes = (PublicDnsLabThrottle,)
+
+    def initial(self, request, *args, **kwargs):
+        if not getattr(settings, 'DNSLAB_PUBLIC_API_ENABLED', True):
+            raise NotFound("公开演示接口已关闭")
+        super().initial(request, *args, **kwargs)
 
 
 class DemoRunReportDependencyError(APIException):

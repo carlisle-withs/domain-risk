@@ -1,0 +1,57 @@
+# EMQX 认证叠加文件（可选，默认不启用）。
+#
+# 用法：
+#   docker compose -f docker-compose.yml -f docker-compose.emqx-auth.yml up -d
+#
+# 作用：
+#   1. EMQX 启用内置数据库认证（用户名/口令复用 PROBE_MQTT_USERNAME / PROBE_MQTT_PASSWORD）；
+#   2. 授权规则收紧为"只能访问 probe/# 主题"，其余一律拒绝；
+#   3. 一次性初始化容器负责创建用户并生成 ACL 文件。
+#
+# 前置条件（.env）：
+#   EMQX_REQUIRE_AUTH=true
+#   PROBE_MQTT_USERNAME / PROBE_MQTT_PASSWORD 必须设置
+#   EMQX_DASHBOARD__DEFAULT_PASSWORD 必须设置（控制台口令）
+#
+# 注意：本文件未经生产验证，启用前请在测试环境确认探针链路正常。
+
+services:
+  emqx:
+    environment:
+      EMQX_LISTENERS__MQTT__DEFAULT__ALLOW_ANONYMOUS: "false"
+      EMQX_AUTHENTICATION__1__MECHANISM: password_based
+      EMQX_AUTHENTICATION__1__BACKEND: built_in_database
+      EMQX_AUTHENTICATION__1__USER_ID_TYPE: username
+      EMQX_AUTHENTICATION__1__PASSWORD_HASH_ALGORITHM__NAME: sha256
+      EMQX_AUTHENTICATION__1__PASSWORD_HASH_ALGORITHM__SALT_POSITION: suffix
+      EMQX_AUTHORIZATION__NO_MATCH: deny
+      EMQX_AUTHORIZATION__DENY_ACTION: ignore
+      EMQX_AUTHORIZATION__SOURCES__1__TYPE: file
+      EMQX_AUTHORIZATION__SOURCES__1__ENABLE: "true"
+      EMQX_AUTHORIZATION__SOURCES__1__PATH: /opt/emqx/etc/auth/acl.conf
+      EMQX_DASHBOARD__DEFAULT_PASSWORD: ${EMQX_DASHBOARD__DEFAULT_PASSWORD:-}
+    volumes:
+      - emqx-auth:/opt/emqx/etc/auth
+
+  emqx-seed:
+    build:
+      context: .
+      dockerfile: deploy/mqtt-probe/Dockerfile.bridge
+    restart: "no"
+    depends_on:
+      - emqx
+    environment:
+      EMQX_API_HOST: emqx
+      EMQX_API_PORTS: "8084,18083"
+      EMQX_DASHBOARD_USERNAME: admin
+      EMQX_DASHBOARD_PASSWORD: ${EMQX_DASHBOARD__DEFAULT_PASSWORD:-}
+      PROBE_MQTT_USERNAME: ${PROBE_MQTT_USERNAME:-}
+      PROBE_MQTT_PASSWORD: ${PROBE_MQTT_PASSWORD:-}
+      EMQX_ACL_PATH: /opt/emqx/etc/auth/acl.conf
+      PROBE_MQTT_TOPIC_PREFIX: ${PROBE_MQTT_TOPIC_PREFIX:-probe}
+    volumes:
+      - emqx-auth:/opt/emqx/etc/auth
+    command: python /app/deploy/mqtt-probe/seed_emqx_user.py
+
+volumes:
+  emqx-auth:

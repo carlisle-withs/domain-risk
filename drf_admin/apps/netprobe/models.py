@@ -660,6 +660,7 @@ class NetProbeBatchResult(BaseModel, JsonTextMixin):
         ordering = ("id",)
         verbose_name = "批量拨测结果"
         verbose_name_plural = verbose_name
+        unique_together = (("execution", "target", "protocol", "region", "node"),)
         indexes = [
             models.Index(fields=["execution", "status"]),
             models.Index(fields=["execution", "protocol"]),

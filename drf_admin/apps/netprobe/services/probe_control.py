@@ -4,7 +4,7 @@ import json
 from celery import signature
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Avg
+from django.db.models import Avg, Q
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
@@ -24,6 +24,7 @@ from netprobe.constants import (
     PROBE_JOB_STATUS_SUCCESS,
     PROBE_JOB_STATUS_TIMEOUT,
     PROBE_PROTOCOLS,
+    PROTOCOL_DNS,
     PROBE_STEP_STATUS_FAILED,
     PROBE_STEP_STATUS_PENDING,
     PROBE_STEP_STATUS_RUNNING,
@@ -91,11 +92,11 @@ def _parse_ts(value):
 
 
 def get_probe_job_chunk_size():
-    return max(1, int(getattr(settings, "PROBE_JOB_CHUNK_SIZE", 100)))
+    return max(1, int(getattr(settings, "PROBE_JOB_CHUNK_SIZE", 128)))
 
 
 def get_probe_job_lease_seconds():
-    return max(30, int(getattr(settings, "PROBE_JOB_LEASE_SECONDS", 180)))
+    return max(30, int(getattr(settings, "PROBE_JOB_LEASE_SECONDS", 900)))
 
 
 def get_probe_execution_deadline_seconds():
@@ -223,6 +224,20 @@ def is_remote_node(node):
     return bool(node and node.transport == NODE_TRANSPORT_MQTT)
 
 
+
+def _hydrate_remote_options(protocol, target, options):
+    """远程执行前把 DNS 可信基线快照写进 options，探针执行器不再回连主控数据库。"""
+    options = dict(options or {})
+    if str(protocol or "").lower() != PROTOCOL_DNS:
+        return options
+    if not options.get("compare_with_trust") or options.get("query_plan") or options.get("trust_context"):
+        return options
+    from dnsrisk.services import build_dns_trust_context
+
+    options["trust_context"] = build_dns_trust_context(target)
+    return options
+
+
 def create_single_probe_job(region_result):
     node = region_result.node
     agent = get_agent_for_node(node)
@@ -258,12 +273,13 @@ def create_single_probe_job(region_result):
         leased_until=timezone.now() + datetime.timedelta(seconds=get_probe_job_lease_seconds()),
         deadline_at=timezone.now() + datetime.timedelta(seconds=get_probe_execution_deadline_seconds()),
     )
+    single_options = _hydrate_remote_options(execution.task.protocol, execution.task.target, execution.task.options)
     step = ProbeJobStep.objects.create(
         job=job,
         sequence=1,
         protocol=execution.task.protocol,
         target=execution.task.target,
-        options_text=_json_dumps(execution.task.options, {}),
+        options_text=_json_dumps(single_options, {}),
     )
     job.set_payload(
         build_job_payload_from_steps(
@@ -274,7 +290,7 @@ def create_single_probe_job(region_result):
                     "sequence": 1,
                     "protocol": step.protocol,
                     "target": step.target,
-                    "options": execution.task.options or {},
+                    "options": single_options,
                 }
             ],
         )
@@ -362,6 +378,18 @@ def create_batch_probe_jobs(execution, node, work_items=None):
             leased_until=timezone.now() + datetime.timedelta(seconds=get_probe_job_lease_seconds()),
             deadline_at=timezone.now() + datetime.timedelta(seconds=get_probe_execution_deadline_seconds()),
         )
+        hydrated_chunk = [
+            (
+                batch_target,
+                protocol,
+                _hydrate_remote_options(
+                    protocol,
+                    build_batch_probe_target(protocol, batch_target.normalized_target),
+                    options,
+                ),
+            )
+            for batch_target, protocol, options in chunk
+        ]
         ProbeJobStep.objects.bulk_create(
             [
                 ProbeJobStep(
@@ -372,11 +400,11 @@ def create_batch_probe_jobs(execution, node, work_items=None):
                     batch_target=batch_target,
                     options_text=_json_dumps(options, {}),
                 )
-                for offset, (batch_target, protocol, options) in enumerate(chunk)
+                for offset, (batch_target, protocol, options) in enumerate(hydrated_chunk)
             ],
             batch_size=100,
         )
-        for offset, (batch_target, protocol, options) in enumerate(chunk):
+        for offset, (batch_target, protocol, options) in enumerate(hydrated_chunk):
             payload_steps.append(
                 {
                     "sequence": offset + 1,
@@ -849,13 +877,23 @@ def apply_probe_job_result(payload, agent_code=None):
     job.status = _compute_job_status([step.status for step in steps])
     job.started_at = _parse_ts(payload.get("startedAt") or payload.get("started_at")) or job.started_at or now
     job.finished_at = _parse_ts(payload.get("finishedAt") or payload.get("finished_at")) or now
-    job.leased_until = None
-    job.last_error = str((payload.get("summary") or {}).get("error") or "")[:255]
-    merged_summary = dict(job.summary or {})
-    if isinstance(payload.get("summary"), dict):
-        merged_summary.update(payload.get("summary") or {})
-    elif payload.get("summary"):
-        merged_summary["message"] = str(payload.get("summary"))
+    summary_payload = payload.get("summary")
+    if isinstance(summary_payload, dict):
+        summary_error = summary_payload.get("error") or ""
+        merged_summary = dict(job.summary or {})
+        merged_summary.update(summary_payload)
+    else:
+        summary_error = ""
+        merged_summary = dict(job.summary or {})
+        if summary_payload:
+            merged_summary["message"] = str(summary_payload)
+    # 只有终态才释放租约；仍有 step 未回传（状态仍是 running）时必须续租，
+    # 否则 leased_until 为 NULL 会让 requeue_stale_probe_jobs 永远扫不到，作业卡死。
+    if job.status in (PROBE_JOB_STATUS_SUCCESS, PROBE_JOB_STATUS_PARTIAL, PROBE_JOB_STATUS_FAILED, PROBE_JOB_STATUS_TIMEOUT):
+        job.leased_until = None
+    else:
+        job.leased_until = now + datetime.timedelta(seconds=get_probe_job_lease_seconds())
+    job.last_error = str(summary_error)[:255]
     job.summary_text = _json_dumps(merged_summary, {})
     job.save(update_fields=["status", "started_at", "finished_at", "leased_until", "last_error", "summary_text", "update_time"])
 
@@ -1079,7 +1117,10 @@ def requeue_stale_probe_jobs():
     expired_jobs = list(
         ProbeJob.objects.select_related("execution_region", "batch_execution", "agent")
         .prefetch_related("steps")
-        .filter(status__in=[PROBE_JOB_STATUS_PUBLISHED, PROBE_JOB_STATUS_RUNNING], leased_until__lt=now)
+        .filter(
+            Q(status__in=[PROBE_JOB_STATUS_PUBLISHED, PROBE_JOB_STATUS_RUNNING], leased_until__lt=now)
+            | Q(status__in=[PROBE_JOB_STATUS_PUBLISHED, PROBE_JOB_STATUS_RUNNING], leased_until__isnull=True)
+        )
     )
     requeued = 0
     timed_out = 0

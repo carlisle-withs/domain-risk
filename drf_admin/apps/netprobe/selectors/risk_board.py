@@ -5,6 +5,7 @@ import os
 import socket
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
+from django.utils.dateparse import parse_datetime
 from functools import lru_cache
 from urllib.parse import urlparse
 
@@ -15,6 +16,27 @@ from dnsrisk.models import DnsBatchScanJob, DnsBatchScanResult, DnsObservationSn
 from dnsrisk.services import get_method_code_by_risk, get_method_label_by_code
 from netprobe.models import NetProbeBatchExecution, NetProbeBatchResult, NetProbeExecution, NetProbeExecutionRegion, NetProbeNode, NetProbeRegion
 from netprobe.selectors.reporting import build_meta_payload
+
+
+def _parse_detected_at(value):
+    """解析事件时间：兼容带 Z 后缀 / 偏移 / naive 字符串，返回 aware datetime 或 None。"""
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        raw = str(value).strip()
+        if not raw:
+            return None
+        parsed = parse_datetime(raw)
+        if parsed is None:
+            try:
+                parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+    if timezone.is_naive(parsed):
+        parsed = timezone.make_aware(parsed, timezone.get_current_timezone())
+    return parsed
 
 
 WINDOW_HOURS = {"1h": 1, "24h": 24, "7d": 24 * 7, "30d": 24 * 30, "90d": 24 * 90}
@@ -885,7 +907,7 @@ def build_risk_board_overview(window_code="24h", protocol_code="all", environmen
             domain_counter[event["domainLabel"]] += 1
         if event["targetLabel"]:
             target_counter[event["targetLabel"]] += 1
-        timeline_counter[_timeline_key(datetime.fromisoformat(event["detectedAt"]) if event["detectedAt"] else None, normalized_window)] += 1
+        timeline_counter[_timeline_key(_parse_detected_at(event["detectedAt"]), normalized_window)] += 1
         if event["targetLng"] is not None and event["targetLat"] is not None:
             arcs.append(
                 {
@@ -1315,11 +1337,13 @@ def build_risk_board_overview_by_date(date, protocols="all", environment="prod")
     normalized_protocol = _normalize_protocol(protocols)
     regions = _region_map()
     nodes = _node_map()
-    events = [
-        item
-        for item in _build_risk_events(start, environment, normalized_protocol, regions, nodes)
-        if item.get("detectedAt") and datetime.fromisoformat(item["detectedAt"]) < end
-    ][:160]
+    events = []
+    for item in _build_risk_events(start, environment, normalized_protocol, regions, nodes):
+        detected_at = _parse_detected_at(item.get("detectedAt"))
+        if detected_at is not None and detected_at < end:
+            events.append(item)
+        if len(events) >= 160:
+            break
     return {
         "date": date.isoformat(),
         "protocol": normalized_protocol,

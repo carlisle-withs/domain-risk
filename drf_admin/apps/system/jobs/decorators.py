@@ -32,7 +32,7 @@ def single_task(task: str):
                     logger.error(f'Task [{task}] : execution failed :\n {traceback.format_exc()}')
                     raise e
                 finally:
-                    release_lock(task, uid)
+                    release_lock(lock, uid)
                     logger.info(f'Successfully release redis distributed lock: Task [{task}] : task end')
 
             else:

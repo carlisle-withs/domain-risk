@@ -14,7 +14,7 @@ x-backend-environment: &backend-environment
   PASSIVE_ALERTS_DB_PORT: "3306"
   REDIS_HOST: redis
   REDIS_PORT: "6379"
-  CELERY_BROKER_URL: redis://:${REDIS_PWD}@redis:6379/2
+  CELERY_BROKER_URL: redis://:${REDIS_PWD}@redis:6379/${REDIS_BROKER_DB:-5}
   PROBE_MQTT_WSS_URL: ws://emqx:8083/mqtt
   PROBE_MQTT_PUBLIC_WSS_URL: ${PROBE_MQTT_PUBLIC_WSS_URL:-ws://${PUBLIC_HOST}:8083/mqtt}
   # PDF 报告渲染：镜像内已安装 Node + Playwright Chromium
@@ -159,12 +159,18 @@ services:
   emqx:
     image: emqx/emqx:5.7.0
     restart: unless-stopped
+    # 默认只绑定回环地址：MQTT broker 不再直接暴露在公网（且默认允许匿名连接）。
+    # 需要远程探针 / 云端隧道访问时，把 EMQX_BIND_IP 改成隧道地址（如 10.88.0.2），
+    # 不要改成 0.0.0.0；需要开启认证时叠加 docker-compose.emqx-auth.yml。
     ports:
-      - "${EMQX_BIND_IP:-0.0.0.0}:${EMQX_MQTT_PORT:-1883}:1883"
-      - "${EMQX_BIND_IP:-0.0.0.0}:${EMQX_WS_PORT:-8083}:8083"
-      - "${EMQX_BIND_IP:-0.0.0.0}:${EMQX_API_PORT:-8084}:8084"
-      - "${EMQX_BIND_IP:-0.0.0.0}:${EMQX_MQTTS_PORT:-8883}:8883"
-      - "${EMQX_BIND_IP:-0.0.0.0}:${EMQX_DASHBOARD_PORT:-18083}:18083"
+      - "${EMQX_BIND_IP:-127.0.0.1}:${EMQX_MQTT_PORT:-1883}:1883"
+      - "${EMQX_BIND_IP:-127.0.0.1}:${EMQX_WS_PORT:-8083}:8083"
+      - "${EMQX_BIND_IP:-127.0.0.1}:${EMQX_API_PORT:-8084}:8084"
+      - "${EMQX_BIND_IP:-127.0.0.1}:${EMQX_MQTTS_PORT:-8883}:8883"
+      - "${EMQX_BIND_IP:-127.0.0.1}:${EMQX_DASHBOARD_PORT:-18083}:18083"
+    environment:
+      EMQX_NAME: ${EMQX_NAME:-emqx}
+      EMQX_DASHBOARD__DEFAULT_PASSWORD: ${EMQX_DASHBOARD__DEFAULT_PASSWORD:-}
 
   mqtt-bridge:
     build:
@@ -220,10 +226,10 @@ services:
       PROBE_AGENT_CELERY_CONCURRENCY: ${PROBE_AGENT_CELERY_CONCURRENCY:-32}
       PROBE_AGENT_CELERY_TASK_TIMEOUT: ${PROBE_AGENT_CELERY_TASK_TIMEOUT:-60}
       PROBE_AGENT_CELERY_PREFETCH_MULTIPLIER: ${PROBE_AGENT_CELERY_PREFETCH_MULTIPLIER:-1}
-      PROBE_AGENT_CELERY_BROKER_URL: redis://:${REDIS_PWD}@redis:6379/2
-      PROBE_AGENT_CELERY_RESULT_BACKEND: redis://:${REDIS_PWD}@redis:6379/2
+      PROBE_AGENT_CELERY_BROKER_URL: redis://:${REDIS_PWD}@redis:6379/${REDIS_BROKER_DB:-5}
+      PROBE_AGENT_CELERY_RESULT_BACKEND: redis://:${REDIS_PWD}@redis:6379/${REDIS_BROKER_DB:-5}
       # 覆盖 .env 里给主控用的 django-db，避免探针 Celery 把结果写回数据库 backend
-      CELERY_RESULT_BACKEND: redis://:${REDIS_PWD}@redis:6379/2
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PWD}@redis:6379/${REDIS_BROKER_DB:-5}
       PROBE_AGENT_JOB_WORKERS: ${PROBE_AGENT_JOB_WORKERS:-32}
       PROBE_AGENT_STEP_WORKERS: ${PROBE_AGENT_STEP_WORKERS:-8}
       PROBE_AGENT_JOB_QUEUE_SIZE: ${PROBE_AGENT_JOB_QUEUE_SIZE:-256}

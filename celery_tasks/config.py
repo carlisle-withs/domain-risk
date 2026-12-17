@@ -3,7 +3,7 @@ import os
 import socket
 
 
-broker_url = os.getenv("CELERY_BROKER_URL", "redis://127.0.0.1:6379/2")  # 真实 broker（含口令）在 .env 里配置
+broker_url = os.getenv("CELERY_BROKER_URL", "redis://127.0.0.1:6379/5")  # 真实 broker（含口令）在 .env 里配置
 result_backend = os.getenv("CELERY_RESULT_BACKEND", "django-db")
 # result_backend = 'redis://:<REDIS_PWD>@127.0.0.1:6677/3'  # 默认不开启,后端用于存储任务结果（逻辑删除）
 result_expires = int(os.getenv("CELERY_RESULT_EXPIRES", "3600"))

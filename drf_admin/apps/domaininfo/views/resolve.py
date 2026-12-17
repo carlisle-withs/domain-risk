@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.shortcuts import render
 from django.http import HttpResponse
 import asyncio
@@ -445,12 +446,16 @@ class CeleryNodeInfoAPIView(APIView):
     )
     def get(self, request, *args, **kwargs):
         try:
-            # Flower API 地址
-            flower_api_url = "http://localhost:5555/api/workers"
-            auth = HTTPBasicAuth('admin', 'wx12138')
+            # Flower API 地址与凭据从环境变量读取，不在代码里保存口令
+            flower_api_url = os.getenv("FLOWER_API_URL", "").strip() or getattr(settings, "FLOWER_API_URL", "")
+            flower_user = os.getenv("FLOWER_AUTH_USER", "").strip() or getattr(settings, "FLOWER_AUTH_USER", "")
+            flower_password = os.getenv("FLOWER_AUTH_PASSWORD", "").strip() or getattr(settings, "FLOWER_AUTH_PASSWORD", "")
+            if not flower_api_url:
+                return Response({"error": "未配置 FLOWER_API_URL，无法获取 Flower 节点状态"}, status=503)
+            auth = HTTPBasicAuth(flower_user, flower_password) if flower_user else None
 
             # 调用 Flower API
-            response = requests.get(flower_api_url, auth=auth)
+            response = requests.get(flower_api_url, auth=auth, timeout=10)
             response.raise_for_status()
 
             # Flower 返回的完整数据

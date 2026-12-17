@@ -55,9 +55,25 @@
 
 - Django `SECRET_KEY`
 - MySQL：`DB_*`、`PASSIVE_ALERTS_DB_*`、`MYSQL_HOST`（mqtt-bridge 容器连库用）
-- Redis / Celery：`REDIS_*`、`CELERY_BROKER_URL`
-- 探针注册令牌：`PROBE_REGISTER_SHARED_TOKEN`
+- Redis / Celery：`REDIS_*`、`CELERY_BROKER_URL`（broker 与缓存分库，见下）
+- 探针注册令牌：`PROBE_REGISTER_SHARED_TOKEN`（**必填**，留空则该注册通道被禁用）
 - 环境地址：`PUBLIC_HOST`（对外地址）、`ALLOWED_HOSTS`、`PROBE_NODE_1_IP` / `PROBE_NODE_2_IP`（探测节点）、`DNSLAB_NORMAL_IP`（靶场"正常"解析结果；修改后运行 `deploy/dns-threat-lab/scripts/generate_lab.py` 重新生成 zone）
+- 安全开关：`CARD_TASK_API_ENABLED`（硬件探测卡接口，默认关闭）、`DNSLAB_PUBLIC_API_ENABLED` / `DNSLAB_PUBLIC_API_THROTTLE_RATE`（公开演示接口）、`SWAGGER_REQUIRE_AUTH`（API 文档）、`TRUSTED_PROXY_IPS`（可信代理）、`EMQX_BIND_IP`（MQTT broker 绑定地址）
+- 运维可选：`FLOWER_API_URL` / `FLOWER_AUTH_USER` / `FLOWER_AUTH_PASSWORD`（节点监控，未配置时跳过）、`PROBE_CELERY_TASK_TIMEOUT_SECONDS`（探针单次 Celery 执行超时，默认 600s）、`TRUSTED_PROXY_IPS`（只有来自这些地址的请求才采信 `X-Forwarded-For`）
+
+### 安全默认（与旧版本的行为差异，升级时请检查 `.env`）
+
+| 项 | 旧行为 | 现行为 |
+|---|---|---|
+| API 全局认证 | 被注释，平台遗留接口（`domaininfo` / `showsql` / `card_task`）匿名可访问 | 默认 `IsAuthenticated`；需要公开的端点必须显式声明 `AllowAny` |
+| Swagger / ReDoc | `public=True`，完整接口地图匿名可见 | 默认需要登录；浏览器用 `?token=<JWT>` 打开 |
+| 探针注册令牌 | 内置默认值 `change-this-token` | 默认留空（必须显式配置），比对使用常量时间比较 |
+| 回环免证注册 | 默认开启 | 默认关闭（`PROBE_ALLOW_INSECURE_LOCAL_REGISTER=false`） |
+| EMQX 端口 | 默认绑 `0.0.0.0` 且允许匿名连接 | 默认绑 `127.0.0.1`；需要对外时改 `EMQX_BIND_IP` 为隧道/内网地址；开启认证见 `docker-compose.emqx-auth.yml` |
+| 硬件探测卡接口 | 内置 RSA 私钥入库、任何人都能自助建卡 | 默认关闭；启用需注入 `CARD_TASK_RSA_PRIVATE_KEY` / `CARD_TASK_SIGN_SALT`，且不再自动建卡 |
+| Celery broker | 与 `user_info` 缓存共用 Redis DB 2 | 默认独立 DB（`REDIS_BROKER_DB=5`），需同步修改 `CELERY_BROKER_URL` |
+| Redis broker DB | `.../2` | `.../5`（与缓存分离） |
+
 
 `.env` 的加载方式：
 
@@ -103,6 +119,13 @@ docker compose logs -f backend
 - 服务端口默认：前端 `5173`、后端 `8000`、EMQX `1883/8083/8084/8883/18083`、MySQL `3306`、Redis `6379`；MySQL / Redis 默认只绑定 `127.0.0.1`，前端/后端/EMQX 默认绑定 `0.0.0.0`，可通过 `*_BIND_IP` 与 `*_PORT` 覆盖。
 - 持久化：MySQL / Redis 数据默认绑定在 `./data/mysql`、`./data/redis`（可用 `MYSQL_DATA_DIR` / `REDIS_DATA_DIR` 改到更大磁盘）；`drf_admin/media`、`run_logs`、`logs`、`deploy/dns-threat-lab/runtime` 挂载宿主机目录。
 - **GeoIP 库**：把 `IP2LOCATION-LITE-DB5.IPV6.BIN` 放到 `drf_admin/apps/domaininfo/views/` 后，compose 会以只读方式挂载进后端容器。
+- **EMQX 认证（可选）**：MQTT broker 默认只绑定回环且允许匿名连接。要开启"内置数据库认证 + 只允许访问 `probe/#` 主题"，在 `.env` 里设 `EMQX_REQUIRE_AUTH=true`、`PROBE_MQTT_USERNAME` / `PROBE_MQTT_PASSWORD`、`EMQX_DASHBOARD__DEFAULT_PASSWORD`，然后：
+
+  ```bash
+  docker compose -f docker-compose.yml -f docker-compose.emqx-auth.yml up -d
+  ```
+
+  初始化容器 `emqx-seed` 会创建内置用户并生成 ACL（`deploy/mqtt-probe/seed_emqx_user.py`）。该叠加文件未经生产验证，启用前请先在测试环境确认探针链路正常。
 - **DNS 威胁靶场**：后端 / celery-worker 挂载了 `/var/run/docker.sock` 并安装 Docker CLI + Compose 插件，容器内的后端会继续用 `deploy/dns-threat-lab/docker-compose.yml` 启停靶场；根 compose 会创建共享网络 `domain-risk-dnslab`（`10.250.30.0/24`，避开 Docker 默认 `172.30.0.0/24` 冲突），backend / celery-worker / probe-agent 也在该网络中，因此容器内的探测任务可以直接访问靶场解析器 `10.250.30.53`。若不需要靶场，可移除服务里的 docker.sock 挂载；如果不在仓库根目录执行 `docker compose`，请在 `.env` 中设置 `DNSLAB_HOST_ROOT=/绝对路径/domain-risk`。从旧版宿主机栈迁移时，如提示 `10.250.30.0/24` 网段冲突，先停止旧的 `dns-threat-lab` 容器并删除旧网络后重新启动。
 - `celery-worker` 与 `probe-agent` 带 `NET_RAW` 以支持 ping / traceroute / mtr；探针通过 `http://backend:8000` 注册并连接 EMQX。
 - 宿主机方式（`deploy/remote/*.sh`）仍然保留，可继续使用。

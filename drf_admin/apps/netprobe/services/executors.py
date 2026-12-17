@@ -146,10 +146,24 @@ def build_compare_query_plan(target, options):
         target,
     )
     plan = [resolver_step]
-    trust_host = find_trust_host(target) if options.get("compare_with_trust") else None
-    zone_domain = trust_host.domain.domain if trust_host and trust_host.domain_id else infer_zone_domain(target)
-    if trust_host:
-        if not trust_host.allow_rebind:
+    trust_context = options.get("trust_context") if isinstance(options.get("trust_context"), dict) else None
+    if options.get("compare_with_trust"):
+        if trust_context is not None:
+            # 控制器已把基线快照下发到 options，这里不再访问数据库（远程探针无主控 DB 凭据）
+            has_trust = bool(trust_context.get("has_trust"))
+            allow_rebind = bool(trust_context.get("allow_rebind"))
+            zone_domain = trust_context.get("zone_domain") or infer_zone_domain(target)
+        else:
+            trust_host = find_trust_host(target)
+            has_trust = bool(trust_host)
+            allow_rebind = bool(trust_host.allow_rebind) if trust_host else False
+            zone_domain = trust_host.domain.domain if trust_host and trust_host.domain_id else infer_zone_domain(target)
+    else:
+        has_trust = False
+        allow_rebind = False
+        zone_domain = infer_zone_domain(target)
+    if has_trust:
+        if not allow_rebind:
             plan[0]["repeat_count"] = max(plan[0]["repeat_count"], 2)
             plan.append(
                 normalize_dns_query_step(
@@ -211,6 +225,7 @@ def clean_dns_probe_options(target, options):
         "authority_method_analysis": bool(options.get("authority_method_analysis", options.get("compare_with_trust", False))),
         "latency_sample_count": max(1, min(5, int(options.get("latency_sample_count", 5) or 5))),
         "route_max_hops": max(3, min(30, int(options.get("route_max_hops", 16) or 16))),
+        "trust_context": options.get("trust_context") if isinstance(options.get("trust_context"), dict) else None,
     }
     query_plan = options.get("query_plan") or []
     if query_plan:

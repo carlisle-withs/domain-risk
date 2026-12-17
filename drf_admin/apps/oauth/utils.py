@@ -9,6 +9,7 @@ import json
 import re
 
 import requests
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.backends import ModelBackend
 
@@ -36,15 +37,26 @@ class UsernameMobileAuthBackend(ModelBackend):
 
 def get_request_ip(request):
     """
-    获取请求用户IP
-    :param request: request请求对象
-    :return: ip
+    获取请求用户IP。
+
+    只有当直接对端 REMOTE_ADDR 在 ``TRUSTED_PROXY_IPS`` 中时才采信 X-Forwarded-For，
+    并且取最右侧（代理最后追加）的合法地址，避免客户端伪造首段绕过 IP 黑名单。
     """
-    if request.META.get('HTTP_X_FORWARDED_FOR'):
-        ip = request.META['HTTP_X_FORWARDED_FOR']
-    else:
-        ip = request.META['REMOTE_ADDR']
-    return ip
+    remote_addr = (request.META.get('REMOTE_ADDR') or '').strip()
+    forwarded = (request.META.get('HTTP_X_FORWARDED_FOR') or '').strip()
+    if not forwarded:
+        return remote_addr
+    raw_trusted = getattr(settings, 'TRUSTED_PROXY_IPS', []) or []
+    if isinstance(raw_trusted, str):
+        raw_trusted = raw_trusted.split(',')
+    trusted = {str(item).strip() for item in raw_trusted if str(item).strip()}
+    if not trusted or remote_addr not in trusted:
+        return remote_addr
+    candidates = [item.strip() for item in forwarded.split(',') if item.strip()]
+    for candidate in reversed(candidates):
+        if candidate:
+            return candidate
+    return remote_addr
 
 
 def get_ip_address(ip):

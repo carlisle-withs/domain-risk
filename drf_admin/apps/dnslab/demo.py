@@ -2284,16 +2284,35 @@ def _midterm_create_samples(run):
     if MIDTERM_REVIEW_NEGATIVE_SAMPLES_PER_CASE > 0:
         for case_code, label, expected in MIDTERM_NEGATIVE_CASES:
             for sample_no in range(1, MIDTERM_REVIEW_NEGATIVE_SAMPLES_PER_CASE + 1):
-                samples.append(
-                    DnsMidtermReviewSample(
-                        review_run=run,
-                        sample_kind=DnsMidtermReviewSample.KIND_NEGATIVE,
-                        sample_code=_midterm_negative_sample_code(case_code, sample_no),
-                        risk_type="normal",
-                        risk_label=label,
-                        expected_result=expected,
-                    )
+                negative_sample = DnsMidtermReviewSample(
+                    review_run=run,
+                    sample_kind=DnsMidtermReviewSample.KIND_NEGATIVE,
+                    sample_code=_midterm_negative_sample_code(case_code, sample_no),
+                    risk_type="normal",
+                    risk_label=label,
+                    expected_result=expected,
+                    filter_status=DnsMidtermReviewSample.FILTER_STATUS_FILTERED,
+                    method_codes_text=json_dumps(_midterm_method_codes_for_risk("normal"), []),
                 )
+                negative_sample.method_results_text = json_dumps(
+                    [
+                        {
+                            "methodCode": "negative_filter",
+                            "methodLabel": _midterm_method_label("negative_filter"),
+                            "moduleName": _midterm_method_label("negative_filter"),
+                            "sampleCode": negative_sample.sample_code,
+                            "evidenceIds": [],
+                            "status": "success",
+                            "conclusion": expected,
+                            "summary": expected,
+                            "metrics": {},
+                            "evidence": {"filterReason": expected},
+                        }
+                    ],
+                    [],
+                )
+                negative_sample.timeliness_record_text = json_dumps(_midterm_timeliness_record(negative_sample), {})
+                samples.append(negative_sample)
     DnsMidtermReviewSample.objects.bulk_create(samples, batch_size=200)
 
 
@@ -3333,10 +3352,21 @@ def _midterm_assign_demo_run(review_round, demo_run_id):
     review_round.save(update_fields=["demo_run", "summary_message", "update_time"])
 
 
+def _midterm_expected_demo_seed(review_run, review_round):
+    return "%s-r%02d" % (review_run.seed, review_round.round_no)
+
+
 def _midterm_claim_demo_run(review_round):
+    """续跑时认领"本轮"已创建的演示会话：只认领 seed 与轮次匹配的活动会话，避免误占用户正在演示的会话。"""
     if review_round.demo_run_id:
         return review_round.demo_run_id
-    active_demo = get_active_demo_run()
+    review_run = review_round.review_run
+    expected_seed = _midterm_expected_demo_seed(review_run, review_round)
+    active_demo = (
+        DnsLabDemoRun.objects.filter(status__in=DEMO_RUN_ACTIVE_STATUSES, seed=expected_seed)
+        .order_by("-id")
+        .first()
+    )
     if not active_demo:
         return None
     occupied = DnsMidtermReviewRound.objects.filter(demo_run=active_demo).exclude(pk=review_round.pk).exists()
@@ -3347,7 +3377,7 @@ def _midterm_claim_demo_run(review_round):
 
 
 def _midterm_create_demo_run(review_run, review_round):
-    payload = create_demo_run(seed="%s-r%02d" % (review_run.seed, review_round.round_no), schedule_poll=False)
+    payload = create_demo_run(seed=_midterm_expected_demo_seed(review_run, review_round), schedule_poll=False)
     review_round.refresh_from_db()
     if review_round.status == DnsMidtermReviewRound.STATUS_CANCELLED:
         return None
@@ -3374,6 +3404,12 @@ def _midterm_start_demo_detection_if_needed(demo_run):
     return demo_run
 
 
+def _wait_for_midterm_round_detection(review_run, demo_run_id, run_monitor=False):
+    """受控等待：只拉取一次演示会话状态并返回 payload，不启动后台轮询（避免与后台监控重叠）。"""
+    poll_demo_run(demo_run_id, schedule_next=False, run_monitor=run_monitor)
+    return build_demo_run_payload(get_demo_run(demo_run_id))
+
+
 def _midterm_progress_demo_run(review_round):
     demo_run_id = review_round.demo_run_id or _midterm_claim_demo_run(review_round)
     if not demo_run_id:
@@ -3383,8 +3419,7 @@ def _midterm_progress_demo_run(review_round):
     demo_run = _midterm_start_demo_detection_if_needed(demo_run)
     review_round.summary_message = "轮次 %s 检测中" % review_round.round_no
     review_round.save(update_fields=["summary_message", "update_time"])
-    poll_demo_run(demo_run.id, schedule_next=False, run_monitor=True)
-    payload = build_demo_run_payload(get_demo_run(demo_run.id))
+    payload = _wait_for_midterm_round_detection(review_round.review_run, demo_run.id, run_monitor=True)
     if _midterm_round_is_ready_to_archive(payload):
         return {"state": "archive", "payload": payload}
     return {"state": "waiting", "payload": payload}

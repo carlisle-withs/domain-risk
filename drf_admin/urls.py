@@ -12,15 +12,25 @@ from rest_framework import permissions
 from netprobe.views import ProbeAgentRegisterAPIView
 from dnslab.urls import case_urlpatterns as dns_threat_case_urlpatterns
 
-# swagger API文档配置 https://github.com/axnsan12/drf-yasg
+# Swagger配置 https://github.com/axnsanbr/drf-yasg
+if getattr(settings, 'SWAGGER_REQUIRE_AUTH', True):
+    # API 文档默认需要登录：文档本身就是完整的接口地图，不应匿名可见。
+    # 浏览器打开时可用 ?token=<JWT> 携带令牌。
+    schema_permission_classes = (permissions.IsAuthenticated,)
+    schema_authentication_classes = ('drf_admin.utils.jwt_query_authentication.JWTQueryParamAuthentication',)
+else:
+    schema_permission_classes = (permissions.AllowAny,)
+    schema_authentication_classes = ()
+
 schema_view = get_schema_view(
     openapi.Info(
         title="DRF Admin API",
         default_version='v1.0.0',
         description="Test Description",
     ),
-    public=True,
-    permission_classes=(permissions.AllowAny,),
+    public=False,
+    permission_classes=schema_permission_classes,
+    authentication_classes=schema_authentication_classes,
 )
 
 base_api = settings.BASE_API

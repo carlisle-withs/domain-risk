@@ -79,7 +79,7 @@ cp .env.probe_agent.example .env.probe_agent
 
 - `.env` 里的 `DB_HOST=mysql`
 - `.env` 里的 `REDIS_HOST=redis`
-- `.env` 里的 `CELERY_BROKER_URL=redis://:...@redis:6379/2`
+- `.env` 里的 `CELERY_BROKER_URL=redis://:...@redis:6379/5`
 - `.env.probe_agent` 里的 `PROBE_CONTROLLER_REGISTER_URL=http://backend:8000/api/probe-agents/register`
 - `.env` 里的 `DNSRISK_REPORT_NODE_BIN` / `DNSRISK_REPORT_PLAYWRIGHT_SCRIPT` / `DNSRISK_REPORT_NODE_MODULES` 已由模板填好（后端镜像内置 Node + Playwright）
 

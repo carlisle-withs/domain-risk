@@ -788,6 +788,38 @@ class ProbeControlServiceTests(TestCase):
         self.assertEqual(execution.status, NetProbeExecution.STATUS_FAILED)
 
 
+    @patch("netprobe.services.probe_control.dispatch_probe_job_via_celery")
+    def test_requeue_recovers_running_job_without_lease(self, dispatch_mock):
+        """running 且 leased_until 为 NULL（部分结果回传后）的作业必须能被租约回收重新排队，不能永久卡死。"""
+        task = NetProbeTask.objects.create(
+            mode=NetProbeTask.MODE_ONCE,
+            protocol=NetProbeTask.PROTOCOL_DNS,
+            target="example.com",
+            target_display="example.com",
+            created_by=self.user,
+            source=NetProbeTask.SOURCE_USER,
+        )
+        task.set_region_codes(["global"])
+        task.set_options({"resolver": "8.8.8.8", "record_type": "A", "timeout": 3})
+        task.save(update_fields=["region_codes_text", "options_text", "update_time"])
+        execution = build_execution(task)
+        dispatch_probe_execution(execution.id)
+        job = ProbeJob.objects.get(execution_region__execution=execution)
+        job.status = ProbeJob.STATUS_RUNNING
+        job.max_attempts = 2
+        job.retry_count = 0
+        job.leased_until = None
+        job.save(update_fields=["status", "max_attempts", "retry_count", "leased_until", "update_time"])
+
+        summary = requeue_stale_probe_jobs()
+
+        self.assertEqual(summary["requeued"], 1)
+        job.refresh_from_db()
+        self.assertEqual(job.status, ProbeJob.STATUS_QUEUED)
+        self.assertEqual(job.retry_count, 1)
+        self.assertIsNotNone(job.leased_until)
+
+
 class MarkProbeJobPublishedTests(SimpleTestCase):
     """派发和结果回传是并发的：结果回调可能先把作业置为终态，之后才轮到派发方标记 published。"""
 

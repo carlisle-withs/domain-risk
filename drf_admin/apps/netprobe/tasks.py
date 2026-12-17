@@ -363,8 +363,8 @@ def _execute_single_region(task, region_result):
     region_result.success = result["success"]
     region_result.resolved_target = _shrink_text(result.get("resolved_target", ""))
     region_result.latency_ms = result.get("latency_ms")
-    region_result.error_code = result.get("error_code", "")
-    region_result.error_message = result.get("error_message", "")
+    region_result.error_code = _shrink_text(result.get("error_code", ""), 64)
+    region_result.error_message = _shrink_text(result.get("error_message", ""), 255)
     region_result.finished_at = timezone.now()
     region_result.raw_payload_text = json.dumps(result.get("raw_payload", {}), ensure_ascii=False)
     region_result.save()

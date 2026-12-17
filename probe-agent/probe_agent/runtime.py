@@ -62,7 +62,7 @@ class ProbeAgentRuntime(object):
         return self._runtime_int("celeryConcurrency", "celery_concurrency", self._step_worker_count())
 
     def _celery_task_timeout(self):
-        return self._runtime_int("celeryTaskTimeoutSec", "celery_task_timeout", 120)
+        return self._runtime_int("celeryTaskTimeoutSec", "celery_task_timeout", 600)
 
     def _runtime_meta(self):
         return {

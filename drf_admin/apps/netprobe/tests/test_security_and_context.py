@@ -1,0 +1,54 @@
+from unittest import mock
+
+from django.test import RequestFactory, SimpleTestCase, TestCase
+from django.utils import timezone
+
+from dnsrisk.models import DnsTrustDomain, DnsTrustHost
+from dnsrisk.services import build_dns_trust_context
+from netprobe.selectors.risk_board import _parse_detected_at
+from netprobe.services import executors
+from oauth.utils import get_request_ip
+
+
+class ParseDetectedAtTests(SimpleTestCase):
+    def test_handles_z_suffix_and_naive_values(self):
+        parsed_z = _parse_detected_at("2026-04-21T12:00:00Z")
+        self.assertIsNotNone(parsed_z)
+        self.assertTrue(timezone.is_aware(parsed_z))
+        parsed_naive = _parse_detected_at("2026-04-21T12:00:00")
+        self.assertIsNotNone(parsed_naive)
+        self.assertTrue(timezone.is_aware(parsed_naive))
+        self.assertIsNone(_parse_detected_at(""))
+        self.assertIsNone(_parse_detected_at("not-a-time"))
+
+
+class GetRequestIpTests(SimpleTestCase):
+    def test_ignores_forwarded_for_from_untrusted_proxy(self):
+        request = RequestFactory().get("/", HTTP_X_FORWARDED_FOR="1.2.3.4, 10.0.0.1", REMOTE_ADDR="10.0.0.9")
+        with self.settings(TRUSTED_PROXY_IPS=[]):
+            self.assertEqual(get_request_ip(request), "10.0.0.9")
+
+    def test_uses_last_hop_from_trusted_proxy(self):
+        request = RequestFactory().get("/", HTTP_X_FORWARDED_FOR="1.2.3.4, 10.0.0.1", REMOTE_ADDR="10.0.0.9")
+        with self.settings(TRUSTED_PROXY_IPS=["10.0.0.9"]):
+            self.assertEqual(get_request_ip(request), "10.0.0.1")
+
+
+class TrustContextTests(TestCase):
+    def test_build_dns_trust_context_snapshot_and_executor_uses_it_without_db(self):
+        domain = DnsTrustDomain.objects.create(domain="example.com", environment="prod")
+        DnsTrustHost.objects.create(domain=domain, fqdn="www.example.com", allow_rebind=True)
+
+        context = build_dns_trust_context("www.example.com")
+        self.assertTrue(context["has_trust"])
+        self.assertEqual(context["zone_domain"], "example.com")
+        self.assertTrue(context["allow_rebind"])
+
+        # 执行器拿到快照后不应再查询主控数据库
+        with mock.patch("netprobe.services.executors.find_trust_host", side_effect=AssertionError("must not hit DB")):
+            plan, zone = executors.build_compare_query_plan(
+                "www.example.com",
+                {"compare_with_trust": True, "trust_context": context, "record_type": "A"},
+            )
+        self.assertEqual(zone, "example.com")
+        self.assertTrue(any(step["record_type"] == "NS" for step in plan))

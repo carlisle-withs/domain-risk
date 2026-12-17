@@ -59,7 +59,7 @@ class ProbeAgentStepExecutionTests(TestCase):
                 "result_code": "NOERROR",
                 "error_code": "",
                 "error_message": "",
-                "detail": {"observed_at": datetime(2026, 4, 21, 12, 0, 0)},
+                "detail": {"observation_payload": {"observed_at": datetime(2026, 4, 21, 12, 0, 0)}},
                 "raw_payload": {"day": date(2026, 4, 21)},
             },
             {
@@ -87,5 +87,7 @@ class ProbeAgentStepExecutionTests(TestCase):
         self.assertEqual(payload["summary"]["totalSteps"], 2)
         self.assertEqual(payload["summary"]["successSteps"], 1)
         self.assertEqual(payload["summary"]["failedSteps"], 1)
-        self.assertEqual(payload["steps"][0]["detail"]["observed_at"], "2026-04-21T12:00:00")
-        self.assertEqual(payload["steps"][0]["rawPayload"]["day"], "2026-04-21")
+        # 多步任务会做体积压缩：detail 只保留协议白名单字段（其中的时间已转成 ISO 字符串），
+        # rawPayload 一律清空，避免批量任务把 MQTT 消息撑爆。
+        self.assertEqual(payload["steps"][0]["detail"]["observation_payload"]["observed_at"], "2026-04-21T12:00:00")
+        self.assertEqual(payload["steps"][0]["rawPayload"], {})

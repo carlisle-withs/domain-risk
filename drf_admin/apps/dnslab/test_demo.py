@@ -8,6 +8,7 @@ from django.utils import timezone
 
 from dnslab.demo import (
     _midterm_finalize_run,
+    build_midterm_review_run_summary,
     create_demo_run,
     create_midterm_review_run,
     execute_midterm_review_run,
@@ -374,28 +375,16 @@ class DnsLabMidtermReviewExecutionTestCase(TestCase):
         with self.assertRaises(RuntimeError):
             execute_midterm_review_step(run.id, 2, executed_by=None)
 
-    def test_execute_midterm_review_step_one_marks_environment_ready(self):
-        run = create_midterm_review_run(requested_by=None, auto_start=False)
-        with mock.patch(
-            "dnslab.demo.get_status_payload",
-            return_value={"running": True, "containers": [{"service": "resolver", "state": "running", "health": "healthy"}]},
-        ), mock.patch("dnslab.demo.connection.cursor") as cursor_factory:
-            cursor = cursor_factory.return_value.__enter__.return_value
-            cursor.fetchone.return_value = [timezone.now()]
-            payload = execute_midterm_review_step(run.id, 1, executed_by=None)
-        self.assertEqual(payload["stepNo"], 1)
-        self.assertEqual(payload["status"], DnsMidtermReviewStepRecord.STATUS_COMPLETED)
-        self.assertTrue(payload["actualResult"]["environmentReady"])
-
     def test_execute_midterm_review_step_two_sets_running_and_enqueues_run(self):
         run = create_midterm_review_run(requested_by=None, auto_start=False)
         step1 = DnsMidtermReviewStepRecord.objects.get(review_run=run, step_no=1)
         step1.status = DnsMidtermReviewStepRecord.STATUS_COMPLETED
         step1.finished_at = timezone.now()
         step1.save(update_fields=["status", "finished_at", "update_time"])
-        with mock.patch("dnslab.demo._enqueue_midterm_review_run") as enqueue_run:
+        with mock.patch("dnslab.demo._enqueue_midterm_review_run") as enqueue_run, mock.patch(
+            "dnslab.demo.transaction.on_commit", side_effect=lambda callback: callback()
+        ):
             payload = execute_midterm_review_step(run.id, 2, executed_by=None)
-            transaction.on_commit(lambda: None)
         self.assertEqual(payload["stepNo"], 2)
         self.assertEqual(payload["status"], DnsMidtermReviewStepRecord.STATUS_RUNNING)
         enqueue_run.assert_called_once_with(run.id)

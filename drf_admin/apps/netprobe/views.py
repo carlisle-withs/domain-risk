@@ -1,3 +1,4 @@
+import hmac
 import json
 import datetime
 
@@ -123,7 +124,7 @@ def get_proxy_client_certificate(request):
     request_token = request.META.get("HTTP_X_PROBE_TOKEN", "")
     if allow_insecure and remote_addr in {"127.0.0.1", "::1"}:
         return fingerprint or "dev-local-fingerprint", subject or "CN=local-dev-probe"
-    if shared_token and request_token and request_token == shared_token:
+    if shared_token and request_token and hmac.compare_digest(request_token, shared_token):
         client_label = request.META.get("HTTP_X_FORWARDED_FOR") or remote_addr or "token-client"
         return "token:%s" % client_label, "CN=probe-token"
     if verify_status != "SUCCESS":

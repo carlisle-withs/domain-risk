@@ -182,33 +182,35 @@ async def domain_resolution(domain_ip, semaphore, all_resolution_data, type_list
        rd = await get_records(domain_ip, type_list)
        all_resolution_data.append(rd)
 
+def _run_resolution_batch(domain_dns_list, type_list):
+    """并发执行一批 (domain, dns) 解析，返回解析结果列表。Python 3.10+ 下 Semaphore 不再接受 loop 参数。"""
+    all_resolution_data = []
+
+    async def _runner():
+        semaphore = asyncio.Semaphore(200)
+        await asyncio.gather(
+            *[domain_resolution(item, semaphore, all_resolution_data, type_list) for item in domain_dns_list]
+        )
+
+    loop = asyncio.new_event_loop()
+    try:
+        asyncio.set_event_loop(loop)
+        loop.run_until_complete(_runner())
+    finally:
+        loop.close()
+    return all_resolution_data
+
+
 @app.task(name='resolve')
 def resolution_loop(domain_dns_list, type_list, task_group_id,total_tasks,location):
     """
     域名解析任务，将解析结果与 task_group_id 关联存储
     """
-    if location != 'node_1':
-        return
-    all_resolution_data = []
     try:
-        # 设置 asyncio 事件循环
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        loop = asyncio.get_event_loop()
-        semaphore = asyncio.Semaphore(200, loop=loop)
-
-        # 启动异步任务
-        futures = [
-            asyncio.ensure_future(domain_resolution(k, semaphore, all_resolution_data, type_list))
-            for k in domain_dns_list
-        ]
-        loop.run_until_complete(asyncio.gather(*futures))
-        semaphore.release()
-        loop.close()
+        all_resolution_data = _run_resolution_batch(domain_dns_list, type_list)
     except Exception as e:
         print(str(e))
         return
-
 
     # 将数据存储到 MySQL 中
     TaskResult.objects.create(
@@ -218,6 +220,25 @@ def resolution_loop(domain_dns_list, type_list, task_group_id,total_tasks,locati
         resolution_data=json.dumps(all_resolution_data),  # 将解析数据序列化为 JSON 字符串
     )
     # 返回解析结果（可以用作后续查询）
+
+
+@app.task(bind=True, name='dig')
+def dig_domains(self, domain_list, dns_list, type_list, task_group_id):
+    """dig 接口的解析任务：与 resolution_loop 相同的解析与落库，参数顺序由 domaininfo.views.resolve.digAPIView 决定。"""
+    delivery_info = getattr(self.request, 'delivery_info', None) or {}
+    location = str(delivery_info.get('routing_key') or 'node_1')
+    domain_dns_list = list(itertools.product(domain_list or [], dns_list or []))
+    try:
+        all_resolution_data = _run_resolution_batch(domain_dns_list, type_list or {})
+    except Exception as e:
+        print(str(e))
+        return
+    TaskResult.objects.create(
+        task_group_id=task_group_id,
+        total_tasks=len(domain_list or []),
+        location=location,
+        resolution_data=json.dumps(all_resolution_data),
+    )
     return {
         "task_group_id": task_group_id,
         "total_tasks":total_tasks,
@@ -332,11 +353,15 @@ def check_node_health():
     定期检查 Node 数据库中的所有节点的存活情况。
     如果节点掉线，更新 is_alive 为 False 并修改 checked_at 字段。
     """
-    # Flower API URL
-    flower_api_url = 'http://localhost:5555/api/workers'  # Flower 默认端口 5555
-    auth = HTTPBasicAuth('admin', 'wx12138')
+    # Flower API 地址与凭据全部从环境变量读取（FLOWER_API_URL / FLOWER_AUTH_USER / FLOWER_AUTH_PASSWORD）
+    flower_api_url = os.getenv('FLOWER_API_URL', '').strip()
+    flower_user = os.getenv('FLOWER_AUTH_USER', '').strip()
+    flower_password = os.getenv('FLOWER_AUTH_PASSWORD', '').strip()
+    if not flower_api_url:
+        return
+    auth = HTTPBasicAuth(flower_user, flower_password) if flower_user else None
     try:
-        response = requests.get(flower_api_url,auth=auth)
+        response = requests.get(flower_api_url, auth=auth, timeout=10)
         if response.status_code == 200:
             workers = response.json()
             # 获取所有 Celery worker 的信息

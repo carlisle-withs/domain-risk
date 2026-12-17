@@ -47,6 +47,9 @@ app.config_from_object('celery_tasks.config')
 # app.autodiscover_tasks()
 # 加载celery任务模块
 app.autodiscover_tasks()
+# celery_tasks 不在 INSTALLED_APPS 里，autodiscover 扫不到；显式注册解析/运维任务模块，
+# 否则 worker 收到 resolve / check_node_health 时会报 unregistered task。
+app.conf.imports = ('celery_tasks.resolve.tasks',)
 app.conf.task_queues = [
     Queue('netprobe_default', Exchange('netprobe_default'), routing_key='netprobe_default'),
     Queue('node_1', Exchange('node_1'), routing_key='node_1'),

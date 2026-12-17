@@ -174,6 +174,20 @@ DATABASES = {
     },
 }
 
+# 历史遗留的第三库别名：showsql / domaininfo 的历史接口按 dns_data 取数。
+# 默认复用主库（表都在主库里），需要独立库时用 DNS_DATA_DB_* 覆盖。
+DATABASES['dns_data'] = {
+    'ENGINE': 'django.db.backends.mysql',
+    'NAME': os.getenv('DNS_DATA_DB_NAME', DATABASES['default']['NAME']),
+    'USER': os.getenv('DNS_DATA_DB_USER', DATABASES['default']['USER']),
+    'PASSWORD': os.getenv('DNS_DATA_DB_PASSWORD', DATABASES['default']['PASSWORD']),
+    'HOST': os.getenv('DNS_DATA_DB_HOST', DATABASES['default']['HOST']),
+    'PORT': os.getenv('DNS_DATA_DB_PORT', DATABASES['default']['PORT']),
+    'OPTIONS': {
+        'charset': 'utf8mb4',
+    },
+}
+
 PASSIVE_ALERTS_DB_NAME = os.getenv('PASSIVE_ALERTS_DB_NAME', 'dns_app_proxy')
 PASSIVE_ALERTS_DB_USER = os.getenv('PASSIVE_ALERTS_DB_USER', 'dns_app_proxy')
 PASSIVE_ALERTS_DB_PASSWORD = os.getenv('PASSIVE_ALERTS_DB_PASSWORD', '')
@@ -298,14 +312,16 @@ REST_FRAMEWORK = {
     'EXCEPTION_HANDLER': 'drf_admin.utils.exceptions.exception_handler',
     # 全局分页
     'DEFAULT_PAGINATION_CLASS': 'drf_admin.utils.pagination.GlobalPagination',
+    # 默认要求登录：未显式声明权限的视图（domaininfo / showsql / card_task 等平台遗留接口）
+    # 不再默认对外匿名开放。需要公开的端点必须显式声明 AllowAny。
     'DEFAULT_PERMISSION_CLASSES':
         (
-            # 'rest_framework.permissions.IsAuthenticated',  # 登录验证
+            'rest_framework.permissions.IsAuthenticated',  # 登录验证
             # 'drf_admin.utils.permissions.RbacPermission',  # 自定义权限认证
         ),
     'DEFAULT_AUTHENTICATION_CLASSES':
         (
-            # 'rest_framework_jwt.authentication.JSONWebTokenAuthentication',  # DRF-JWT认证
+            'rest_framework_jwt.authentication.JSONWebTokenAuthentication',  # DRF-JWT认证
         ),
     # DRF-API文档
     'DEFAULT_SCHEMA_CLASS': 'rest_framework.schemas.coreapi.AutoSchema',
@@ -325,7 +341,7 @@ AUTHENTICATION_BACKENDS = [
 
 DEFAULT_PWD = os.getenv('DEFAULT_PWD', '')  # 创建用户默认密码，在 .env 里配置
 BASE_API = 'api/'  # 项目BASE API, 如设置时必须以/结尾
-WHITE_LIST = [f'/{BASE_API}oauth/login/', f'/{BASE_API}oauth/info/', f'/{BASE_API}swagger/.*']  # 权限认证白名单
+WHITE_LIST = [f'/{BASE_API}oauth/login/', f'/{BASE_API}oauth/refresh/']  # 权限认证白名单（Swagger 不再匿名开放）
 REGEX_URL = '^{url}$'  # 权限匹配时,严格正则url
 if psutil is not None:
     PROJECT_START_TIME = psutil.Process().create_time()
@@ -348,11 +364,15 @@ PROBE_MQTT_PASSWORD = os.getenv('PROBE_MQTT_PASSWORD', 'probe_pass')
 PROBE_MQTT_CA_CERT = os.getenv('PROBE_MQTT_CA_CERT', '')
 PROBE_MQTT_CLIENT_CERT = os.getenv('PROBE_MQTT_CLIENT_CERT', '')
 PROBE_MQTT_CLIENT_KEY = os.getenv('PROBE_MQTT_CLIENT_KEY', '')
-PROBE_REGISTER_SHARED_TOKEN = os.getenv('PROBE_REGISTER_SHARED_TOKEN', 'change-this-token')
+# 探针注册共享令牌：不再提供内置默认值，必须在 .env 里显式配置；
+# 留空表示禁用"共享令牌"这一注册通道（只剩 mTLS / 回环白名单）。
+PROBE_REGISTER_SHARED_TOKEN = os.getenv('PROBE_REGISTER_SHARED_TOKEN', '').strip()
 PROBE_HEARTBEAT_INTERVAL_SECONDS = int(os.getenv('PROBE_HEARTBEAT_INTERVAL_SECONDS', '30'))
 PROBE_JOB_CHUNK_SIZE = int(os.getenv('PROBE_JOB_CHUNK_SIZE', '128'))
 PROBE_JOB_LEASE_SECONDS = int(os.getenv('PROBE_JOB_LEASE_SECONDS', '900'))
 PROBE_EXECUTION_DEADLINE_SECONDS = int(os.getenv('PROBE_EXECUTION_DEADLINE_SECONDS', '600'))
+# 探针侧单次 Celery 执行超时：与后端执行截止时间对齐（旧默认 60s 会让批量任务整批失败）
+PROBE_CELERY_TASK_TIMEOUT_SECONDS = int(os.getenv('PROBE_CELERY_TASK_TIMEOUT_SECONDS', '600'))
 PROBE_AGENT_MAX_INFLIGHT_JOBS = int(os.getenv('PROBE_AGENT_MAX_INFLIGHT_JOBS', '128'))
 PROBE_AGENT_JOB_WORKERS = int(os.getenv('PROBE_AGENT_JOB_WORKERS', '32'))
 PROBE_AGENT_STEP_WORKERS = int(os.getenv('PROBE_AGENT_STEP_WORKERS', '8'))
@@ -382,7 +402,29 @@ DNSRISK_TRUST_REVIEW_BATCH_SIZE = int(os.getenv('DNSRISK_TRUST_REVIEW_BATCH_SIZE
 DNSRISK_REPORT_NODE_BIN = os.getenv('DNSRISK_REPORT_NODE_BIN', '').strip()
 DNSRISK_REPORT_PLAYWRIGHT_SCRIPT = os.getenv('DNSRISK_REPORT_PLAYWRIGHT_SCRIPT', '').strip()
 DNSRISK_REPORT_NODE_MODULES = os.getenv('DNSRISK_REPORT_NODE_MODULES', '').strip()
-PROBE_ALLOW_INSECURE_LOCAL_REGISTER = os.getenv('PROBE_ALLOW_INSECURE_LOCAL_REGISTER', 'true').lower() == 'true'
+# 回环免证注册：默认关闭（容器网络里 REMOTE_ADDR 可能不是回环地址），需要时显式开启
+PROBE_ALLOW_INSECURE_LOCAL_REGISTER = os.getenv('PROBE_ALLOW_INSECURE_LOCAL_REGISTER', 'false').lower() == 'true'
+
+# ---------------------------------------------------------------------------
+# 安全相关开关
+# ---------------------------------------------------------------------------
+# 可信反向代理 IP 列表（逗号分隔）。只有请求来自这些地址时，才采信 X-Forwarded-For；
+# 留空表示不采信任何代理头，客户端 IP 一律取 REMOTE_ADDR。
+TRUSTED_PROXY_IPS = [
+    item.strip() for item in os.getenv('TRUSTED_PROXY_IPS', '').split(',') if item.strip()
+]
+
+# 硬件探测卡接口：默认关闭；启用时必须同时提供 RSA 私钥与签名盐
+CARD_TASK_API_ENABLED = os.getenv('CARD_TASK_API_ENABLED', 'false').strip().lower() in {'1', 'true', 'yes', 'on'}
+CARD_TASK_RSA_PRIVATE_KEY = os.getenv('CARD_TASK_RSA_PRIVATE_KEY', '').strip()
+CARD_TASK_SIGN_SALT = os.getenv('CARD_TASK_SIGN_SALT', '').strip()
+
+# 公开演示接口（/dns_threat/ 前缀）：演示页面需要匿名访问，但可随时关闭并限流
+DNSLAB_PUBLIC_API_ENABLED = os.getenv('DNSLAB_PUBLIC_API_ENABLED', 'true').strip().lower() in {'1', 'true', 'yes', 'on'}
+DNSLAB_PUBLIC_API_THROTTLE_RATE = os.getenv('DNSLAB_PUBLIC_API_THROTTLE_RATE', '30/min')
+
+# API 文档（Swagger / ReDoc）：默认需要登录；可通过 ?token=<JWT> 在浏览器中打开
+SWAGGER_REQUIRE_AUTH = os.getenv('SWAGGER_REQUIRE_AUTH', 'true').strip().lower() in {'1', 'true', 'yes', 'on'}
 
 # Swagger配置 https://github.com/axnsan12/drf-yasg/issues/58
 SWAGGER_SETTINGS = {
