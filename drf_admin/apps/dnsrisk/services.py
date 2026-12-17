@@ -1084,7 +1084,7 @@ def _run_remote_discovery_chunk(hosts, resolver, timeout, agent, batch_id):
             close_old_connections()
     try:
         try:
-            payload = async_result.get(timeout=get_dnsrisk_probe_task_timeout_seconds())
+            payload = _wait_for_remote_task_result(async_result, get_dnsrisk_probe_task_timeout_seconds())
         except Exception:
             return [_execute_discovery_host_locally(host, resolver, timeout) for host in hosts]
         step_map = {str(item.get("stepId")): item for item in (payload or {}).get("steps") or []}
@@ -2037,6 +2037,10 @@ def _dispatch_probe_steps_to_agent(steps, agent, job_name_prefix, parent_id):
         queue=queue_name,
         routing_key=queue_name,
     )
+    # send_task 内部用 current_app 构造 AsyncResult；在后台线程中 current_app 可能仍是主控 Celery
+    # （结果后端 django-db），必须显式绑定到 probe_app，否则会一直等错后端。
+    async_result.app = probe_app
+    async_result.backend = probe_app.backend
     return async_result
 
 
