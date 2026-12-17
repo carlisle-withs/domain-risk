@@ -1150,7 +1150,10 @@ def discover_candidate_records(environment=DnsTrustDomain.ENV_PROD, domain_ids=N
         dispatch_max_workers = get_dnsrisk_dispatch_max_workers(max(local_max_workers, 16))
         max_workers = min(len(task_specs), max(dispatch_max_workers, local_max_workers or 1)) if task_specs else 0
         if connection.vendor == "sqlite":
-            max_workers = min(max_workers, 1)
+            # 探测 worker 只执行网络探测并返回结果，落库由主线程 flush 串行完成，
+            # 因此 SQLite 下只需要限制并发上限，不必退化成单线程。
+            sqlite_max_workers = max(1, int(getattr(settings, "DNSRISK_SQLITE_MAX_WORKERS", 32) or 32))
+            max_workers = min(max_workers, sqlite_max_workers)
         if max_workers <= 1:
             for task_type, item, host_chunk in task_specs:
                 if task_type == "remote":
@@ -2147,7 +2150,10 @@ def _run_scan_job(job_id):
             dispatch_max_workers = get_dnsrisk_dispatch_max_workers(max(local_max_workers, 16))
             max_workers = min(len(task_specs), max(dispatch_max_workers, local_max_workers or 1)) if task_specs else 0
         if connection.vendor == "sqlite":
-            max_workers = min(max_workers, 1)
+            # 探测 worker 只执行网络探测并返回结果，落库由主线程 flush 串行完成，
+            # 因此 SQLite 下只需要限制并发上限，不必退化成单线程。
+            sqlite_max_workers = max(1, int(getattr(settings, "DNSRISK_SQLITE_MAX_WORKERS", 32) or 32))
+            max_workers = min(max_workers, sqlite_max_workers)
 
         result_buffer = []
 
