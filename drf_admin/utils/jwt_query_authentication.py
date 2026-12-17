@@ -9,7 +9,7 @@ from rest_framework_jwt.authentication import JSONWebTokenAuthentication
 
 
 class JWTQueryParamAuthentication(JSONWebTokenAuthentication):
-    """先读 Authorization 头，读不到再读 ``?token=``。"""
+    """先按标准读 Authorization 头，读不到再回退到 ``?token=``。"""
 
     query_param = 'token'
 
@@ -19,11 +19,9 @@ class JWTQueryParamAuthentication(JSONWebTokenAuthentication):
         except AttributeError:  # pragma: no cover - 兼容非 DRF request
             return request.GET.get(self.query_param, None)
 
-    def authenticate(self, request):
-        result = super().authenticate(request)
-        if result is not None:
-            return result
-        raw_token = self.get_query_param(request)
-        if not raw_token:
-            return None
-        return self.authenticate_credentials(raw_token)
+    def get_jwt_value(self, request):
+        """父类 authenticate() 会负责解码、校验与取用户；这里只负责找到 token 字符串。"""
+        jwt_value = super().get_jwt_value(request)
+        if jwt_value is not None:
+            return jwt_value
+        return self.get_query_param(request)

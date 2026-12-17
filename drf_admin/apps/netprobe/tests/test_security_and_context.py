@@ -52,3 +52,29 @@ class TrustContextTests(TestCase):
             )
         self.assertEqual(zone, "example.com")
         self.assertTrue(any(step["record_type"] == "NS" for step in plan))
+
+
+class ApiAuthSmokeTests(TestCase):
+    def setUp(self):
+        from rest_framework.test import APIClient
+        from oauth.models import Users
+
+        self.client = APIClient()
+        self.user = Users.objects.create_user(username="smoke", password="SmokePass123", mobile="13800000002")
+
+    def test_private_endpoint_requires_login(self):
+        unauth = self.client.get("/api/netprobe/meta")
+        self.assertIn(unauth.status_code, (401, 403))
+        self.client.force_authenticate(user=self.user)
+        auth = self.client.get("/api/netprobe/meta")
+        self.assertEqual(auth.status_code, 200)
+
+    def test_swagger_requires_login_and_accepts_query_token(self):
+        from rest_framework_jwt.settings import api_settings
+
+        self.assertIn(self.client.get("/api/swagger.json").status_code, (401, 403))
+        token = api_settings.JWT_ENCODE_HANDLER(api_settings.JWT_PAYLOAD_HANDLER(self.user))
+        resp = self.client.get("/api/swagger.json?token=%s" % token)
+        self.assertEqual(resp.status_code, 200)
+        page = self.client.get("/api/swagger/?token=%s" % token)
+        self.assertEqual(page.status_code, 200)

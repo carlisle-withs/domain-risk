@@ -16,8 +16,10 @@ from dnslab.urls import case_urlpatterns as dns_threat_case_urlpatterns
 if getattr(settings, 'SWAGGER_REQUIRE_AUTH', True):
     # API 文档默认需要登录：文档本身就是完整的接口地图，不应匿名可见。
     # 浏览器打开时可用 ?token=<JWT> 携带令牌。
+    from drf_admin.utils.jwt_query_authentication import JWTQueryParamAuthentication
+
     schema_permission_classes = (permissions.IsAuthenticated,)
-    schema_authentication_classes = ('drf_admin.utils.jwt_query_authentication.JWTQueryParamAuthentication',)
+    schema_authentication_classes = (JWTQueryParamAuthentication,)
 else:
     schema_permission_classes = (permissions.AllowAny,)
     schema_authentication_classes = ()

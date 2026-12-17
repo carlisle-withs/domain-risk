@@ -1,6 +1,6 @@
 $TTL 300
 @ IN SOA ns1.refused-0001.test. admin.refused-0001.test. (
-  2611301057 ; Serial
+  2612171248 ; Serial
   300 ; Refresh
   120 ; Retry
   86400 ; Expire
