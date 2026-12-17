@@ -152,3 +152,34 @@ class MethodEvidenceCacheTests(TestCase):
         self.assertTrue(cleaned_default["trace_resolution_path"])
         self.assertTrue(cleaned_default["authority_method_analysis"])
         self.assertTrue(cleaned_default["route_path_analysis"])
+
+
+class TraceTransportTests(TestCase):
+    def test_clean_options_preserves_trace_and_latency_transport(self):
+        from netprobe.services.executors import clean_dns_probe_options
+
+        cleaned = clean_dns_probe_options(
+            "example.com",
+            {"compare_with_trust": True, "trace_transport": "tcp", "latency_transport": "tcp"},
+        )
+        self.assertEqual(cleaned["trace_transport"], "tcp")
+        self.assertEqual(cleaned["latency_transport"], "tcp")
+        default = clean_dns_probe_options("example.com", {"compare_with_trust": True})
+        self.assertEqual(default["trace_transport"], "udp")
+        self.assertEqual(default["latency_transport"], "udp")
+
+    def test_trace_resolution_path_uses_tcp_transport(self):
+        from unittest import mock
+        from netprobe.services import executors
+
+        calls = []
+
+        def fake_query(**kwargs):
+            calls.append(kwargs)
+            return {"rcode": "NOERROR", "error_kind": "", "answer": ["qq.com. 1 IN A 1.2.3.4"], "authority": [], "additional": [], "flags": {"aa": True}, "latency_ms": 1}
+
+        with mock.patch("netprobe.services.executors.run_single_dns_query", side_effect=fake_query):
+            trace = executors.trace_resolution_path("qq.com", timeout=2, root_servers=["198.41.0.4"], transport="tcp")
+        self.assertEqual(trace["status"], "complete")
+        self.assertTrue(calls)
+        self.assertTrue(all(item["transport"] == "tcp" for item in calls))

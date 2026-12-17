@@ -1694,6 +1694,8 @@ def _build_scan_probe_options(job, host):
         "hostId": host.id,
         "query_plan": build_batch_scan_query_plan(host),
     }
+    options["trace_transport"] = str(getattr(settings, "DNSRISK_TRACE_TRANSPORT", "udp") or "udp").strip().lower()
+    options["latency_transport"] = str(getattr(settings, "DNSRISK_LATENCY_TRANSPORT", options["trace_transport"]) or options["trace_transport"]).strip().lower()
     analysis_mode = str(getattr(job, "analysis_mode", "") or DnsBatchScanJob.ANALYSIS_MODE_DEEP).strip().lower()
     if analysis_mode == DnsBatchScanJob.ANALYSIS_MODE_FAST:
         # 快速模式：只做主查询/基线比对/跨解析器复核，跳过解析路径追踪、延迟分布与 MTR 路由

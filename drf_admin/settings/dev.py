@@ -394,6 +394,10 @@ DNSRISK_REMOTE_NODE_WEIGHT = int(os.getenv('DNSRISK_REMOTE_NODE_WEIGHT', str(NET
 DNSRISK_LOCAL_MAX_WORKERS = int(os.getenv('DNSRISK_LOCAL_MAX_WORKERS', '64'))
 DNSRISK_REMOTE_CHUNK_SIZE = int(os.getenv('DNSRISK_REMOTE_CHUNK_SIZE', '64'))
 DNSRISK_PROBE_TASK_TIMEOUT_SECONDS = int(os.getenv('DNSRISK_PROBE_TASK_TIMEOUT_SECONDS', '180'))
+# 解析路径追踪 / 权威延迟采样的 DNS 传输方式：udp（默认）或 tcp
+# 若所在网络对 UDP/53 做了透明劫持（返回递归答案而非根/TLD referral），改 tcp 可拿到真实解析路径
+DNSRISK_TRACE_TRANSPORT = os.getenv('DNSRISK_TRACE_TRANSPORT', 'udp').strip().lower() or 'udp'
+DNSRISK_LATENCY_TRANSPORT = os.getenv('DNSRISK_LATENCY_TRANSPORT', DNSRISK_TRACE_TRANSPORT).strip().lower() or DNSRISK_TRACE_TRANSPORT
 DNSRISK_DISPATCH_MAX_WORKERS = int(os.getenv('DNSRISK_DISPATCH_MAX_WORKERS', '32'))
 # SQLite（local_demo/测试）下本地扫描线程上限：探测线程只做网络探测、不写库，不需要强制单线程
 DNSRISK_SQLITE_MAX_WORKERS = int(os.getenv('DNSRISK_SQLITE_MAX_WORKERS', '32'))

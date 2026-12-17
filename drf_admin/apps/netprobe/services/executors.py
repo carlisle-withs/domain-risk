@@ -273,6 +273,8 @@ def clean_dns_probe_options(target, options):
         "trace_root_servers": normalize_trace_root_servers(options.get("trace_root_servers")),
         "trace_max_hops": max(1, min(8, int(options.get("trace_max_hops", 8) or 8))),
         "trace_max_ns_per_hop": max(1, min(3, int(options.get("trace_max_ns_per_hop", 3) or 3))),
+        "trace_transport": str(options.get("trace_transport") or "udp").strip().lower() if str(options.get("trace_transport") or "udp").strip().lower() in {"udp", "tcp"} else "udp",
+        "latency_transport": str(options.get("latency_transport") or options.get("trace_transport") or "udp").strip().lower() if str(options.get("latency_transport") or options.get("trace_transport") or "udp").strip().lower() in {"udp", "tcp"} else "udp",
         "authority_method_analysis": bool(options.get("authority_method_analysis", options.get("compare_with_trust", False))),
         "route_path_analysis": bool(options.get("route_path_analysis", True)),
         "latency_sample_count": max(1, min(5, int(options.get("latency_sample_count", 5) or 5))),
@@ -442,7 +444,7 @@ def _latency_metrics(samples, timeout_count):
     }
 
 
-def collect_authority_latency_distribution(query_name, record_type, target, timeout, sample_count):
+def collect_authority_latency_distribution(query_name, record_type, target, timeout, sample_count, transport="udp"):
     if not target.get("targetIp"):
         return {
             "methodCode": "latency_distribution_analysis",
@@ -462,7 +464,7 @@ def collect_authority_latency_distribution(query_name, record_type, target, time
             record_type=record_type if record_type not in {"AXFR"} else "A",
             resolver_ip=target["targetIp"],
             timeout=timeout,
-            transport="udp",
+            transport=transport if str(transport or "").lower() in {"udp", "tcp"} else "udp",
             server_mode="resolver",
             edns=True,
             dnssec=False,
@@ -581,7 +583,7 @@ def ipv6_route_available(ttl_seconds=600):
     return available
 
 
-def trace_resolution_path(query_name, record_type="A", timeout=3, root_servers=None, resolver_ip="", max_hops=8, max_ns_per_hop=3):
+def trace_resolution_path(query_name, record_type="A", timeout=3, root_servers=None, resolver_ip="", max_hops=8, max_ns_per_hop=3, transport="udp"):
     qname = normalize_dns_name(query_name)
     labels = _trace_labels(qname)
     roots = _trace_root_servers(qname, root_servers)
@@ -627,7 +629,7 @@ def trace_resolution_path(query_name, record_type="A", timeout=3, root_servers=N
                 record_type=record_type,
                 resolver_ip=server,
                 timeout=timeout,
-                transport="udp",
+                transport=transport if str(transport or "").lower() in {"udp", "tcp"} else "udp",
                 server_mode="resolver",
                 edns=True,
                 dnssec=False,
@@ -960,6 +962,7 @@ def execute_dns_probe(target, options, region=None, node=None):
             resolver_ip=resolver_ip,
             max_hops=cleaned.get("trace_max_hops") or 8,
             max_ns_per_hop=cleaned.get("trace_max_ns_per_hop") or 3,
+            transport=cleaned.get("trace_transport") or "udp",
         )
         if resolution_trace.get("rawSummary"):
             raw_output_parts.append(";; RESOLUTION TRACE\n%s" % resolution_trace["rawSummary"])
@@ -969,13 +972,14 @@ def execute_dns_probe(target, options, region=None, node=None):
             sample_count = cleaned.get("latency_sample_count") or 5
             if terminal_ip:
                 latency_evidence = _get_or_compute_method_evidence(
-                    ("latency_distribution_analysis", terminal_ip, cleaned["timeout"], sample_count),
+                    ("latency_distribution_analysis", terminal_ip, cleaned["timeout"], sample_count, cleaned.get("latency_transport") or "udp"),
                     lambda: collect_authority_latency_distribution(
                         host_target,
                         cleaned["record_type"],
                         authority_target,
                         cleaned["timeout"],
                         sample_count,
+                        cleaned.get("latency_transport") or "udp",
                     ),
                 )
             else:
@@ -985,6 +989,7 @@ def execute_dns_probe(target, options, region=None, node=None):
                     authority_target,
                     cleaned["timeout"],
                     sample_count,
+                    cleaned.get("latency_transport") or "udp",
                 )
             latency_evidence["targetName"] = authority_target.get("targetName") or latency_evidence.get("targetName") or ""
             authority_method_evidence = [latency_evidence]
