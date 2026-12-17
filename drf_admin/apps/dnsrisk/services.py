@@ -3,6 +3,7 @@ import json
 import os
 import statistics
 import threading
+import time
 from collections import Counter, OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -2039,6 +2040,26 @@ def _dispatch_probe_steps_to_agent(steps, agent, job_name_prefix, parent_id):
     return async_result
 
 
+def _wait_for_remote_task_result(async_result, timeout_seconds):
+    """轮询 Redis 结果 key 等待 probe-agent 任务结果。
+
+    不使用 AsyncResult.get()：Celery RedisBackend 的 pubsub 结果消费者在同一进程内
+    多线程并发等待/多次等待时容易丢事件，导致任务明明已成功却一直等到超时。
+    """
+    deadline = time.monotonic() + max(1.0, float(timeout_seconds or 0))
+    backend = async_result.backend
+    while True:
+        meta = backend.get_task_meta(async_result.id, cache=False)
+        status = str(meta.get("status") or "").upper()
+        if status == "SUCCESS":
+            return meta.get("result")
+        if status in {"FAILURE", "REVOKED"}:
+            raise RuntimeError(str(meta.get("result") or status))
+        if time.monotonic() >= deadline:
+            raise TimeoutError("The operation timed out.")
+        time.sleep(0.2)
+
+
 def _run_remote_scan_chunk(job, hosts, agent, probe_tasks=None):
     close_old_connections()
     tasks = list(probe_tasks or [_build_scan_probe_task(job, host) for host in hosts])
@@ -2061,10 +2082,10 @@ def _run_remote_scan_chunk(job, hosts, agent, probe_tasks=None):
             _close_worker_thread_connections()
     try:
         try:
-            with _REMOTE_RESULT_WAIT_LOCK:
-                payload = async_result.get(timeout=get_dnsrisk_probe_task_timeout_seconds())
+            payload = _wait_for_remote_task_result(async_result, get_dnsrisk_probe_task_timeout_seconds())
         except Exception as exc:
-            return [_scan_probe_error(task["hostId"], "probe execution failed: %s" % exc, error_kind="probe_timeout") for task in tasks]
+            error_kind = "probe_timeout" if isinstance(exc, TimeoutError) else "probe_error"
+            return [_scan_probe_error(task["hostId"], "probe execution failed: %s" % exc, error_kind=error_kind) for task in tasks]
         step_map = {str(item.get("stepId")): item for item in (payload or {}).get("steps") or []}
         results = []
         for task in tasks:
