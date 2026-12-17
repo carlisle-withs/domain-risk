@@ -871,7 +871,7 @@ class DnsRiskVerdictLatest(BaseModel, JsonTextMixin):
         verbose_name="关联快照",
     )
     risk_type = models.CharField(max_length=32, verbose_name="风险类型")
-    status = models.CharField(max_length=16, choices=STATUS_CHOICES, default=STATUS_NORMAL, verbose_name="状态")
+    status = models.CharField(max_length=32, choices=STATUS_CHOICES, default=STATUS_NORMAL, verbose_name="状态")
     severity = models.CharField(max_length=16, blank=True, default="", verbose_name="严重级别")
     summary_message = models.CharField(max_length=255, blank=True, default="", verbose_name="摘要")
     detected_at = models.DateTimeField(null=True, blank=True, verbose_name="判定时间")
@@ -1005,7 +1005,7 @@ class DnsBatchScanResult(BaseModel, JsonTextMixin):
         related_name="scan_results",
         verbose_name="快照",
     )
-    status = models.CharField(max_length=16, choices=STATUS_CHOICES, default=STATUS_NORMAL, verbose_name="状态")
+    status = models.CharField(max_length=32, choices=STATUS_CHOICES, default=STATUS_NORMAL, verbose_name="状态")
     severity = models.CharField(max_length=16, blank=True, default="", verbose_name="严重级别")
     suspicious_count = models.PositiveIntegerField(default=0, verbose_name="异常风险数")
     summary_message = models.CharField(max_length=255, blank=True, default="", verbose_name="摘要")
