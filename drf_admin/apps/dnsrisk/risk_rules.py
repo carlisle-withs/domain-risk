@@ -438,6 +438,15 @@ def _trace_terminal_ns(trace):
     return sorted(_normalize_dns_value_set(trace.get("terminalNs") or []))
 
 
+_NS_PROVIDER_ALIAS_GROUPS = (
+    ("dnspod", ("dnspod.net", "dnspod.com", "dnsv2.com", "dnsv4.com", "dnsv6.com")),
+    ("alidns", ("alidns.com", "alidns.cn", "alibabadns.com", "hichina.com")),
+)
+_NS_PROVIDER_ZONE_CANONICAL = {
+    zone: provider for provider, zones in _NS_PROVIDER_ALIAS_GROUPS for zone in zones
+}
+
+
 def _ns_provider_zones(names):
     # NS 主机名所属的注册域，如 a1.share-dns.com -> share-dns.com，用于判断是否同一批 NS 服务商
     zones = set()
@@ -446,9 +455,23 @@ def _ns_provider_zones(names):
     return zones
 
 
+def _canonical_ns_provider(zone):
+    return _NS_PROVIDER_ZONE_CANONICAL.get(zone, zone)
+
+
+def _ns_provider_tokens(names):
+    return {_canonical_ns_provider(zone) for zone in _ns_provider_zones(names) if zone}
+
+
+def _ns_provider_families_overlap(first_names, second_names):
+    first_tokens = _ns_provider_tokens(first_names)
+    second_tokens = _ns_provider_tokens(second_names)
+    return bool(first_tokens & second_tokens)
+
+
 def _ns_sets_materially_differ(baseline_ns, terminal_ns, zone_domain=""):
     # 权威自报的 NS 与基线不完全相等很常见：子集、第三方服务商按套餐/节点分配的主机名不同（a1/a12）。
-    # 有交集不算；没有交集时，只要还落在同一家 NS 服务商（注册域有重合）也不算。
+    # 有交集不算；没有交集时，只要还落在同一家 NS 服务商（注册域有重合或已知别名，如 dnspod.net/dnsv2.com）也不算。
     # 域名自己的 NS 主机（与域名同注册域）改名不在此列：那是域名所有者才会做的改动，照常报出
     if set(baseline_ns) & set(terminal_ns):
         return False
@@ -457,6 +480,8 @@ def _ns_sets_materially_differ(baseline_ns, terminal_ns, zone_domain=""):
     asset_zone = infer_zone_domain(zone_domain)
     if asset_zone and asset_zone in baseline_zones | terminal_zones:
         return True
+    if _ns_provider_families_overlap(baseline_ns, terminal_ns):
+        return False
     return baseline_zones.isdisjoint(terminal_zones)
 
 
@@ -516,7 +541,11 @@ def _build_resolution_path_evidence(snapshot, zone_domain, baseline_ns_names, ba
     reasons = []
     network_error_types = {"timeout", "servfail", "refused", "connection_refused", "timeouterror", "dns_error"}
     network_errors_only = bool(errors) and all(str(error.get("type") or "").lower() in network_error_types for error in errors)
-    trace_insufficient = not terminal_ips and (trace_status in {"failed", "error"} or network_errors_only)
+    auth_hops = [hop for hop in _trace_hops(trace) if str(hop.get("role") or "") == "auth"]
+    auth_all_failed = bool(auth_hops) and all(_trace_hop_failed(hop) for hop in auth_hops)
+    trace_insufficient = not terminal_ips and (
+        trace_status in {"failed", "error"} or network_errors_only or auth_all_failed
+    )
     if trace_insufficient:
         # 只有网络超时/连接失败、没有拿到任何权威终端 IP：属于探测环境不可达，不能判解析路径异常
         evidence["traceInsufficient"] = True
@@ -531,10 +560,40 @@ def _build_resolution_path_evidence(snapshot, zone_domain, baseline_ns_names, ba
             error_role = str(error.get("role") or "")
             if error_type in network_error_types:
                 reasons.append("%s_%s" % (error_role or "path", error_type))
-    if baseline_ns and terminal_ns and _ns_sets_materially_differ(baseline_ns, terminal_ns, zone_domain):
-        reasons.append("terminal_ns_mismatch")
-    if baseline_ips and terminal_ips and set(baseline_ips).isdisjoint(set(terminal_ips)):
-        reasons.append("terminal_ip_mismatch")
+
+        ns_mismatch = bool(
+            baseline_ns
+            and terminal_ns
+            and _ns_sets_materially_differ(baseline_ns, terminal_ns, zone_domain)
+        )
+        if ns_mismatch:
+            reasons.append("terminal_ns_mismatch")
+        if baseline_ips and terminal_ips and set(baseline_ips).isdisjoint(set(terminal_ips)):
+            # trace 的终端 IP 来自上级委派 glue 或委派 NS 解析，基线 glue 来自递归解析；
+            # 第三方 DNS 商常用不同的 NS 别名/Anycast 地址集，两者不一致但同属一家服务商时不算异常。
+            tld_hops = [hop for hop in observed_hops if hop.get("role") == "tld"]
+            delegation_ns = []
+            delegation_glue = set()
+            for hop in tld_hops:
+                delegation_ns.extend(hop.get("ns") or [])
+                delegation_glue.update(hop.get("glueIps") or [])
+            delegation_ns = sorted(_normalize_dns_value_set(delegation_ns))
+            delegation_glue = _normalize_ip_value_set(delegation_glue)
+            same_provider_delegation = bool(
+                delegation_ns
+                and baseline_ns
+                and _ns_provider_families_overlap(delegation_ns, baseline_ns)
+            )
+            terminal_ip_from_observed_glue = bool(set(terminal_ips) & delegation_glue)
+            private_terminal_ip = any(
+                classify_ip_class(ip) in {"private", "reserved"} for ip in terminal_ips
+            )
+            if ns_mismatch or private_terminal_ip:
+                reasons.append("terminal_ip_mismatch")
+            elif terminal_ip_from_observed_glue or same_provider_delegation:
+                evidence["terminalIpObservation"] = "delegation_or_provider_glue_differs_from_recursive_baseline"
+            else:
+                reasons.append("terminal_ip_mismatch")
 
     evidence["traceMismatchReasons"] = sorted(set(reasons))
     hit = bool(reasons)
@@ -802,6 +861,12 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
 
     primary_expected = set(values_from_records(host_records, rrname=fqdn, section=DnsTrustRecordBaseline.SECTION_ANSWER))
     primary_observed = set(values_from_records(observed_records, rrname=fqdn, section=DnsTrustRecordBaseline.SECTION_ANSWER))
+    expected_primary_types = {
+        str(item.rrtype or "").upper()
+        for item in host_records
+        if normalize_name(item.rrname) == fqdn and item.section == DnsTrustRecordBaseline.SECTION_ANSWER
+        and str(item.rrtype or "").upper()
+    }
     record_deletion_hit, expected_fingerprints, observed_fingerprints = _material_record_deletion_state(
         host_records,
         observed_records,
@@ -892,13 +957,36 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         "高置信异常：查询超时，建议优先排查解析链路" if primary_expected and snapshot.error_kind == "timeout" else "未发现不可达异常",
         {"expected": sorted(primary_expected), "errorKind": snapshot.error_kind, "rcode": snapshot.rcode},
     )
+    service_failure_kinds = {"servfail", "connection_refused"}
+    service_failure_matches_baseline = snapshot.error_kind in service_failure_kinds
+    if service_failure_matches_baseline:
+        step_outcomes = (snapshot.flags or {}).get("stepOutcomes") or []
+        if step_outcomes:
+            failed_types = {
+                str(step.get("record_type") or "").upper()
+                for step in step_outcomes
+                if isinstance(step, dict)
+                and str(step.get("error_kind") or "").lower() in service_failure_kinds
+            }
+            if not failed_types:
+                service_failure_matches_baseline = False
+            elif expected_primary_types:
+                service_failure_matches_baseline = bool(failed_types & expected_primary_types)
+            else:
+                service_failure_matches_baseline = bool(failed_types)
+    no_service_hit = bool(primary_expected and service_failure_matches_baseline)
     _evaluate_risk(
         snapshot,
         allowed_risks,
         "no_service",
-        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if primary_expected and snapshot.error_kind in {"servfail", "connection_refused"} else DnsRiskVerdictLatest.STATUS_NORMAL,
-        "高置信异常：目标 DNS 服务返回 SERVFAIL 或连接被拒绝" if primary_expected and snapshot.error_kind in {"servfail", "connection_refused"} else "未发现 no-service 异常",
-        {"expected": sorted(primary_expected), "errorKind": snapshot.error_kind, "rcode": snapshot.rcode},
+        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if no_service_hit else DnsRiskVerdictLatest.STATUS_NORMAL,
+        "高置信异常：目标 DNS 服务返回 SERVFAIL 或连接被拒绝" if no_service_hit else "未发现 no-service 异常",
+        {
+            "expected": sorted(primary_expected),
+            "expectedTypes": sorted(expected_primary_types),
+            "errorKind": snapshot.error_kind,
+            "rcode": snapshot.rcode,
+        },
     )
     _evaluate_risk(
         snapshot,
@@ -1114,6 +1202,11 @@ def _is_material_query_divergence(signatures):
             if item["groups"].get("CNAME")
         }
         if len(cname_sets) > 1:
+            cname_token_sets = [_ns_provider_tokens(names) for names in cname_sets]
+            if cname_token_sets and all(cname_token_sets):
+                common = set.intersection(*cname_token_sets)
+                if common:
+                    return False
             return True
         if any(_has_terminal_ip_values(item["groups"]) for item in normalized):
             return False
@@ -1127,7 +1220,14 @@ def _is_material_query_divergence(signatures):
         if any(item["rcode"] not in {"", "NOERROR"} for item in normalized):
             return True
         ns_sets = {tuple(sorted(item["groups"].get("NS", set()))) for item in normalized}
-        return len(ns_sets) > 1
+        if len(ns_sets) <= 1:
+            return False
+        ns_token_sets = [_ns_provider_tokens(names) for names in ns_sets]
+        if ns_token_sets and all(ns_token_sets):
+            common = set.intersection(*ns_token_sets)
+            if common:
+                return False
+        return True
     return len({json.dumps(item, ensure_ascii=False, sort_keys=True) for item in comparable}) > 1
 
 

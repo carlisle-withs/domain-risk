@@ -1030,6 +1030,8 @@ def execute_dns_probe(target, options, region=None, node=None):
     raw_payload["authority_method_evidence"] = authority_method_evidence
     success = bool(primary["answer"]) and primary["rcode"] == "NOERROR"
     flags = dict(primary.get("flags") or {})
+    if step_outcomes:
+        flags["stepOutcomes"] = step_outcomes
     if resolution_trace:
         flags["resolutionTrace"] = resolution_trace
     if authority_method_evidence:

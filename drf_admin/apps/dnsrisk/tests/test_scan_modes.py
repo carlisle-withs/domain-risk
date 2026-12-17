@@ -280,3 +280,173 @@ class NetworkTimeoutPathTests(TestCase):
         hit, evidence, _summary = _build_resolution_path_evidence(Snap(), "example.com", ["ns1.example"], ["1.1.1.1"])
         self.assertTrue(hit)
         self.assertIn("terminal_ip_mismatch", evidence["traceMismatchReasons"])
+
+
+class FalsePositiveReductionTests(TestCase):
+    def _trace_snap(self, trace):
+        class Snap:
+            flags = {"resolutionTrace": trace}
+
+        return Snap()
+
+    def test_stalled_auth_trace_with_ns_mismatch_is_insufficient(self):
+        from dnsrisk.risk_rules import _build_resolution_path_evidence
+
+        trace = {
+            "status": "failed",
+            "terminalNs": ["ns1.youth.cn", "ns2.youth.cn"],
+            "terminalIps": [],
+            "errors": [{"hop": 3, "role": "auth", "type": "timeout"}],
+            "hops": [
+                {"index": 2, "role": "tld", "server": "203.119.25.1", "rcode": "NOERROR", "ns": ["ns1.youth.cn", "ns2.youth.cn"], "glueIps": []},
+                {"index": 3, "role": "auth", "server": "180.163.117.119", "rcode": "TIMEOUT", "errorKind": "timeout"},
+            ],
+        }
+        hit, evidence, _ = _build_resolution_path_evidence(
+            self._trace_snap(trace), "youth.cn", ["ns1.k618.cn", "ns2.k618.cn"], ["180.163.117.119"]
+        )
+        self.assertFalse(hit)
+        self.assertTrue(evidence.get("traceInsufficient"))
+
+    def test_dnspod_alias_ns_and_delegation_ip_is_not_mismatch(self):
+        from dnsrisk.risk_rules import _build_resolution_path_evidence
+
+        trace = {
+            "status": "complete",
+            "terminalNs": ["ns3.dnsv2.com", "ns4.dnsv2.com"],
+            "terminalIps": ["163.177.5.55"],
+            "errors": [],
+            "hops": [
+                {"index": 2, "role": "tld", "server": "203.119.25.1", "rcode": "NOERROR", "ns": ["ns3.dnsv2.com", "ns4.dnsv2.com"], "glueIps": []},
+                {"index": 3, "role": "auth", "server": "163.177.5.55", "rcode": "NOERROR", "errorKind": "", "flags": {"aa": True}, "ns": [], "answer": ["360doc.cn. 600 IN CNAME x.dnspod.net."]},
+            ],
+        }
+        hit, evidence, _ = _build_resolution_path_evidence(
+            self._trace_snap(trace), "360doc.cn", ["cockle.dnspod.net", "tan.dnspod.net"], ["1.12.0.4", "1.14.119.35"]
+        )
+        self.assertFalse(hit)
+        self.assertEqual(evidence["traceMismatchReasons"], [])
+
+    def test_delegation_provider_ip_difference_is_not_mismatch(self):
+        from dnsrisk.risk_rules import _build_resolution_path_evidence
+
+        trace = {
+            "status": "complete",
+            "terminalNs": ["celsius.dnspod.net", "joshua.dnspod.net"],
+            "terminalIps": ["125.94.59.155"],
+            "errors": [],
+            "hops": [
+                {"index": 2, "role": "tld", "server": "203.119.25.1", "rcode": "NOERROR", "ns": ["ns3.dnsv2.com", "ns4.dnsv2.com"], "glueIps": []},
+                {"index": 3, "role": "auth", "server": "125.94.59.155", "rcode": "NOERROR", "errorKind": "", "flags": {"aa": True}, "ns": ["celsius.dnspod.net", "joshua.dnspod.net"]},
+            ],
+        }
+        hit, evidence, _ = _build_resolution_path_evidence(
+            self._trace_snap(trace), "taoguba.com.cn", ["celsius.dnspod.net", "joshua.dnspod.net"], ["1.12.0.4"]
+        )
+        self.assertFalse(hit)
+        self.assertEqual(evidence["traceMismatchReasons"], [])
+
+    def test_terminal_ip_from_observed_parent_glue_is_not_mismatch(self):
+        from dnsrisk.risk_rules import _build_resolution_path_evidence
+
+        trace = {
+            "status": "complete",
+            "terminalNs": ["ns1.dns.com", "ns2.dns.com"],
+            "terminalIps": ["154.86.21.128"],
+            "errors": [],
+            "hops": [
+                {"index": 2, "role": "tld", "server": "192.5.6.30", "rcode": "NOERROR", "ns": ["ns1.dns.com", "ns2.dns.com"], "glueIps": ["154.23.191.128", "154.86.21.128"]},
+                {"index": 3, "role": "auth", "server": "154.86.21.128", "rcode": "NOERROR", "errorKind": "", "flags": {"aa": True}, "ns": ["ns1.dns.com", "ns2.dns.com"]},
+            ],
+        }
+        hit, evidence, _ = _build_resolution_path_evidence(
+            self._trace_snap(trace), "k73.com", ["ns1.dns.com", "ns2.dns.com"], ["177.2.31.128", "200.222.228.128"]
+        )
+        self.assertFalse(hit)
+        self.assertEqual(evidence["traceMismatchReasons"], [])
+
+    def test_same_cdn_provider_cname_difference_is_not_divergence(self):
+        from dnsrisk.risk_rules import _is_material_query_divergence
+
+        signatures = [
+            {"rcode": "NOERROR", "recordType": "A", "values": ["CNAME:alb-1pg6f0xqgr4sg845wfa949a8d.cn-beijing.volcalb.com"]},
+            {"rcode": "NOERROR", "recordType": "A", "values": ["CNAME:alb-bdtn4qrcgc1s8dv40n1h7zsg.cn-beijing.volcalb.com"]},
+        ]
+        self.assertFalse(_is_material_query_divergence(signatures))
+
+    def test_alidns_ns_alias_difference_is_not_divergence(self):
+        from dnsrisk.risk_rules import _is_material_query_divergence
+
+        signatures = [
+            {"rcode": "NOERROR", "recordType": "NS", "values": ["NS:ns1.alibabadns.com", "NS:ns2.alibabadns.com"]},
+            {"rcode": "NOERROR", "recordType": "NS", "values": ["NS:vip3.alidns.com", "NS:vip4.alidns.com"]},
+        ]
+        self.assertFalse(_is_material_query_divergence(signatures))
+
+    def test_cross_provider_ns_difference_is_still_divergence(self):
+        from dnsrisk.risk_rules import _is_material_query_divergence
+
+        signatures = [
+            {"rcode": "NOERROR", "recordType": "NS", "values": ["NS:ns1.alidns.com", "NS:ns2.alidns.com"]},
+            {"rcode": "NOERROR", "recordType": "NS", "values": ["NS:ns1.cloudflare.com", "NS:ns2.cloudflare.com"]},
+        ]
+        self.assertTrue(_is_material_query_divergence(signatures))
+
+    def _create_no_service_snapshot(self, baseline_types, step_outcomes):
+        import json
+
+        from dnsrisk.models import (
+            DnsObservationSnapshot, DnsRiskVerdictLatest, DnsTrustDomain, DnsTrustHost,
+            DnsTrustRecordBaseline,
+        )
+        from dnsrisk.risk_rules import evaluate_snapshot
+
+        domain = DnsTrustDomain.objects.create(domain="mca.example.cn", environment="prod")
+        host = DnsTrustHost.objects.create(domain=domain, fqdn="mca.example.cn", baseline_status=DnsTrustHost.STATUS_TRUSTED)
+        values = {
+            "NS": ("mca.example.cn", "ns1.mca.example.cn."),
+            "SOA": ("mca.example.cn", "localhost. root.localhost. 1 10800 3600 604800 1800"),
+            "A": ("mca.example.cn", "1.2.3.4"),
+        }
+        for rrtype in baseline_types:
+            rrname, rrvalue = values[rrtype]
+            DnsTrustRecordBaseline.objects.create(
+                host=host,
+                section=DnsTrustRecordBaseline.SECTION_ANSWER,
+                rrname=rrname,
+                rrtype=rrtype,
+                rrvalue=rrvalue,
+            )
+        snapshot = DnsObservationSnapshot.objects.create(
+            host=host,
+            fqdn="mca.example.cn",
+            zone_domain="mca.example.cn",
+            compare_with_trust=True,
+            status=DnsObservationSnapshot.STATUS_FAILED,
+            rcode="SERVFAIL",
+            error_kind="servfail",
+            flags_text=json.dumps({"stepOutcomes": step_outcomes}),
+        )
+        evaluate_snapshot(snapshot, allowed_risks=["no_service"])
+        return DnsRiskVerdictLatest.objects.get(host=host, risk_type="no_service")
+
+    def test_transient_a_servfail_when_baseline_has_no_a_is_not_no_service(self):
+        verdict = self._create_no_service_snapshot(
+            ["NS", "SOA"],
+            [
+                {"record_type": "A", "success": False, "error_kind": "servfail"},
+                {"record_type": "NS", "success": True, "error_kind": ""},
+                {"record_type": "SOA", "success": True, "error_kind": ""},
+            ],
+        )
+        self.assertEqual(verdict.status, "normal")
+
+    def test_a_servfail_when_baseline_requires_a_is_no_service(self):
+        verdict = self._create_no_service_snapshot(
+            ["A", "NS"],
+            [
+                {"record_type": "A", "success": False, "error_kind": "servfail"},
+                {"record_type": "NS", "success": True, "error_kind": ""},
+            ],
+        )
+        self.assertEqual(verdict.status, "suspicious")
