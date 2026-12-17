@@ -274,6 +274,7 @@ def clean_dns_probe_options(target, options):
         "trace_max_hops": max(1, min(8, int(options.get("trace_max_hops", 8) or 8))),
         "trace_max_ns_per_hop": max(1, min(3, int(options.get("trace_max_ns_per_hop", 3) or 3))),
         "trace_transport": str(options.get("trace_transport") or "udp").strip().lower() if str(options.get("trace_transport") or "udp").strip().lower() in {"udp", "tcp"} else "udp",
+        "capture_delegation_baseline": bool(options.get("capture_delegation_baseline", False)),
         "latency_transport": str(options.get("latency_transport") or options.get("trace_transport") or "udp").strip().lower() if str(options.get("latency_transport") or options.get("trace_transport") or "udp").strip().lower() in {"udp", "tcp"} else "udp",
         "authority_method_analysis": bool(options.get("authority_method_analysis", options.get("compare_with_trust", False))),
         "route_path_analysis": bool(options.get("route_path_analysis", True)),
@@ -860,6 +861,7 @@ def execute_dns_probe(target, options, region=None, node=None):
     axfr_record_count = 0
     axfr_zone_hash = ""
     resolution_trace = None
+    delegation_baseline_payload = None
     authority_method_evidence = []
 
     for step_index, step in enumerate(cleaned["query_plan"], start=1):
@@ -966,6 +968,44 @@ def execute_dns_probe(target, options, region=None, node=None):
         )
         if resolution_trace.get("rawSummary"):
             raw_output_parts.append(";; RESOLUTION TRACE\n%s" % resolution_trace["rawSummary"])
+        if cleaned.get("capture_delegation_baseline"):
+            delegation_ns = set()
+            delegation_glue = set()
+            for hop in resolution_trace.get("hops") or []:
+                if str(hop.get("role") or "") != "tld":
+                    continue
+                for name in hop.get("ns") or []:
+                    normalized = normalize_dns_name(name)
+                    if normalized:
+                        delegation_ns.add(normalized)
+                for ip in hop.get("glueIps") or []:
+                    if str(ip or "").strip():
+                        delegation_glue.add(str(ip).strip())
+            for ns_name in sorted(delegation_ns)[:6]:
+                for rrtype in ("A", "AAAA"):
+                    if rrtype == "AAAA" and not ipv6_route_available():
+                        continue
+                    try:
+                        ns_result = run_single_dns_query(
+                            query_name=ns_name,
+                            record_type=rrtype,
+                            resolver_ip=resolver_ip,
+                            timeout=min(float(cleaned["timeout"] or 3), 3.0),
+                            transport=cleaned["transport"],
+                            server_mode="resolver",
+                            edns=True,
+                            dnssec=False,
+                        )
+                    except Exception:
+                        continue
+                    for value in _extract_rr_values(ns_result.get("answer") or [], rrtype=rrtype):
+                        if str(value or "").strip():
+                            delegation_glue.add(str(value).strip())
+            if delegation_ns or delegation_glue:
+                delegation_baseline_payload = {
+                    "nsNames": sorted(delegation_ns),
+                    "glueIps": sorted(delegation_glue),
+                }
         if cleaned.get("authority_method_analysis"):
             authority_target = _first_authority_target(resolution_trace)
             terminal_ip = str(authority_target.get("targetIp") or "").strip()
@@ -1034,6 +1074,8 @@ def execute_dns_probe(target, options, region=None, node=None):
         flags["stepOutcomes"] = step_outcomes
     if resolution_trace:
         flags["resolutionTrace"] = resolution_trace
+    if delegation_baseline_payload:
+        flags["delegationBaseline"] = delegation_baseline_payload
     if authority_method_evidence:
         for item in authority_method_evidence:
             if item.get("methodCode") == "latency_distribution_analysis":

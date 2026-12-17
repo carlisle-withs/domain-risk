@@ -28,10 +28,12 @@ from dnsrisk.models import (
     DnsTrustBuildJob,
     DnsTrustCandidateBatch,
     DnsTrustCandidateRecord,
+    DnsTrustDelegationBaseline,
     DnsTrustDomain,
     DnsTrustHost,
     DnsTrustRecordBaseline,
 )
+from dnsrisk.egress import get_dnsrisk_egress_version
 
 from dnsrisk import risk_rules
 from dnsrisk.risk_rules import (  # noqa: F401  —— 再导出：保持 dnsrisk.services 既有导入点与 patch 点不变
@@ -501,6 +503,7 @@ def record_dns_observation(region_result, observation_payload, scan_job=None, al
         "rcode": observation_payload.get("rcode") or "",
         "error_code": observation_payload.get("error_code") or "",
         "error_kind": observation_payload.get("error_kind") or "",
+        "egress_version": get_dnsrisk_egress_version(),
         "query_plan_text": json_dumps(observation_payload.get("query_plan"), []),
         "raw_output_text": str(observation_payload.get("raw_output") or ""),
         "flags_text": json_dumps(observation_payload.get("flags"), {}),
@@ -552,6 +555,7 @@ def record_dns_observation(region_result, observation_payload, scan_job=None, al
                 target_name=str(item.get("targetName") or item.get("target_name") or "")[:255],
                 target_ip=str(item.get("targetIp") or item.get("target_ip") or "")[:64],
                 status=str(item.get("status") or DnsObservationMethodEvidence.STATUS_SUCCESS)[:16],
+                egress_version=get_dnsrisk_egress_version(),
                 summary_message=str(item.get("summary") or item.get("summaryMessage") or "")[:255],
                 metrics_text=json_dumps(item.get("metrics"), {}),
                 evidence_text=json_dumps(item.get("evidence"), {}),
@@ -805,6 +809,7 @@ def import_trust_manifest(manifest_text, format_code="auto", source_label="", re
         source_label=str(source_label or "manual manifest import")[:128],
         environment=environment,
         status=DnsTrustCandidateBatch.STATUS_DRAFT,
+        egress_version=get_dnsrisk_egress_version(),
         requested_by=requested_by,
         summary_message="主清单导入中",
         manifest_text=str(manifest_text or ""),
@@ -1002,15 +1007,26 @@ def _ensure_ns_host(domain_obj, fqdn):
 
 
 def _build_discovery_probe_options(host, resolver, timeout):
-    return {
+    options = {
         "resolver": resolver,
         "record_type": "A",
         "timeout": timeout,
-        "transport": "udp",
+        "transport": _configured_query_transport(),
         "server_mode": "resolver",
         "compare_with_trust": False,
         "query_plan": build_host_discovery_plan(host),
     }
+    if normalize_name(host.fqdn) == normalize_name(host.domain.domain):
+        # 只对主域 apex 采集上级委派 NS/Glue 基线，NS 主机不需要重复 trace
+        trace_transport = str(getattr(settings, "DNSRISK_TRACE_TRANSPORT", "udp") or "udp").strip().lower()
+        options.update(
+            {
+                "trace_resolution_path": True,
+                "capture_delegation_baseline": True,
+                "trace_transport": trace_transport if trace_transport in {"udp", "tcp"} else "udp",
+            }
+        )
+    return options
 
 
 def _build_candidate_rows_from_observation(host, observation_payload):
@@ -1114,10 +1130,30 @@ def _extract_discovery_host_payload(host, result_payload=None, error_message="")
     if not observation_payload:
         return _extract_discovery_host_payload(host, None, "missing observation payload")
     rows, ns_values, summary = _build_candidate_rows_from_observation(host, observation_payload)
+    raw_delegation = ((observation_payload.get("flags") or {}).get("delegationBaseline")) or {}
+    delegation = {}
+    if isinstance(raw_delegation, dict):
+        delegation_ns = sorted(
+            {
+                normalize_name(name)
+                for name in (raw_delegation.get("nsNames") or [])
+                if normalize_name(name)
+            }
+        )
+        delegation_glue = sorted(
+            {
+                str(ip).strip()
+                for ip in (raw_delegation.get("glueIps") or [])
+                if str(ip or "").strip()
+            }
+        )
+        if delegation_ns or delegation_glue:
+            delegation = {"nsNames": delegation_ns, "glueIps": delegation_glue}
     return {
         "host": host,
         "rows": rows,
         "nsValues": sorted(ns_values),
+        "delegation": delegation,
         "summary": summary,
     }
 
@@ -1186,19 +1222,30 @@ def discover_candidate_records(environment=DnsTrustDomain.ENV_PROD, domain_ids=N
     if not hosts:
         raise ValueError("没有可发现的可信主机")
 
+    batch_egress_version = get_dnsrisk_egress_version()
     batch = DnsTrustCandidateBatch.objects.create(
         source_type=DnsTrustCandidateBatch.SOURCE_DISCOVERY,
         source_label=str(source_label or "dns candidate discovery")[:128],
         environment=environment,
         status=DnsTrustCandidateBatch.STATUS_DRAFT,
+        egress_version=batch_egress_version,
         requested_by=requested_by,
         summary_message="候选发现执行中",
         manifest_text="",
-        meta_text=json_dumps({"resolver": resolver, "timeout": timeout, "hostIds": [host.id for host in hosts[:1000]]}, {}),
+        meta_text=json_dumps(
+            {
+                "resolver": resolver,
+                "timeout": timeout,
+                "egressVersion": batch_egress_version,
+                "hostIds": [host.id for host in hosts[:1000]],
+            },
+            {},
+        ),
     )
     candidate_rows = []
     candidate_seen = set()
     discovered_ns_hosts = []
+    delegation_baselines = {}
     host_summaries = defaultdict(dict)
     processed_host_ids = set()
     queue = list(hosts)
@@ -1275,6 +1322,8 @@ def discover_candidate_records(environment=DnsTrustDomain.ENV_PROD, domain_ids=N
 
         for payload in discovery_payloads:
             host = payload["host"]
+            if payload.get("delegation"):
+                delegation_baselines[str(host.id)] = payload["delegation"]
             host_summary = host_summaries[host.fqdn]
             if payload["summary"].get("errors"):
                 host_summary.setdefault("errors", []).extend(payload["summary"]["errors"])
@@ -1314,9 +1363,11 @@ def discover_candidate_records(environment=DnsTrustDomain.ENV_PROD, domain_ids=N
         {
             "resolver": resolver,
             "timeout": timeout,
+            "egressVersion": batch_egress_version,
             "processedHostCount": len(processed_host_ids),
             "candidateCount": len(candidate_rows),
             "discoveredNsHosts": discovered_ns_hosts[:500],
+            "delegationBaselines": delegation_baselines,
             "hostSummaries": host_summaries,
         },
         {},
@@ -1327,6 +1378,7 @@ def discover_candidate_records(environment=DnsTrustDomain.ENV_PROD, domain_ids=N
         "processedHostCount": len(processed_host_ids),
         "candidateCount": len(candidate_rows),
         "discoveredNsHostCount": len(discovered_ns_hosts),
+        "delegationCaptureCount": len(delegation_baselines),
     }
 
 
@@ -1460,6 +1512,7 @@ def review_host_candidates(host_id, batch_id, reviewer=None, approve=True, revie
         if fake_values:
             raise ValueError("候选记录包含 fake-IP 地址（%s），拒绝写入可信基线" % ",".join(fake_values[:3]))
         host.baseline_records.all().delete()
+        batch_egress_version = str(batch.egress_version or "")[:64]
         DnsTrustRecordBaseline.objects.bulk_create(
             [
                 DnsTrustRecordBaseline(
@@ -1471,15 +1524,59 @@ def review_host_candidates(host_id, batch_id, reviewer=None, approve=True, revie
                     ttl_min=record.ttl_min,
                     ttl_max=record.ttl_max,
                     is_required=record.is_required,
+                    egress_version=batch_egress_version,
                 )
                 for record in records
             ],
             batch_size=200,
         )
+        delegation_map = batch.meta.get("delegationBaselines") or {}
+        delegation_payload = delegation_map.get(str(host.id)) or delegation_map.get(host.id)
+        if isinstance(delegation_payload, dict) and (
+            delegation_payload.get("nsNames") or delegation_payload.get("glueIps")
+        ):
+            DnsTrustDelegationBaseline.objects.update_or_create(
+                host=host,
+                defaults={
+                    "batch": batch,
+                    "egress_version": batch_egress_version,
+                    "ns_names_text": json_dumps(
+                        sorted(
+                            {
+                                normalize_name(name)
+                                for name in (delegation_payload.get("nsNames") or [])
+                                if normalize_name(name)
+                            }
+                        ),
+                        [],
+                    ),
+                    "glue_ips_text": json_dumps(
+                        sorted(
+                            {
+                                str(ip).strip()
+                                for ip in (delegation_payload.get("glueIps") or [])
+                                if str(ip or "").strip()
+                            }
+                        ),
+                        [],
+                    ),
+                    "captured_at": timezone.now(),
+                },
+            )
+        else:
+            DnsTrustDelegationBaseline.objects.filter(host=host).delete()
         host.baseline_status = DnsTrustHost.STATUS_TRUSTED
+        host.baseline_egress_version = batch_egress_version
         if host.domain.environment == DnsTrustDomain.ENV_PROD:
             host.baseline_source = DnsTrustHost.SOURCE_MANUAL
-        host.save(update_fields=["baseline_status", "baseline_source", "update_time"])
+        host.save(
+            update_fields=[
+                "baseline_status",
+                "baseline_egress_version",
+                "baseline_source",
+                "update_time",
+            ]
+        )
     DnsTrustCandidateRecord.objects.filter(id__in=[record.id for record in records]).update(
         status=DnsTrustCandidateRecord.STATUS_APPROVED if approve else DnsTrustCandidateRecord.STATUS_REJECTED,
         reviewed_by=reviewer,

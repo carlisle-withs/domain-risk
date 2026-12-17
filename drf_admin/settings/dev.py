@@ -402,6 +402,8 @@ DNSRISK_LATENCY_TRANSPORT = os.getenv('DNSRISK_LATENCY_TRANSPORT', DNSRISK_TRACE
 DNSRISK_RESOLVER_TRANSPORT = os.getenv('DNSRISK_RESOLVER_TRANSPORT', 'udp').strip().lower() or 'udp'
 # 扫描主查询计划 / 发现计划的 DNS 传输方式：udp（默认）或 tcp
 DNSRISK_QUERY_TRANSPORT = os.getenv('DNSRISK_QUERY_TRANSPORT', 'udp').strip().lower() or 'udp'
+# 探测出口版本：换出口/换探针网络后更新该值，旧版本基线/方法证据不再参与比较
+DNSRISK_EGRESS_VERSION = os.getenv('DNSRISK_EGRESS_VERSION', '').strip()[:64]
 DNSRISK_DEFAULT_RESOLVER_POOL = [
     item.strip()
     for item in os.getenv('DNSRISK_DEFAULT_RESOLVER_POOL', '223.5.5.5,119.29.29.29,180.76.76.76').split(',')

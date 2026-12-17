@@ -491,3 +491,164 @@ class FalsePositiveReductionTests(TestCase):
             _find_material_resolver_divergence_keys(signatures, delegation_ns=delegation_ns),
             ["china.cn/NS"],
         )
+
+
+class EgressVersionAndDelegationTests(TestCase):
+    def test_old_egress_baseline_is_ignored_for_resolution_path(self):
+        from django.test import override_settings
+        from dnsrisk.models import (
+            DnsObservationSnapshot, DnsRiskVerdictLatest, DnsTrustDomain, DnsTrustHost,
+            DnsTrustRecordBaseline,
+        )
+        from dnsrisk.risk_rules import evaluate_snapshot
+
+        domain = DnsTrustDomain.objects.create(domain="old-baseline.example.com", environment="prod")
+        host = DnsTrustHost.objects.create(
+            domain=domain,
+            fqdn="old-baseline.example.com",
+            baseline_status=DnsTrustHost.STATUS_TRUSTED,
+            baseline_egress_version="",
+        )
+        DnsTrustRecordBaseline.objects.create(
+            host=host,
+            section="answer",
+            rrname="old-baseline.example.com",
+            rrtype="NS",
+            rrvalue="ns1.old.example.",
+        )
+        snapshot = DnsObservationSnapshot.objects.create(
+            host=host,
+            fqdn="old-baseline.example.com",
+            zone_domain="old-baseline.example.com",
+            compare_with_trust=True,
+            status="success",
+            rcode="NOERROR",
+            flags_text=__import__("json").dumps({
+                "resolutionTrace": {
+                    "status": "complete",
+                    "terminalNs": ["ns9.evil.example"],
+                    "terminalIps": ["9.9.9.9"],
+                    "errors": [],
+                    "hops": [],
+                    "rawSummary": "status=complete",
+                }
+            }),
+        )
+        with override_settings(DNSRISK_EGRESS_VERSION="wg-v2"):
+            evaluate_snapshot(snapshot, allowed_risks=["resolution_path_anomaly"])
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="resolution_path_anomaly")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
+        self.assertTrue(verdict.evidence.get("baselineEgressStale"))
+        self.assertEqual(verdict.evidence["traceMismatchReasons"], [])
+
+    def test_delegation_baseline_accepts_known_delegation_ip_and_rejects_unknown_ip(self):
+        from dnsrisk.risk_rules import _build_resolution_path_evidence
+
+        class Snap:
+            flags = {
+                "resolutionTrace": {
+                    "status": "complete",
+                    "terminalNs": ["ns3.dnsv2.com", "ns4.dnsv2.com"],
+                    "terminalIps": ["163.177.5.55"],
+                    "errors": [],
+                    "hops": [
+                        {"index": 2, "role": "tld", "server": "203.119.25.1", "rcode": "NOERROR", "ns": ["ns3.dnsv2.com", "ns4.dnsv2.com"], "glueIps": []},
+                        {"index": 3, "role": "auth", "server": "163.177.5.55", "rcode": "NOERROR", "errorKind": "", "flags": {"aa": True}, "ns": []},
+                    ],
+                }
+            }
+
+        kwargs = dict(
+            delegation_ns_names=["ns3.dnsv2.com", "ns4.dnsv2.com"],
+            delegation_ns_glue=["163.177.5.55"],
+            strict_external_delegation=True,
+        )
+        hit, evidence, _ = _build_resolution_path_evidence(
+            Snap(), "360doc.cn", ["cockle.dnspod.net", "tan.dnspod.net"], ["1.12.0.4"], **kwargs
+        )
+        self.assertFalse(hit)
+        self.assertEqual(evidence["traceMismatchReasons"], [])
+
+        Snap.flags["resolutionTrace"]["terminalIps"] = ["9.9.9.9"]
+        hit, evidence, _ = _build_resolution_path_evidence(
+            Snap(), "360doc.cn", ["cockle.dnspod.net", "tan.dnspod.net"], ["1.12.0.4"], **kwargs
+        )
+        self.assertTrue(hit)
+        self.assertIn("terminal_ip_mismatch", evidence["traceMismatchReasons"])
+
+    def test_review_candidates_writes_egress_version_and_delegation_baseline(self):
+        from dnsrisk.models import (
+            DnsTrustCandidateBatch, DnsTrustCandidateRecord, DnsTrustDelegationBaseline,
+            DnsTrustDomain, DnsTrustHost, DnsTrustRecordBaseline,
+        )
+        from dnsrisk.services import review_host_candidates
+
+        domain = DnsTrustDomain.objects.create(domain="delegation.example.com", environment="prod")
+        host = DnsTrustHost.objects.create(
+            domain=domain,
+            fqdn="delegation.example.com",
+            baseline_status=DnsTrustHost.STATUS_DRAFT,
+        )
+        batch = DnsTrustCandidateBatch.objects.create(
+            source_type=DnsTrustCandidateBatch.SOURCE_DISCOVERY,
+            environment="prod",
+            status=DnsTrustCandidateBatch.STATUS_DRAFT,
+            egress_version="wg-v2",
+            meta_text=__import__("json").dumps({
+                "delegationBaselines": {
+                    str(host.id): {
+                        "nsNames": ["ns3.dnsv2.com"],
+                        "glueIps": ["163.177.5.55"],
+                    }
+                }
+            }),
+        )
+        DnsTrustCandidateRecord.objects.create(
+            batch=batch,
+            host=host,
+            status=DnsTrustCandidateRecord.STATUS_DRAFT,
+            section="answer",
+            rrname="delegation.example.com",
+            rrtype="A",
+            rrvalue="1.2.3.4",
+        )
+        review_host_candidates(host.id, batch.id, approve=True)
+        host.refresh_from_db()
+        self.assertEqual(host.baseline_egress_version, "wg-v2")
+        self.assertTrue(DnsTrustRecordBaseline.objects.filter(host=host, egress_version="wg-v2").exists())
+        delegation = DnsTrustDelegationBaseline.objects.get(host=host)
+        self.assertEqual(delegation.ns_names, ["ns3.dnsv2.com"])
+        self.assertEqual(delegation.glue_ips, ["163.177.5.55"])
+        self.assertEqual(delegation.egress_version, "wg-v2")
+
+    def test_historical_method_evidence_is_filtered_by_egress_version(self):
+        from django.test import override_settings
+        from dnsrisk.models import (
+            DnsBatchScanJob, DnsBatchScanResult, DnsObservationMethodEvidence,
+            DnsObservationSnapshot, DnsTrustDomain, DnsTrustHost,
+        )
+        from dnsrisk.risk_rules import _historical_method_evidence
+
+        domain = DnsTrustDomain.objects.create(domain="history.example.com", environment="prod")
+        host = DnsTrustHost.objects.create(domain=domain, fqdn="history.example.com", baseline_status=DnsTrustHost.STATUS_TRUSTED)
+        job = DnsBatchScanJob.objects.create(environment="prod", status="completed")
+        old_snapshot = DnsObservationSnapshot.objects.create(
+            host=host, fqdn="history.example.com", egress_version="old-v1", flags_text="{}"
+        )
+        new_snapshot = DnsObservationSnapshot.objects.create(
+            host=host, fqdn="history.example.com", egress_version="new-v2", flags_text="{}"
+        )
+        DnsBatchScanResult.objects.create(job=job, host=host, snapshot=old_snapshot, status="normal")
+        DnsObservationMethodEvidence.objects.create(
+            snapshot=old_snapshot,
+            host=host,
+            method_code="latency_distribution_analysis",
+            target_ip="1.1.1.1",
+            status="success",
+            egress_version="old-v1",
+            metrics_text='{"avgMs": 10, "p95Ms": 20}',
+            evidence_text="{}",
+        )
+        with override_settings(DNSRISK_EGRESS_VERSION="new-v2"):
+            rows = _historical_method_evidence(new_snapshot, "latency_distribution_analysis", "1.1.1.1")
+        self.assertEqual(rows, [])

@@ -103,6 +103,12 @@ class DnsTrustHost(BaseModel):
         default=STATUS_TRUSTED,
         verbose_name="基线状态",
     )
+    baseline_egress_version = models.CharField(
+        max_length=64,
+        blank=True,
+        default="",
+        verbose_name="基线采集出口版本",
+    )
     allow_wildcard = models.BooleanField(default=False, verbose_name="允许泛解析")
     allow_axfr = models.BooleanField(default=False, verbose_name="允许 AXFR")
     allow_rebind = models.BooleanField(default=False, verbose_name="允许 Rebind")
@@ -147,6 +153,7 @@ class DnsTrustRecordBaseline(BaseModel):
     ttl_min = models.PositiveIntegerField(null=True, blank=True, verbose_name="TTL 下限")
     ttl_max = models.PositiveIntegerField(null=True, blank=True, verbose_name="TTL 上限")
     is_required = models.BooleanField(default=True, verbose_name="是否必须存在")
+    egress_version = models.CharField(max_length=64, blank=True, default="", verbose_name="采集出口版本")
 
     class Meta:
         db_table = "dnsrisk_trust_record_baseline"
@@ -160,6 +167,42 @@ class DnsTrustRecordBaseline(BaseModel):
 
     def __str__(self):
         return "%s %s %s" % (self.rrname, self.rrtype, self.rrvalue)
+
+
+class DnsTrustDelegationBaseline(BaseModel, JsonTextMixin):
+    """上级委派 NS/Glue 基线（与递归解析基线分开保存）。"""
+
+    host = models.OneToOneField(
+        "DnsTrustHost",
+        on_delete=models.CASCADE,
+        related_name="delegation_baseline",
+        verbose_name="主机",
+    )
+    batch = models.ForeignKey(
+        "DnsTrustCandidateBatch",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="delegation_baselines",
+        verbose_name="候选批次",
+    )
+    egress_version = models.CharField(max_length=64, blank=True, default="", verbose_name="采集出口版本")
+    ns_names_text = models.TextField(default="[]", verbose_name="委派 NS 名称")
+    glue_ips_text = models.TextField(default="[]", verbose_name="委派 NS Glue/解析 IP")
+    captured_at = models.DateTimeField(null=True, blank=True, verbose_name="采集时间")
+
+    class Meta:
+        db_table = "dnsrisk_trust_delegation_baseline"
+        verbose_name = "DNS 上级委派基线"
+        verbose_name_plural = verbose_name
+
+    @property
+    def ns_names(self):
+        return self.loads(self.ns_names_text, [])
+
+    @property
+    def glue_ips(self):
+        return self.loads(self.glue_ips_text, [])
 
 
 class DnsTrustCandidateBatch(BaseModel, JsonTextMixin):
@@ -190,6 +233,7 @@ class DnsTrustCandidateBatch(BaseModel, JsonTextMixin):
         verbose_name="环境",
     )
     status = models.CharField(max_length=16, choices=STATUS_CHOICES, default=STATUS_DRAFT, verbose_name="状态")
+    egress_version = models.CharField(max_length=64, blank=True, default="", verbose_name="采集出口版本")
     requested_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         null=True,
@@ -626,6 +670,7 @@ class DnsObservationSnapshot(BaseModel, JsonTextMixin):
     rcode = models.CharField(max_length=32, blank=True, default="", verbose_name="RCODE")
     error_code = models.CharField(max_length=64, blank=True, default="", verbose_name="错误码")
     error_kind = models.CharField(max_length=64, blank=True, default="", verbose_name="错误类型")
+    egress_version = models.CharField(max_length=64, blank=True, default="", verbose_name="采集出口版本")
     query_plan_text = models.TextField(default="[]", verbose_name="查询计划")
     raw_output_text = models.TextField(default="", verbose_name="原始输出")
     flags_text = models.TextField(default="{}", verbose_name="标志位")
@@ -745,6 +790,7 @@ class DnsObservationMethodEvidence(BaseModel, JsonTextMixin):
     target_name = models.CharField(max_length=255, blank=True, default="", verbose_name="目标名称")
     target_ip = models.CharField(max_length=64, blank=True, default="", verbose_name="目标 IP")
     status = models.CharField(max_length=16, choices=STATUS_CHOICES, default=STATUS_SUCCESS, verbose_name="状态")
+    egress_version = models.CharField(max_length=64, blank=True, default="", verbose_name="采集出口版本")
     summary_message = models.CharField(max_length=255, blank=True, default="", verbose_name="摘要")
     metrics_text = models.TextField(default="{}", verbose_name="指标")
     evidence_text = models.TextField(default="{}", verbose_name="证据")

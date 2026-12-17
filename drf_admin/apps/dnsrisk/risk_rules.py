@@ -24,10 +24,12 @@ from django.conf import settings
 from django.db import IntegrityError
 from django.utils import timezone
 
+from dnsrisk.egress import get_dnsrisk_egress_version
 from dnsrisk.models import (
     DnsBatchScanResult,
     DnsObservationMethodEvidence,
     DnsRiskVerdictLatest,
+    DnsTrustDelegationBaseline,
     DnsTrustRecordBaseline,
 )
 
@@ -485,7 +487,15 @@ def _ns_sets_materially_differ(baseline_ns, terminal_ns, zone_domain=""):
     return baseline_zones.isdisjoint(terminal_zones)
 
 
-def _build_resolution_path_evidence(snapshot, zone_domain, baseline_ns_names, baseline_ns_glue):
+def _build_resolution_path_evidence(
+    snapshot,
+    zone_domain,
+    baseline_ns_names,
+    baseline_ns_glue,
+    delegation_ns_names=None,
+    delegation_ns_glue=None,
+    strict_external_delegation=False,
+):
     trace = (snapshot.flags or {}).get("resolutionTrace") if snapshot else None
     evidence = {
         "resolutionTraceSummary": _resolution_trace_summary(trace),
@@ -498,6 +508,9 @@ def _build_resolution_path_evidence(snapshot, zone_domain, baseline_ns_names, ba
 
     baseline_ns = sorted(_normalize_dns_value_set(baseline_ns_names))
     baseline_ips = sorted(_normalize_ip_value_set(baseline_ns_glue))
+    external_delegation_ns = sorted(_normalize_dns_value_set(delegation_ns_names))
+    external_delegation_ips = sorted(_normalize_ip_value_set(delegation_ns_glue))
+    delegation_baseline_available = bool(external_delegation_ns or external_delegation_ips)
     terminal_ns = _trace_terminal_ns(trace)
     terminal_ips = sorted(_normalize_ip_value_set(trace.get("terminalIps") or []))
     trace_status = str(trace.get("status") or "")
@@ -519,12 +532,17 @@ def _build_resolution_path_evidence(snapshot, zone_domain, baseline_ns_names, ba
             }
         )
 
+    baseline_chain = (
+        ["Root", "%s TLD" % (zone_domain.split(".")[-1] if zone_domain else "TLD")]
+        + baseline_ns
+        + baseline_ips
+    )
+    if delegation_baseline_available:
+        baseline_chain += ["Delegation"] + external_delegation_ns + external_delegation_ips
     evidence.update(
         {
             "traceStatus": trace_status,
-            "baselineChain": ["Root", "%s TLD" % (zone_domain.split(".")[-1] if zone_domain else "TLD")]
-            + baseline_ns
-            + baseline_ips,
+            "baselineChain": baseline_chain,
             "observedChain": ["Root"]
             + [
                 "%s:%s" % (hop["role"], ",".join(hop["ns"] or hop["glueIps"] or [hop["server"]]))
@@ -561,39 +579,63 @@ def _build_resolution_path_evidence(snapshot, zone_domain, baseline_ns_names, ba
             if error_type in network_error_types:
                 reasons.append("%s_%s" % (error_role or "path", error_type))
 
-        ns_mismatch = bool(
-            baseline_ns
-            and terminal_ns
-            and _ns_sets_materially_differ(baseline_ns, terminal_ns, zone_domain)
-        )
-        if ns_mismatch:
-            reasons.append("terminal_ns_mismatch")
-        if baseline_ips and terminal_ips and set(baseline_ips).isdisjoint(set(terminal_ips)):
-            # trace 的终端 IP 来自上级委派 glue 或委派 NS 解析，基线 glue 来自递归解析；
-            # 第三方 DNS 商常用不同的 NS 别名/Anycast 地址集，两者不一致但同属一家服务商时不算异常。
-            tld_hops = [hop for hop in observed_hops if hop.get("role") == "tld"]
-            delegation_ns = []
-            delegation_glue = set()
-            for hop in tld_hops:
-                delegation_ns.extend(hop.get("ns") or [])
-                delegation_glue.update(hop.get("glueIps") or [])
-            delegation_ns = sorted(_normalize_dns_value_set(delegation_ns))
-            delegation_glue = _normalize_ip_value_set(delegation_glue)
-            same_provider_delegation = bool(
-                delegation_ns
-                and baseline_ns
-                and _ns_provider_families_overlap(delegation_ns, baseline_ns)
+        if strict_external_delegation and not delegation_baseline_available:
+            # 已启用出口版本且是生产主机，但没有采集到上级委派基线：不拿旧的启发式服务商容忍来猜，直接标记证据不足
+            evidence["delegationBaselineInsufficient"] = True
+        elif delegation_baseline_available:
+            # 严格模式：终端 NS 必须匹配递归基线或上级委派基线之一；终端 IP 必须落在
+            # 递归 NS glue 或上级委派 NS/glue 的并集内，不再使用宽泛的服务商别名豁免。
+            apex_ns_mismatch = bool(
+                baseline_ns
+                and terminal_ns
+                and _ns_sets_materially_differ(baseline_ns, terminal_ns, zone_domain)
             )
-            terminal_ip_from_observed_glue = bool(set(terminal_ips) & delegation_glue)
-            private_terminal_ip = any(
-                classify_ip_class(ip) in {"private", "reserved"} for ip in terminal_ips
+            delegation_ns_mismatch = bool(
+                external_delegation_ns
+                and terminal_ns
+                and _ns_sets_materially_differ(external_delegation_ns, terminal_ns, zone_domain)
             )
-            if ns_mismatch or private_terminal_ip:
+            if not external_delegation_ns:
+                delegation_ns_mismatch = bool(terminal_ns)
+            ns_mismatch = apex_ns_mismatch and delegation_ns_mismatch
+            if ns_mismatch:
+                reasons.append("terminal_ns_mismatch")
+            allowed_ips = set(baseline_ips) | set(external_delegation_ips)
+            if allowed_ips and terminal_ips and allowed_ips.isdisjoint(set(terminal_ips)):
                 reasons.append("terminal_ip_mismatch")
-            elif terminal_ip_from_observed_glue or same_provider_delegation:
-                evidence["terminalIpObservation"] = "delegation_or_provider_glue_differs_from_recursive_baseline"
-            else:
-                reasons.append("terminal_ip_mismatch")
+        else:
+            ns_mismatch = bool(
+                baseline_ns
+                and terminal_ns
+                and _ns_sets_materially_differ(baseline_ns, terminal_ns, zone_domain)
+            )
+            if ns_mismatch:
+                reasons.append("terminal_ns_mismatch")
+            if baseline_ips and terminal_ips and set(baseline_ips).isdisjoint(set(terminal_ips)):
+                # 兼容未采集委派基线的旧数据：第三方 DNS 商常用不同的 NS 别名/Anycast 地址集，同服务商时不算异常。
+                tld_hops = [hop for hop in observed_hops if hop.get("role") == "tld"]
+                delegation_ns = []
+                delegation_glue = set()
+                for hop in tld_hops:
+                    delegation_ns.extend(hop.get("ns") or [])
+                    delegation_glue.update(hop.get("glueIps") or [])
+                delegation_ns = sorted(_normalize_dns_value_set(delegation_ns))
+                delegation_glue = _normalize_ip_value_set(delegation_glue)
+                same_provider_delegation = bool(
+                    delegation_ns
+                    and baseline_ns
+                    and _ns_provider_families_overlap(delegation_ns, baseline_ns)
+                )
+                terminal_ip_from_observed_glue = bool(set(terminal_ips) & delegation_glue)
+                private_terminal_ip = any(
+                    classify_ip_class(ip) in {"private", "reserved"} for ip in terminal_ips
+                )
+                if ns_mismatch or private_terminal_ip:
+                    reasons.append("terminal_ip_mismatch")
+                elif terminal_ip_from_observed_glue or same_provider_delegation:
+                    evidence["terminalIpObservation"] = "delegation_or_provider_glue_differs_from_recursive_baseline"
+                else:
+                    reasons.append("terminal_ip_mismatch")
 
     evidence["traceMismatchReasons"] = sorted(set(reasons))
     hit = bool(reasons)
@@ -632,13 +674,16 @@ def _method_evidence_summary_payload(item):
 def _historical_method_evidence(snapshot, method_code, target_ip, limit=20):
     if not snapshot or not snapshot.host_id or not target_ip:
         return []
+    history_queryset = DnsBatchScanResult.objects.filter(
+        host_id=snapshot.host_id,
+        status=DnsBatchScanResult.STATUS_NORMAL,
+        snapshot_id__isnull=False,
+    )
+    current_egress_version = get_dnsrisk_egress_version()
+    if current_egress_version:
+        history_queryset = history_queryset.filter(snapshot__egress_version=current_egress_version)
     normal_snapshot_ids = list(
-        DnsBatchScanResult.objects.filter(
-            host_id=snapshot.host_id,
-            status=DnsBatchScanResult.STATUS_NORMAL,
-            snapshot_id__isnull=False,
-        )
-        .exclude(snapshot_id=snapshot.id)
+        history_queryset.exclude(snapshot_id=snapshot.id)
         .values_list("snapshot_id", flat=True)[:100]
     )
     if not normal_snapshot_ids:
@@ -852,12 +897,40 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
     host = snapshot.host
     if not host:
         return
+    current_egress_version = get_dnsrisk_egress_version()
     zone_host = get_zone_reference_host(host)
     host_records = list(host.baseline_records.all())
-    zone_records = get_zone_related_baseline_records(zone_host, normalize_name(snapshot.zone_domain or host.domain.domain)) if zone_host else host_records
+    zone_domain = normalize_name(snapshot.zone_domain or host.domain.domain)
+    zone_records = get_zone_related_baseline_records(zone_host, zone_domain) if zone_host else host_records
+    baseline_stale = False
+    if current_egress_version:
+        for candidate_host in {item.id: item for item in (host, zone_host) if item is not None}.values():
+            if str(getattr(getattr(candidate_host, "domain", None), "environment", "")) != "prod":
+                continue
+            if str(candidate_host.baseline_egress_version or "") == current_egress_version:
+                continue
+            if candidate_host.baseline_records.exists():
+                baseline_stale = True
+                break
+    if baseline_stale:
+        # 出口版本变化后，旧基线不再参与任何基线比较，避免路由/延迟/NS/Glue 视角差异再次误报
+        host_records = []
+        zone_records = []
     observed_records = list(snapshot.records.all())
     fqdn = normalize_name(snapshot.fqdn)
-    zone_domain = normalize_name(snapshot.zone_domain or host.domain.domain)
+    delegation_ns_names = []
+    delegation_ns_glue = []
+    strict_external_delegation = bool(
+        current_egress_version
+        and str(getattr(getattr(host, "domain", None), "environment", "")) == "prod"
+    )
+    if not baseline_stale and zone_host:
+        delegation_obj = DnsTrustDelegationBaseline.objects.filter(host=zone_host).first()
+        if delegation_obj:
+            delegation_version = str(delegation_obj.egress_version or "")
+            if not current_egress_version or delegation_version == current_egress_version:
+                delegation_ns_names = delegation_obj.ns_names or []
+                delegation_ns_glue = delegation_obj.glue_ips or []
 
     primary_expected = set(values_from_records(host_records, rrname=fqdn, section=DnsTrustRecordBaseline.SECTION_ANSWER))
     primary_observed = set(values_from_records(observed_records, rrname=fqdn, section=DnsTrustRecordBaseline.SECTION_ANSWER))
@@ -896,7 +969,12 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         zone_domain,
         baseline_ns_names,
         baseline_ns_glue,
+        delegation_ns_names=delegation_ns_names,
+        delegation_ns_glue=delegation_ns_glue,
+        strict_external_delegation=strict_external_delegation,
     )
+    resolution_path_evidence["baselineEgressStale"] = baseline_stale
+    resolution_path_evidence["egressVersion"] = current_egress_version
     latency_distribution_hit, latency_distribution_evidence, latency_distribution_summary = _evaluate_latency_distribution_evidence(snapshot)
     route_path_hit, route_path_evidence, route_path_summary = _evaluate_route_path_evidence(snapshot)
 
