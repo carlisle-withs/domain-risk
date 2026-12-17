@@ -14,6 +14,8 @@ import dns.exception
 import asyncio
 import random
 import tldextract
+
+TLD_EXTRACTOR = tldextract.TLDExtract(suffix_list_urls=())
 import datetime
 import itertools
 import async_timeout
@@ -154,7 +156,7 @@ async def resolve_domain_record(domain, types, where, rdclass=dns.rdataclass.IN,
 # 获取各类型记录
 async def get_records(domain_ip, type_list):
     domain, dns_ip = domain_ip
-    ext = tldextract.extract(domain)
+    ext = TLD_EXTRACTOR(domain)
     register_domain = ext.registered_domain.strip()
 
     ipv4, cname, ipv6, ns, response_time, status = None, None, None, None, None, None

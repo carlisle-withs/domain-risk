@@ -289,6 +289,62 @@ def _public_preset_alerts_overview(filters):
     }
 
 
+def _unavailable_passive_alerts_overview(filters, start, end):
+    """被动测量库未配置时的降级响应：结构与正常响应一致，前端可正常渲染空数据。"""
+    page = filters.get("page") or 1
+    size = filters.get("size") or 20
+    timeline_format, timeline_granularity = _granularity(start, end)
+    return {
+        "available": False,
+        "message": "被动测量数据库未配置 PASSIVE_ALERTS_DB_* 环境变量",
+        "filters": {
+            "window": filters.get("window") or "24h",
+            "start": _format_datetime(start),
+            "end": _format_datetime(end),
+            "alertType": filters.get("alert_type") or "",
+            "keyword": filters.get("keyword") or "",
+            "page": page,
+            "size": size,
+        },
+        "summary": {
+            "totalAlerts": 0,
+            "alertTypeCount": 0,
+            "domainCount": 0,
+            "serverIpCount": 0,
+            "latestAlertTime": None,
+        },
+        "options": {
+            "windows": [
+                {"code": "1h", "name": "最近 1 小时"},
+                {"code": "24h", "name": "最近 24 小时"},
+                {"code": "7d", "name": "最近 7 天"},
+            ],
+            "alertTypes": [],
+        },
+        "charts": {
+            "timelineGranularity": timeline_granularity,
+            "timeline": [],
+            "typeDistribution": [],
+            "rcodeDistribution": [],
+            "queryTypeDistribution": [],
+        },
+        "rankings": {"topDomains": [], "topServerIps": []},
+        "rows": [],
+        "pagination": {
+            "page": page,
+            "size": size,
+            "total": 0,
+            "totalPages": 0,
+        },
+        "performance": {
+            "timeIndexed": True,
+            "topLimit": 10,
+            "detailPaginated": True,
+            "largeRange": (end - start) > timedelta(days=7),
+        },
+    }
+
+
 def build_passive_alerts_overview(filters):
     if filters.get("preset") == "public":
         return _public_preset_alerts_overview(filters)
@@ -302,7 +358,7 @@ def build_passive_alerts_overview(filters):
     try:
         connection = connections[PASSIVE_ALERTS_DB_ALIAS]
     except ConnectionDoesNotExist:
-        raise ValidationError({"database": "被动测量数据库未配置 PASSIVE_ALERTS_DB_* 环境变量"})
+        return _unavailable_passive_alerts_overview(filters, start, end)
 
     try:
         with connection.cursor() as cursor:

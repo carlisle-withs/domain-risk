@@ -292,11 +292,15 @@ class TaskDetailAPIView(BaseNetProbeAPIView):
             raise ValidationError("任务不存在")
 
     def ensure_task_access(self, request, task, mutate=False):
-        if task.mode == NetProbeTask.MODE_SCHEDULE or mutate:
+        # 有归属的任务（created_by 非空）只有创建者本人可读写；匿名创建的一次性任务保持开放给已登录用户。
+        if task.created_by_id:
             if not request.user or not request.user.is_authenticated:
                 raise PermissionDenied("请先登录")
-            if task.created_by_id and task.created_by_id != request.user.id:
+            if task.created_by_id != request.user.id:
                 raise PermissionDenied("无权访问该任务")
+        elif task.mode == NetProbeTask.MODE_SCHEDULE or mutate:
+            if not request.user or not request.user.is_authenticated:
+                raise PermissionDenied("请先登录")
 
     def get(self, request, pk):
         task = self.get_object(pk)
@@ -349,8 +353,11 @@ class TaskExecutionsAPIView(BaseNetProbeAPIView):
             task = NetProbeTask.objects.get(pk=pk)
         except NetProbeTask.DoesNotExist:
             raise ValidationError("任务不存在")
-        if task.mode == NetProbeTask.MODE_SCHEDULE:
+        if task.created_by_id:
             if not request.user or not request.user.is_authenticated or task.created_by_id != request.user.id:
+                raise PermissionDenied("无权访问该任务历史")
+        elif task.mode == NetProbeTask.MODE_SCHEDULE:
+            if not request.user or not request.user.is_authenticated:
                 raise PermissionDenied("无权访问该任务历史")
         return Response({"results": build_task_executions_payload(task)})
 
@@ -358,9 +365,13 @@ class TaskExecutionsAPIView(BaseNetProbeAPIView):
 class ExecutionDetailAPIView(BaseNetProbeAPIView):
     def get(self, request, pk):
         try:
-            execution = NetProbeExecution.objects.get(pk=pk)
+            execution = NetProbeExecution.objects.select_related("task").get(pk=pk)
         except NetProbeExecution.DoesNotExist:
             raise ValidationError("执行记录不存在")
+        task = execution.task
+        if task is not None and task.created_by_id:
+            if not request.user or not request.user.is_authenticated or task.created_by_id != request.user.id:
+                raise PermissionDenied("无权访问该执行记录")
         return Response(build_execution_payload(execution))
 
 

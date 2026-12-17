@@ -51,6 +51,7 @@ const rows = computed(() => payload.value?.rows || []);
 const topDomains = computed(() => payload.value?.rankings.topDomains || []);
 const topServerIps = computed(() => payload.value?.rankings.topServerIps || []);
 const performance = computed(() => payload.value?.performance || null);
+const unavailableMessage = computed(() => (payload.value?.available === false ? payload.value.message || "被动测量数据库未配置" : ""));
 const timeRangeLabel = computed(() => {
   if (!payload.value) return "近 24 小时";
   return `${formatDateTime(payload.value.filters.start)} 至 ${formatDateTime(payload.value.filters.end)}`;
@@ -367,6 +368,15 @@ onBeforeUnmount(() => {
           <el-button plain @click="resetFilters">重置</el-button>
         </div>
       </div>
+
+      <el-alert
+        v-if="unavailableMessage"
+        class="passive-unavailable"
+        :title="unavailableMessage"
+        type="warning"
+        :closable="false"
+        show-icon
+      />
 
       <div class="passive-kpis">
         <div v-for="item in kpiCards" :key="item.label" class="passive-kpi-card">

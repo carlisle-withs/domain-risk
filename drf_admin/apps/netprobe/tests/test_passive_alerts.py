@@ -30,6 +30,21 @@ class PassiveAlertsApiTests(APITestCase):
         self.assertEqual(payload["rows"][0]["queryDomain"], "critical-pay.demo.example")
 
     @mock.patch("netprobe.selectors.passive_alerts.connections")
+    def test_passive_alerts_overview_degrades_when_db_not_configured(self, mocked_connections):
+        from django.db.utils import ConnectionDoesNotExist
+
+        self.client.force_authenticate(self.user)
+        mocked_connections.__getitem__.side_effect = ConnectionDoesNotExist("passive_alerts")
+
+        response = self.client.get("/api/netprobe/passive-alerts/overview")
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.data["data"]
+        self.assertFalse(payload["available"])
+        self.assertEqual(payload["summary"]["totalAlerts"], 0)
+        self.assertEqual(payload["rows"], [])
+
+    @mock.patch("netprobe.selectors.passive_alerts.connections")
     def test_passive_alerts_overview_parses_rows(self, mocked_connections):
         self.client.force_authenticate(self.user)
         cursor = mocked_connections.__getitem__.return_value.cursor.return_value.__enter__.return_value

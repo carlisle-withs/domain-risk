@@ -304,6 +304,8 @@ export interface RiskBoardGlobeLayersPayload {
 }
 
 export interface PassiveAlertsPayload {
+  available?: boolean;
+  message?: string;
   filters: {
     window: string;
     start: string;

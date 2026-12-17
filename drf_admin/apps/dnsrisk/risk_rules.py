@@ -17,6 +17,9 @@ import sys
 from collections import OrderedDict, defaultdict
 
 import tldextract
+
+# 离线后缀表：避免在热路径上访问公网拉取 PSL（容器内网络受限时会阻塞/超时）
+TLD_EXTRACTOR = tldextract.TLDExtract(suffix_list_urls=())
 from django.db import IntegrityError
 from django.utils import timezone
 
@@ -232,7 +235,7 @@ def infer_zone_domain(fqdn, fallback=""):
         value = normalize_name(fallback)
     if not value:
         return ""
-    extracted = tldextract.extract(value)
+    extracted = TLD_EXTRACTOR(value)
     if extracted.domain and extracted.suffix:
         return normalize_name("%s.%s" % (extracted.domain, extracted.suffix))
     labels = value.split(".")

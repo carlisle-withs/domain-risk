@@ -145,7 +145,8 @@ class ResponseMiddleware(MiddlewareMixin):
         pass
 
     def process_response(self, request, response):
-        if isinstance(response, Response) and response.get('content-type') == 'application/json':
+        content_type = str(response.get('content-type') or '').split(';')[0].strip().lower()
+        if isinstance(response, Response) and content_type == 'application/json':
             if response.status_code >= 400:
                 msg = '请求失败'
                 detail = response.data.get('detail')

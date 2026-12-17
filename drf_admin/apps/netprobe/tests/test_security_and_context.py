@@ -78,3 +78,26 @@ class ApiAuthSmokeTests(TestCase):
         self.assertEqual(resp.status_code, 200)
         page = self.client.get("/api/swagger/?token=%s" % token)
         self.assertEqual(page.status_code, 200)
+
+
+class SingleTaskAccessTests(TestCase):
+    def test_once_task_detail_only_visible_to_owner(self):
+        from rest_framework.test import APIClient
+        from netprobe.models import NetProbeTask
+        from oauth.models import Users
+
+        owner = Users.objects.create_user(username="owner", password="Pass123456", mobile="13800000003")
+        other = Users.objects.create_user(username="other", password="Pass123456", mobile="13800000004")
+        task = NetProbeTask.objects.create(
+            mode=NetProbeTask.MODE_ONCE,
+            protocol=NetProbeTask.PROTOCOL_DNS,
+            target="example.com",
+            target_display="example.com",
+            created_by=owner,
+            source=NetProbeTask.SOURCE_USER,
+        )
+        client = APIClient()
+        client.force_authenticate(user=other)
+        self.assertEqual(client.get("/api/netprobe/tasks/%s" % task.id).status_code, 403)
+        client.force_authenticate(user=owner)
+        self.assertEqual(client.get("/api/netprobe/tasks/%s" % task.id).status_code, 200)

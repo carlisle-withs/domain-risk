@@ -111,7 +111,7 @@ USE_I18N = True
 
 USE_L10N = True
 
-USE_TZ = True
+USE_TZ = False  # 与 dev/mqtt_bridge 保持一致（项目内时间均为 naive 本地时间）
 
 
 # Static files (CSS, JavaScript, Images)
