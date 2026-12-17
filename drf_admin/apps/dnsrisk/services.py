@@ -113,6 +113,9 @@ _SCAN_JOB_THREADS = {}
 _SCAN_JOB_LOCK = threading.Lock()
 _PROBE_DISPATCH_APP = None
 _PROBE_DISPATCH_APP_LOCK = threading.Lock()
+# Celery Redis 结果后端的 pubsub 结果消费者不支持同一进程内多线程并发 get()；
+# 多线程同时等待会互相覆盖订阅导致部分任务永久超时，这里串行等待（任务本身仍并行执行）。
+_REMOTE_RESULT_WAIT_LOCK = threading.Lock()
 
 
 SYNTHETIC_BENCHMARK_PREFIX = "__dnsrisk_benchmark__"
@@ -2058,7 +2061,8 @@ def _run_remote_scan_chunk(job, hosts, agent, probe_tasks=None):
             _close_worker_thread_connections()
     try:
         try:
-            payload = async_result.get(timeout=get_dnsrisk_probe_task_timeout_seconds())
+            with _REMOTE_RESULT_WAIT_LOCK:
+                payload = async_result.get(timeout=get_dnsrisk_probe_task_timeout_seconds())
         except Exception as exc:
             return [_scan_probe_error(task["hostId"], "probe execution failed: %s" % exc, error_kind="probe_timeout") for task in tasks]
         step_map = {str(item.get("stepId")): item for item in (payload or {}).get("steps") or []}
