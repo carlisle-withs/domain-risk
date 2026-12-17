@@ -767,8 +767,11 @@ def _route_fingerprint(hops):
     values = []
     for hop in hops or []:
         address = str((hop or {}).get("address") or "").strip()
-        if address:
-            values.append(address)
+        if not address or address in {"???", "*"}:
+            continue
+        if classify_ip_class(address) in {"private", "reserved"}:
+            continue
+        values.append(address)
     return values
 
 
@@ -1317,9 +1320,16 @@ def _extract_signature_from_dns_result(query_name, record_type, step_result):
         parsed = parse_rr_line(row)
         if not parsed:
             continue
-        if normalize_name(parsed["rrname"]) != normalize_name(query_name):
+        rrtype = str(parsed.get("rrtype") or "").upper()
+        if rrtype not in {"A", "AAAA", "CNAME", "NS", "PTR"}:
             continue
-        values.append("%s:%s" % (parsed["rrtype"], normalize_name(parsed["rrvalue"]) if parsed["value_kind"] == "domain" else parsed["rrvalue"].strip()))
+        values.append(
+            "%s:%s"
+            % (
+                rrtype,
+                normalize_name(parsed["rrvalue"]) if parsed["value_kind"] == "domain" else parsed["rrvalue"].strip(),
+            )
+        )
     return {
         "rcode": str(step_result.get("rcode") or ""),
         "recordType": str(record_type or "").upper(),
@@ -1413,6 +1423,14 @@ def _is_material_query_divergence(signatures):
             return True
         if any(item["rcode"] not in {"", "NOERROR"} for item in normalized):
             return True
+        terminal_ip_sets = [
+            frozenset(set(item["groups"].get("A", set())) | set(item["groups"].get("AAAA", set())))
+            for item in normalized
+        ]
+        if any(terminal_ip_sets) and all(terminal_ip_sets):
+            if len(set(terminal_ip_sets)) == 1:
+                # 完整链最终落地 IP 一致时，前面的 CNAME 节点不同只是 CDN/GSLB 内部分配差异
+                return False
         cname_sets = {
             tuple(sorted(item["groups"].get("CNAME", set())))
             for item in normalized
