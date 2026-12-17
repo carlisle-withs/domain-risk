@@ -336,6 +336,14 @@ def _extract_glue_map(additional_lines):
     return glue
 
 
+
+def _dnspython_resolve(resolver, name, rrtype):
+    """兼容 dnspython 1.x（probe-agent 镜像使用 1.16）与 2.x。"""
+    if hasattr(resolver, "resolve"):
+        return resolver.resolve(name, rrtype)
+    return resolver.query(name, rrtype)
+
+
 def _resolve_ns_ips(ns_names, resolver_ip, timeout, max_ns_per_hop):
     if not resolver_ip or not ns_names:
         return []
@@ -349,7 +357,7 @@ def _resolve_ns_ips(ns_names, resolver_ip, timeout, max_ns_per_hop):
     for ns_name in ns_names[:max_ns_per_hop]:
         for rrtype in ("A", "AAAA"):
             try:
-                answer = resolver.resolve(ns_name, rrtype)
+                answer = _dnspython_resolve(resolver, ns_name, rrtype)
             except Exception:
                 continue
             for item in answer:
@@ -1317,7 +1325,7 @@ def resolve_authoritative_server(query_name, resolver_ip, timeout):
     resolver.port = resolver_port
     resolver.timeout = timeout
     resolver.lifetime = timeout
-    ns_answer = resolver.resolve(zone_domain, "NS")
+    ns_answer = _dnspython_resolve(resolver, zone_domain, "NS")
     ns_target = None
     for item in ns_answer:
         ns_target = item.to_text().rstrip(".")
@@ -1325,11 +1333,11 @@ def resolve_authoritative_server(query_name, resolver_ip, timeout):
     if not ns_target:
         raise RuntimeError("unable to resolve authoritative NS for %s" % zone_domain)
     try:
-        ns_ip_answer = resolver.resolve(ns_target, "A")
+        ns_ip_answer = _dnspython_resolve(resolver, ns_target, "A")
         for item in ns_ip_answer:
             return item.to_text()
     except Exception:
-        ns_ip_answer = resolver.resolve(ns_target, "AAAA")
+        ns_ip_answer = _dnspython_resolve(resolver, ns_target, "AAAA")
         for item in ns_ip_answer:
             return item.to_text()
     raise RuntimeError("unable to resolve authoritative server address")

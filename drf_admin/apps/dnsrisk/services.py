@@ -1,4 +1,5 @@
 import hashlib
+import ipaddress
 import json
 import os
 import statistics
@@ -120,6 +121,33 @@ _REMOTE_RESULT_WAIT_LOCK = threading.Lock()
 
 
 SYNTHETIC_BENCHMARK_PREFIX = "__dnsrisk_benchmark__"
+
+
+_FAKE_PROBE_IP_NETWORKS = (
+    ipaddress.ip_network("198.18.0.0/15"),
+    ipaddress.ip_network("2001:2::/64"),
+)
+
+
+def is_fake_probe_ip(value):
+    """检测 Clash/TUN fake-IP 等代理保留地址，避免污染探测与基线。"""
+    try:
+        ip = ipaddress.ip_address(str(value or "").strip())
+    except ValueError:
+        return False
+    return any(ip.version == net.version and ip in net for net in _FAKE_PROBE_IP_NETWORKS)
+
+
+def _find_fake_probe_ips(records):
+    values = set()
+    for item in records or []:
+        rrtype = str(item.get("rrtype") or "").upper()
+        if rrtype not in {"A", "AAAA"}:
+            continue
+        value = str(item.get("rrvalue") or "").strip()
+        if is_fake_probe_ip(value):
+            values.add(value)
+    return sorted(values)
 
 
 def normalize_integer_list(values):
@@ -454,6 +482,7 @@ def record_dns_observation(region_result, observation_payload, scan_job=None, al
         host = None
     if host is None:
         host = find_trust_host(fqdn, host_id=observation_payload.get("host_id") or observation_payload.get("hostId"))
+    fake_probe_ips = _find_fake_probe_ips(observation_payload.get("records") or [])
     snapshot_defaults = {
         "scan_job": scan_job,
         "host": host,
@@ -486,6 +515,15 @@ def record_dns_observation(region_result, observation_payload, scan_job=None, al
         "axfr_record_count": int(observation_payload.get("axfr_record_count") or 0),
         "axfr_zone_hash": str(observation_payload.get("axfr_zone_hash") or ""),
     }
+    if fake_probe_ips:
+        snapshot_defaults.update(
+            {
+                "status": DnsObservationSnapshot.STATUS_FAILED,
+                "error_code": "fake_ip_detected",
+                "error_kind": "environment_fake_ip",
+                "summary_message": "检测到 fake-IP 解析结果（%s），疑似环境 DNS 污染，已跳过风险判定" % ",".join(fake_probe_ips[:3]),
+            }
+        )
     if region_result is None:
         snapshot = DnsObservationSnapshot.objects.create(execution_region=None, **snapshot_defaults)
     else:
@@ -522,7 +560,12 @@ def record_dns_observation(region_result, observation_payload, scan_job=None, al
         )
     if method_evidence_rows:
         DnsObservationMethodEvidence.objects.bulk_create(method_evidence_rows, batch_size=20)
-    if snapshot.compare_with_trust and snapshot.host_id and snapshot.host.baseline_status == DnsTrustHost.STATUS_TRUSTED:
+    if (
+        not fake_probe_ips
+        and snapshot.compare_with_trust
+        and snapshot.host_id
+        and snapshot.host.baseline_status == DnsTrustHost.STATUS_TRUSTED
+    ):
         evaluate_snapshot(snapshot, allowed_risks=allowed_risks)
     return snapshot
 
@@ -1021,6 +1064,24 @@ def _build_candidate_rows_from_observation(host, observation_payload):
                 and str(record.get("rrtype") or "").upper() == "NS"
             ):
                 ns_values.add(normalize_name(record.get("rrvalue")))
+    fake_values = sorted(
+        {
+            str(row.get("rrvalue") or "").strip()
+            for row in rows
+            if str(row.get("rrtype") or "").upper() in {"A", "AAAA"} and is_fake_probe_ip(row.get("rrvalue"))
+        }
+    )
+    if fake_values:
+        summary.setdefault("errors", []).append(
+            {
+                "query_name": host.fqdn,
+                "record_type": "A/AAAA",
+                "server_mode": "resolver",
+                "error": "fake-ip detected: %s" % ",".join(fake_values[:3]),
+            }
+        )
+        summary["environmentFakeIp"] = True
+        return [], set(), summary
     return rows, ns_values, summary
 
 
@@ -1381,6 +1442,15 @@ def review_host_candidates(host_id, batch_id, reviewer=None, approve=True, revie
         raise ValueError("当前主机在该批次下没有待审核候选")
     now = timezone.now()
     if approve:
+        fake_values = sorted(
+            {
+                str(record.rrvalue or "").strip()
+                for record in records
+                if str(record.rrtype or "").upper() in {"A", "AAAA"} and is_fake_probe_ip(record.rrvalue)
+            }
+        )
+        if fake_values:
+            raise ValueError("候选记录包含 fake-IP 地址（%s），拒绝写入可信基线" % ",".join(fake_values[:3]))
         host.baseline_records.all().delete()
         DnsTrustRecordBaseline.objects.bulk_create(
             [
@@ -1557,6 +1627,9 @@ def _build_scan_result_defaults(job, host, snapshot, result_payload, suspicious_
     if suspicious_verdicts:
         status = DnsBatchScanResult.STATUS_SUSPICIOUS
         summary_message = _build_suspicious_result_summary(suspicious_verdicts)
+    elif snapshot and snapshot.error_kind == "environment_fake_ip":
+        status = DnsBatchScanResult.STATUS_ERROR
+        summary_message = snapshot.summary_message or "检测到 fake-IP 解析结果，已跳过风险判定"
     elif snapshot:
         status = DnsBatchScanResult.STATUS_NORMAL
         summary_message = snapshot.summary_message or "扫描完成，未发现 DNS 异常"
@@ -1728,7 +1801,7 @@ def _persist_scan_host_result(job, host, result_payload):
         host=host,
     ) if observation_payload else None
     suspicious_verdicts = []
-    if snapshot and host.baseline_status == DnsTrustHost.STATUS_TRUSTED:
+    if snapshot and snapshot.error_kind != "environment_fake_ip" and host.baseline_status == DnsTrustHost.STATUS_TRUSTED:
         evaluate_resolver_divergence(
             snapshot,
             resolver_pool=resolver_pool,

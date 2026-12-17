@@ -87,3 +87,75 @@ class ProbeDispatchAppBackendTests(TestCase):
                 self.assertNotIn("DatabaseBackend", app.backend.__class__.__name__)
         finally:
             services._PROBE_DISPATCH_APP = old_app
+
+
+class FakeIpGuardTests(TestCase):
+    def setUp(self):
+        self.domain = DnsTrustDomain.objects.create(domain="fake-guard.example", environment="prod")
+        self.host = DnsTrustHost.objects.create(
+            domain=self.domain,
+            fqdn="fake-guard.example",
+            baseline_status=DnsTrustHost.STATUS_TRUSTED,
+        )
+
+    def test_is_fake_probe_ip(self):
+        from dnsrisk.services import is_fake_probe_ip
+
+        self.assertTrue(is_fake_probe_ip("198.18.0.83"))
+        self.assertTrue(is_fake_probe_ip("198.19.1.2"))
+        self.assertTrue(is_fake_probe_ip("2001:2::10"))
+        self.assertFalse(is_fake_probe_ip("113.108.81.189"))
+        self.assertFalse(is_fake_probe_ip("2400:3200::1"))
+        self.assertFalse(is_fake_probe_ip("not-an-ip"))
+
+    def test_fake_ip_observation_skips_snapshot_judgement(self):
+        from dnsrisk.models import DnsObservationSnapshot, DnsRiskVerdictLatest
+        from dnsrisk.services import record_dns_observation
+
+        host = DnsTrustHost.objects.create(
+            domain=self.domain,
+            fqdn="www.fake-guard.example",
+            baseline_status=DnsTrustHost.STATUS_TRUSTED,
+        )
+        payload = {
+            "fqdn": "www.fake-guard.example",
+            "zone_domain": "fake-guard.example",
+            "resolver_ip": "223.5.5.5",
+            "compare_with_trust": True,
+            "status": "success",
+            "rcode": "NOERROR",
+            "unique_ip_set": ["198.18.0.10"],
+            "records": [
+                {
+                    "section": "answer",
+                    "rrname": "www.fake-guard.example",
+                    "rrtype": "A",
+                    "rrvalue": "198.18.0.10",
+                    "ttl": 60,
+                }
+            ],
+        }
+        snapshot = record_dns_observation(None, payload, host=host)
+        self.assertEqual(snapshot.status, DnsObservationSnapshot.STATUS_FAILED)
+        self.assertEqual(snapshot.error_kind, "environment_fake_ip")
+        self.assertFalse(DnsRiskVerdictLatest.objects.filter(host=host, snapshot=snapshot).exists())
+
+    def test_review_rejects_fake_ip_candidate(self):
+        from dnsrisk.models import DnsTrustCandidateBatch, DnsTrustCandidateRecord
+        from dnsrisk.services import review_host_candidates
+
+        batch = DnsTrustCandidateBatch.objects.create(environment="prod", source_label="test")
+        DnsTrustCandidateRecord.objects.create(
+            batch=batch,
+            host=self.host,
+            section="answer",
+            rrname=self.host.fqdn,
+            rrtype="A",
+            rrvalue="198.18.0.9",
+            ttl_min=60,
+            ttl_max=60,
+            is_required=True,
+        )
+        with self.assertRaises(ValueError):
+            review_host_candidates(self.host.id, batch.id, approve=True)
+        self.assertEqual(self.host.baseline_records.count(), 0)
