@@ -64,7 +64,7 @@ pycparser==2.20
 pycryptodome==3.23.0
 PyHamcrest==2.0.2
 PyJWT==1.7.1
-pyOpenSSL==19.1.0
+pyOpenSSL==24.2.1
 pyparsing==2.4.7
 pytz==2026.1
 PyYAML==6.0.2
