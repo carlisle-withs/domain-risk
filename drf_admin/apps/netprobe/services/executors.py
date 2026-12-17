@@ -10,6 +10,7 @@ import time
 from hashlib import sha256
 from urllib.parse import urlparse
 
+import dns.dnssec
 import dns.exception
 import dns.flags
 import dns.message
