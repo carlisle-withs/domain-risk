@@ -45,3 +45,22 @@ class ScanAnalysisModeTests(TestCase):
     def test_invalid_analysis_mode_rejected(self):
         with self.assertRaises(ValueError):
             self._create_job(analysis_mode="turbo")
+
+
+class ProbeDispatchBackendTests(TestCase):
+    def test_django_db_result_backend_falls_back_to_broker_for_probe_dispatch(self):
+        import os
+        from unittest import mock
+
+        from dnsrisk.services import _probe_dispatch_backend_urls
+
+        env = {
+            "PROBE_AGENT_CELERY_BROKER_URL": "redis://redis:6379/5",
+            "CELERY_BROKER_URL": "redis://redis:6379/5",
+            "CELERY_RESULT_BACKEND": "django-db",
+        }
+        with mock.patch.dict(os.environ, env, clear=False):
+            os.environ.pop("PROBE_AGENT_CELERY_RESULT_BACKEND", None)
+            broker_url, result_backend = _probe_dispatch_backend_urls()
+        self.assertEqual(broker_url, "redis://redis:6379/5")
+        self.assertEqual(result_backend, "redis://redis:6379/5")

@@ -340,6 +340,11 @@ def _probe_dispatch_backend_urls():
         or os.getenv("CELERY_RESULT_BACKEND")
         or broker_url
     )
+    # 主控 Celery 的结果后端是 django-db，但 probe-agent 使用的是 Redis；
+    # 远程同步扫描用 async_result.get() 取结果，必须与 probe-agent 的结果后端一致，
+    # 否则任务已成功执行仍会一直等到超时。
+    if not result_backend or str(result_backend).strip().lower().startswith("django-db"):
+        result_backend = os.getenv("PROBE_AGENT_CELERY_BROKER_URL") or broker_url
     return broker_url, result_backend
 
 
