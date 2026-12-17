@@ -952,8 +952,8 @@ def build_scenarios_payload(state):
 
 
 def get_meta_payload():
+    # 只读元数据接口：不能在这里重建 runtime（会删除并重写 zone 文件，既慢又会污染仓库/运行目录）
     state = load_state()
-    regenerate_artifacts(state["scale"], state=state)
     return {
         "labName": "DNS Threat Lab",
         "baseUrl": "127.0.0.1:%s" % DEFAULT_PORT,
