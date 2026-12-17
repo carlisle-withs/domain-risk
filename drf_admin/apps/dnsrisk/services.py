@@ -365,6 +365,14 @@ def get_probe_dispatch_app():
             accept_content=["json"],
             enable_utc=False,
         )
+        # Celery 的 Settings.result_backend 属性会优先读取环境变量 CELERY_RESULT_BACKEND；
+        # 后端容器里该变量是 django-db，仅 update conf 无法覆盖。这里显式按 probe 结果后端
+        # 初始化 backend 并缓存到 app._backend，保证 AsyncResult.get() 去 Redis 读取结果。
+        if str(app.conf.result_backend or "").strip().lower().startswith("django-db"):
+            from celery.app import backends as celery_backends
+
+            backend_cls, backend_url = celery_backends.by_url(result_backend, app.loader)
+            app._backend = backend_cls(app=app, url=backend_url)
         _PROBE_DISPATCH_APP = app
     return _PROBE_DISPATCH_APP
 

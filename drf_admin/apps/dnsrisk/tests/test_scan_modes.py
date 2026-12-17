@@ -64,3 +64,26 @@ class ProbeDispatchBackendTests(TestCase):
             broker_url, result_backend = _probe_dispatch_backend_urls()
         self.assertEqual(broker_url, "redis://redis:6379/5")
         self.assertEqual(result_backend, "redis://redis:6379/5")
+
+
+class ProbeDispatchAppBackendTests(TestCase):
+    def test_dispatch_app_uses_redis_even_when_env_result_backend_is_django_db(self):
+        import os
+        from unittest import mock
+
+        from dnsrisk import services
+
+        old_app = services._PROBE_DISPATCH_APP
+        env = {
+            "PROBE_AGENT_CELERY_BROKER_URL": "redis://redis:6379/5",
+            "CELERY_BROKER_URL": "redis://redis:6379/5",
+            "CELERY_RESULT_BACKEND": "django-db",
+        }
+        try:
+            services._PROBE_DISPATCH_APP = None
+            with mock.patch.dict(os.environ, env, clear=False):
+                os.environ.pop("PROBE_AGENT_CELERY_RESULT_BACKEND", None)
+                app = services.get_probe_dispatch_app()
+                self.assertNotIn("DatabaseBackend", app.backend.__class__.__name__)
+        finally:
+            services._PROBE_DISPATCH_APP = old_app
