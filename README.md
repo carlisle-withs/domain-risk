@@ -60,6 +60,7 @@
 - 环境地址：`PUBLIC_HOST`（对外地址）、`ALLOWED_HOSTS`、`PROBE_NODE_1_IP` / `PROBE_NODE_2_IP`（探测节点）、`DNSLAB_NORMAL_IP`（靶场"正常"解析结果；修改后运行 `deploy/dns-threat-lab/scripts/generate_lab.py` 重新生成 zone）
 - 安全开关：`CARD_TASK_API_ENABLED`（硬件探测卡接口，默认关闭）、`DNSLAB_PUBLIC_API_ENABLED` / `DNSLAB_PUBLIC_API_THROTTLE_RATE`（公开演示接口）、`SWAGGER_REQUIRE_AUTH`（API 文档）、`TRUSTED_PROXY_IPS`（可信代理）、`EMQX_BIND_IP`（MQTT broker 绑定地址）
 - 运维可选：`FLOWER_API_URL` / `FLOWER_AUTH_USER` / `FLOWER_AUTH_PASSWORD`（节点监控，未配置时跳过）、`PROBE_CELERY_TASK_TIMEOUT_SECONDS`（探针单次 Celery 执行超时，默认 600s）、`TRUSTED_PROXY_IPS`（只有来自这些地址的请求才采信 `X-Forwarded-For`）
+- 情报开放接口：`INTEL_OPEN_API_KEYS`（逗号分隔的 API Key，第三方平台请求头 `X-Intel-Key` 需与其一致）；未配置该变量时回退读取 `run_logs/intel_open_api_key` 文件。**两者都缺失时 `/api/netprobe/dns-trust/intel/*` 会全部返回 401**，迁移/重建部署时必须把 key 文件或该环境变量一并带上。
 
 ### 安全默认（与旧版本的行为差异，升级时请检查 `.env`）
 
