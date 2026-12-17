@@ -1231,7 +1231,18 @@ def _is_material_query_divergence(signatures):
     return len({json.dumps(item, ensure_ascii=False, sort_keys=True) for item in comparable}) > 1
 
 
-def _find_material_resolver_divergence_keys(signatures):
+def _snapshot_delegation_ns(snapshot):
+    flags = snapshot.flags if snapshot and isinstance(getattr(snapshot, "flags", None), dict) else {}
+    trace = flags.get("resolutionTrace") if isinstance(flags.get("resolutionTrace"), dict) else {}
+    names = []
+    for hop in _trace_hops(trace):
+        if str(hop.get("role") or "") != "tld":
+            continue
+        names.extend(hop.get("ns") or [])
+    return sorted(_normalize_dns_value_set(names))
+
+
+def _find_material_resolver_divergence_keys(signatures, delegation_ns=None):
     if len(signatures or {}) < 2:
         return []
     query_keys = []
@@ -1239,13 +1250,25 @@ def _find_material_resolver_divergence_keys(signatures):
         for key in payload.keys():
             if key not in query_keys:
                 query_keys.append(key)
+    delegation_ns = sorted(_normalize_dns_value_set(delegation_ns or []))
+    delegation_tokens = _ns_provider_tokens(delegation_ns) if delegation_ns else set()
     divergent_keys = []
     for query_key in query_keys:
         query_signatures = [payload.get(query_key) for payload in signatures.values() if payload.get(query_key) is not None]
         if len(query_signatures) < 2:
             continue
-        if _is_material_query_divergence(query_signatures):
-            divergent_keys.append(query_key)
+        if not _is_material_query_divergence(query_signatures):
+            continue
+        if delegation_tokens and str(query_key).endswith("/NS"):
+            # 递归解析器返回的 NS 可能只是上级委派 NS 集合的不同子集（多服务商/缓存），
+            # 只要各解析器的 NS 都落在权威委派集合内，不属于跨运营实体差异。
+            ns_sets = []
+            for item in query_signatures:
+                groups = _resolver_signature_payload(item)["groups"]
+                ns_sets.append(_ns_provider_tokens(groups.get("NS") or set()))
+            if all(tokens and tokens <= delegation_tokens for tokens in ns_sets):
+                continue
+        divergent_keys.append(query_key)
     return divergent_keys
 
 
@@ -1356,7 +1379,10 @@ def evaluate_resolver_divergence(snapshot, resolver_pool, timeout_seconds=3, all
     if len(normalized_pool) < 2:
         return None
     consensus = _resolve_resolver_consensus_probe()(snapshot.host, normalized_pool, timeout_seconds)
-    divergent_keys = _find_material_resolver_divergence_keys(consensus.get("signatures") or {})
+    divergent_keys = _find_material_resolver_divergence_keys(
+        consensus.get("signatures") or {},
+        delegation_ns=_snapshot_delegation_ns(snapshot),
+    )
     divergence = bool(divergent_keys)
     create_or_update_verdict(
         snapshot.host,

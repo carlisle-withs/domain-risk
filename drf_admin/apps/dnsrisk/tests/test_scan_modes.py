@@ -450,3 +450,44 @@ class FalsePositiveReductionTests(TestCase):
             ],
         )
         self.assertEqual(verdict.status, "suspicious")
+
+    def test_resolver_ns_subsets_of_delegation_are_not_divergence(self):
+        from dnsrisk.risk_rules import _find_material_resolver_divergence_keys
+
+        signatures = {
+            "223.5.5.5": {
+                "china.cn/NS": {
+                    "rcode": "NOERROR",
+                    "recordType": "NS",
+                    "values": ["NS:ns1.china-online.com.cn", "NS:ns1.china.org.cn"],
+                }
+            },
+            "8.8.8.8": {
+                "china.cn/NS": {
+                    "rcode": "NOERROR",
+                    "recordType": "NS",
+                    "values": [
+                        "NS:cl1.sfndns.cn", "NS:cl1.sfndns.com", "NS:cl2.sfndns.cn",
+                        "NS:cl2.sfndns.com", "NS:vip1.sfndns.cn", "NS:vip2.sfndns.cn",
+                    ],
+                }
+            },
+        }
+        delegation_ns = [
+            "cl1.sfndns.cn", "cl1.sfndns.com", "cl2.sfndns.cn", "cl2.sfndns.com",
+            "ns1.china.org.cn", "ns1.china-online.com.cn",
+        ]
+        self.assertEqual(_find_material_resolver_divergence_keys(signatures, delegation_ns=delegation_ns), [])
+
+    def test_resolver_ns_outside_delegation_is_still_divergence(self):
+        from dnsrisk.risk_rules import _find_material_resolver_divergence_keys
+
+        signatures = {
+            "223.5.5.5": {"china.cn/NS": {"rcode": "NOERROR", "recordType": "NS", "values": ["NS:ns1.china.org.cn"]}},
+            "8.8.8.8": {"china.cn/NS": {"rcode": "NOERROR", "recordType": "NS", "values": ["NS:ns1.evil.example"]}},
+        }
+        delegation_ns = ["ns1.china.org.cn"]
+        self.assertEqual(
+            _find_material_resolver_divergence_keys(signatures, delegation_ns=delegation_ns),
+            ["china.cn/NS"],
+        )
