@@ -20,6 +20,7 @@ import tldextract
 
 # 离线后缀表：避免在热路径上访问公网拉取 PSL（容器内网络受限时会阻塞/超时）
 TLD_EXTRACTOR = tldextract.TLDExtract(suffix_list_urls=())
+from django.conf import settings
 from django.db import IntegrityError
 from django.utils import timezone
 
@@ -202,6 +203,13 @@ def get_method_label_by_code(method_code):
     return ""
 
 
+def _default_resolver_pool():
+    configured = getattr(settings, "DNSRISK_DEFAULT_RESOLVER_POOL", None)
+    if configured:
+        return [str(item).strip() for item in configured if str(item).strip()]
+    return list(DEFAULT_MONITOR_RESOLVER_POOL)
+
+
 def normalize_resolver_pool(primary_resolver, resolver_pool=None):
     """归一化解析器池：主解析器在前，去重后最多保留 5 个。
 
@@ -215,7 +223,7 @@ def normalize_resolver_pool(primary_resolver, resolver_pool=None):
     pool = [str(item or "").strip() for item in (resolver_pool or [])]
     pool = [item for item in pool if item]
     if not pool:
-        pool = list(DEFAULT_MONITOR_RESOLVER_POOL)
+        pool = _default_resolver_pool()
     for resolver in [primary_resolver] + pool:
         current = str(resolver or "").strip()
         if not current or current in seen:
@@ -1126,7 +1134,9 @@ def _find_material_resolver_divergence_keys(signatures):
                 query_keys.append(key)
     divergent_keys = []
     for query_key in query_keys:
-        query_signatures = [payload.get(query_key) or {} for payload in signatures.values() if payload.get(query_key) is not None]
+        query_signatures = [payload.get(query_key) for payload in signatures.values() if payload.get(query_key) is not None]
+        if len(query_signatures) < 2:
+            continue
         if _is_material_query_divergence(query_signatures):
             divergent_keys.append(query_key)
     return divergent_keys
@@ -1135,8 +1145,12 @@ def _find_material_resolver_divergence_keys(signatures):
 def probe_resolver_consensus(host, resolver_pool, timeout_seconds):
     from netprobe.services.executors import run_single_dns_query
 
+    transport = str(getattr(settings, "DNSRISK_RESOLVER_TRANSPORT", "udp") or "udp").strip().lower()
+    if transport not in {"udp", "tcp"}:
+        transport = "udp"
     signatures = OrderedDict()
     errors = []
+    unavailable_rcodes = {"TIMEOUT", "DNSERROR", "SERVFAIL", "REFUSED", "FORMERR", "AXFRERROR"}
     for resolver_ip in normalize_resolver_pool("", resolver_pool):
         resolver_signatures = OrderedDict()
         for probe in _build_resolver_consensus_plan(host):
@@ -1146,7 +1160,7 @@ def probe_resolver_consensus(host, resolver_pool, timeout_seconds):
                     record_type=probe["record_type"],
                     resolver_ip=resolver_ip,
                     timeout=timeout_seconds,
-                    transport="udp",
+                    transport=transport,
                     server_mode="resolver",
                     edns=True,
                     dnssec=False,
@@ -1158,6 +1172,30 @@ def probe_resolver_consensus(host, resolver_pool, timeout_seconds):
                         "queryName": probe["query_name"],
                         "recordType": probe["record_type"],
                         "error": str(exc),
+                    }
+                )
+                continue
+            rcode = str(result.get("rcode") or "").upper()
+            if result.get("error_kind") and not result.get("answer"):
+                # 超时/连接失败/协议错误属于解析器不可用，不计入实质性分歧
+                errors.append(
+                    {
+                        "resolver": resolver_ip,
+                        "queryName": probe["query_name"],
+                        "recordType": probe["record_type"],
+                        "error": result.get("error_message") or result.get("error_kind"),
+                        "rcode": rcode,
+                    }
+                )
+                continue
+            if rcode in unavailable_rcodes:
+                errors.append(
+                    {
+                        "resolver": resolver_ip,
+                        "queryName": probe["query_name"],
+                        "recordType": probe["record_type"],
+                        "error": result.get("error_message") or rcode,
+                        "rcode": rcode,
                     }
                 )
                 continue

@@ -159,3 +159,45 @@ class FakeIpGuardTests(TestCase):
         with self.assertRaises(ValueError):
             review_host_candidates(self.host.id, batch.id, approve=True)
         self.assertEqual(self.host.baseline_records.count(), 0)
+
+
+class ResolverConsensusNoiseTests(TestCase):
+    def setUp(self):
+        self.domain = DnsTrustDomain.objects.create(domain="resolver-test.example", environment="prod")
+        self.host = DnsTrustHost.objects.create(domain=self.domain, fqdn="www.resolver-test.example")
+
+    def test_timeout_resolver_is_not_material_divergence(self):
+        from unittest import mock
+        from dnsrisk.risk_rules import probe_resolver_consensus
+
+        def fake_query(**kwargs):
+            resolver = kwargs["resolver_ip"]
+            self.assertEqual(kwargs["transport"], "tcp")
+            if resolver == "3.3.3.3":
+                return {"rcode": "TIMEOUT", "answer": [], "error_kind": "timeout", "error_message": "timed out"}
+            return {
+                "rcode": "NOERROR",
+                "answer": ["www.resolver-test.example. 60 IN A 1.2.3.4"],
+                "error_kind": "",
+                "error_message": "",
+            }
+
+        with mock.patch("netprobe.services.executors.run_single_dns_query", side_effect=fake_query), mock.patch(
+            "dnsrisk.risk_rules.settings"
+        ) as settings_mock:
+            settings_mock.DNSRISK_RESOLVER_TRANSPORT = "tcp"
+            settings_mock.DNSRISK_DEFAULT_RESOLVER_POOL = ["1.1.1.1", "2.2.2.2", "3.3.3.3"]
+            consensus = probe_resolver_consensus(self.host, ["1.1.1.1", "2.2.2.2", "3.3.3.3"], 2)
+
+        self.assertEqual(consensus["divergence"], False)
+        self.assertEqual(consensus["divergentKeys"], [])
+        self.assertTrue(consensus["errors"])
+        self.assertEqual(consensus["errors"][0]["resolver"], "3.3.3.3")
+
+    def test_default_resolver_pool_is_configurable(self):
+        from unittest import mock
+        from dnsrisk.risk_rules import normalize_resolver_pool
+
+        with mock.patch("dnsrisk.risk_rules.settings") as settings_mock:
+            settings_mock.DNSRISK_DEFAULT_RESOLVER_POOL = ["223.5.5.5", "8.8.8.8"]
+            self.assertEqual(normalize_resolver_pool("223.5.5.5"), ["223.5.5.5", "8.8.8.8"])

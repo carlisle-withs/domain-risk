@@ -398,6 +398,13 @@ DNSRISK_PROBE_TASK_TIMEOUT_SECONDS = int(os.getenv('DNSRISK_PROBE_TASK_TIMEOUT_S
 # 若所在网络对 UDP/53 做了透明劫持（返回递归答案而非根/TLD referral），改 tcp 可拿到真实解析路径
 DNSRISK_TRACE_TRANSPORT = os.getenv('DNSRISK_TRACE_TRANSPORT', 'udp').strip().lower() or 'udp'
 DNSRISK_LATENCY_TRANSPORT = os.getenv('DNSRISK_LATENCY_TRANSPORT', DNSRISK_TRACE_TRANSPORT).strip().lower() or DNSRISK_TRACE_TRANSPORT
+# 跨解析器一致性检查的传输方式与默认解析器池（UDP/53 被劫持时改 tcp，并只保留 TCP 可达解析器）
+DNSRISK_RESOLVER_TRANSPORT = os.getenv('DNSRISK_RESOLVER_TRANSPORT', 'udp').strip().lower() or 'udp'
+DNSRISK_DEFAULT_RESOLVER_POOL = [
+    item.strip()
+    for item in os.getenv('DNSRISK_DEFAULT_RESOLVER_POOL', '223.5.5.5,119.29.29.29,180.76.76.76').split(',')
+    if item.strip()
+]
 DNSRISK_DISPATCH_MAX_WORKERS = int(os.getenv('DNSRISK_DISPATCH_MAX_WORKERS', '32'))
 # SQLite（local_demo/测试）下本地扫描线程上限：探测线程只做网络探测、不写库，不需要强制单线程
 DNSRISK_SQLITE_MAX_WORKERS = int(os.getenv('DNSRISK_SQLITE_MAX_WORKERS', '32'))
