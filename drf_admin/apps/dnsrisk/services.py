@@ -388,7 +388,7 @@ def get_probe_dispatch_app():
         if _PROBE_DISPATCH_APP is not None:
             return _PROBE_DISPATCH_APP
         broker_url, result_backend = _probe_dispatch_backend_urls()
-        app = Celery("dnsrisk_probe_dispatch")
+        app = Celery("dnsrisk_probe_dispatch", set_as_current=False)
         app.conf.update(
             broker_url=broker_url,
             result_backend=result_backend,
@@ -2130,6 +2130,9 @@ def _wait_for_remote_task_result(async_result, timeout_seconds):
     backend = async_result.backend
     while True:
         meta = backend.get_task_meta(async_result.id, cache=False)
+        if not isinstance(meta, dict):
+            # 兼容测试/自定义 AsyncResult，不返回标准 meta 时回退到 Celery 原生 get
+            return async_result.get(timeout=timeout_seconds)
         status = str(meta.get("status") or "").upper()
         if status == "SUCCESS":
             return meta.get("result")
