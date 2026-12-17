@@ -1555,6 +1555,17 @@ def collect_dnssec_validation(zone_domain, resolver_ip="", timeout=3, transport=
             result["reasons"] = ["missing_dnskey"] + dnskey_query_errors[:2]
             return result
         result["dnskeyCount"] = len(dnskey_rrset)
+        supported_algorithms = {5, 7, 8, 10, 13, 14}
+        algorithms = {
+            int(getattr(key, "algorithm", 0) or 0)
+            for key in dnskey_rrset
+            if getattr(key, "algorithm", None) is not None
+        }
+        unsupported = sorted(algorithms - supported_algorithms)
+        if unsupported:
+            result["status"] = "incomplete"
+            result["reasons"] = ["unsupported_algorithm_%s" % ",".join(str(item) for item in unsupported)]
+            return result
         if not _dnssec_ds_matches_key(zone_name, ds_rrset, dnskey_rrset):
             result["status"] = "invalid"
             result["reasons"] = ["ds_dnskey_mismatch"]
@@ -1566,8 +1577,13 @@ def collect_dnssec_validation(zone_domain, resolver_ip="", timeout=3, transport=
         keys = {zone_name: dnskey_rrset}
         ok, reason = _dnssec_validate_rrset(dnskey_rrset, dnskey_sig, keys)
         if not ok:
-            result["status"] = "invalid"
-            result["reasons"] = ["dnskey_rrsig_invalid", reason]
+            lowered = str(reason or "").lower()
+            if "unknown algorithm" in lowered or "unsupported" in lowered or "requires python" in lowered:
+                result["status"] = "incomplete"
+                result["reasons"] = ["validation_unavailable", reason]
+            else:
+                result["status"] = "invalid"
+                result["reasons"] = ["dnskey_rrsig_invalid", reason]
             return result
         zone_rrset_validated = False
         zone_reasons = []
@@ -1591,6 +1607,11 @@ def collect_dnssec_validation(zone_domain, resolver_ip="", timeout=3, transport=
             if ok:
                 zone_rrset_validated = True
                 break
+            lowered = str(reason or "").lower()
+            if "unknown algorithm" in lowered or "unsupported" in lowered or "requires python" in lowered:
+                result["status"] = "incomplete"
+                result["reasons"] = ["validation_unavailable", reason]
+                return result
             zone_reasons.append("%s_rrsig_invalid:%s" % (label, reason))
         if not zone_rrset_validated:
             result["status"] = "invalid"
