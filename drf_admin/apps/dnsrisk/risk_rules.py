@@ -717,7 +717,10 @@ def _historical_method_evidence(snapshot, method_code, target_ip, limit=20):
         return []
     history_queryset = DnsBatchScanResult.objects.filter(
         host_id=snapshot.host_id,
-        status=DnsBatchScanResult.STATUS_NORMAL,
+        status__in=[
+            DnsBatchScanResult.STATUS_NORMAL,
+            DnsBatchScanResult.STATUS_INSUFFICIENT_BASELINE,
+        ],
         snapshot_id__isnull=False,
     )
     current_egress_version = get_dnsrisk_egress_version()

@@ -656,6 +656,43 @@ class EgressVersionAndDelegationTests(TestCase):
             rows = _historical_method_evidence(new_snapshot, "latency_distribution_analysis", "1.1.1.1")
         self.assertEqual(rows, [])
 
+    def test_insufficient_baseline_result_can_seed_method_history(self):
+        from django.test import override_settings
+        from dnsrisk.models import (
+            DnsBatchScanJob, DnsBatchScanResult, DnsObservationMethodEvidence,
+            DnsObservationSnapshot, DnsTrustDomain, DnsTrustHost,
+        )
+        from dnsrisk.risk_rules import _historical_method_evidence
+
+        domain = DnsTrustDomain.objects.create(domain="history2.example.com", environment="prod")
+        host = DnsTrustHost.objects.create(domain=domain, fqdn="history2.example.com", baseline_status=DnsTrustHost.STATUS_TRUSTED)
+        job = DnsBatchScanJob.objects.create(environment="prod", status="completed")
+        historical_snapshot = DnsObservationSnapshot.objects.create(
+            host=host, fqdn="history2.example.com", egress_version="v3", flags_text="{}"
+        )
+        current_snapshot = DnsObservationSnapshot.objects.create(
+            host=host, fqdn="history2.example.com", egress_version="v3", flags_text="{}"
+        )
+        DnsBatchScanResult.objects.create(
+            job=job,
+            host=host,
+            snapshot=historical_snapshot,
+            status=DnsBatchScanResult.STATUS_INSUFFICIENT_BASELINE,
+        )
+        DnsObservationMethodEvidence.objects.create(
+            snapshot=historical_snapshot,
+            host=host,
+            method_code="latency_distribution_analysis",
+            target_ip="1.1.1.1",
+            status="success",
+            egress_version="v3",
+            metrics_text='{"avgMs": 10, "p95Ms": 20}',
+            evidence_text="{}",
+        )
+        with override_settings(DNSRISK_EGRESS_VERSION="v3"):
+            rows = _historical_method_evidence(current_snapshot, "latency_distribution_analysis", "1.1.1.1")
+        self.assertEqual(len(rows), 1)
+
     def test_authoritative_ns_resolution_failure_does_not_abort_probe_step(self):
         from unittest import mock
         from netprobe.services.executors import run_single_dns_query
