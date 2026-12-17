@@ -652,3 +652,20 @@ class EgressVersionAndDelegationTests(TestCase):
         with override_settings(DNSRISK_EGRESS_VERSION="new-v2"):
             rows = _historical_method_evidence(new_snapshot, "latency_distribution_analysis", "1.1.1.1")
         self.assertEqual(rows, [])
+
+    def test_authoritative_ns_resolution_failure_does_not_abort_probe_step(self):
+        from unittest import mock
+        from netprobe.services.executors import run_single_dns_query
+
+        with mock.patch("netprobe.services.executors.resolve_authoritative_server", side_effect=RuntimeError("NS NoAnswer")):
+            result = run_single_dns_query(
+                query_name="onlinedown.net",
+                record_type="AXFR",
+                resolver_ip="223.5.5.5",
+                timeout=1,
+                transport="tcp",
+                server_mode="authoritative",
+            )
+        self.assertFalse(result["success"])
+        self.assertEqual(result["rcode"], "AXFRERROR")
+        self.assertIn("NS NoAnswer", result["error_message"])

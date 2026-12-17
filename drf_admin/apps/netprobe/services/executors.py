@@ -1439,10 +1439,10 @@ def detect_dns_error_kind(error_message, rcode="DNSERROR"):
 
 def run_single_dns_query(query_name, record_type, resolver_ip, timeout, transport, server_mode, edns=True, dnssec=False, recursion_desired=True):
     if record_type == "AXFR":
-        server = resolver_ip if server_mode == "resolver" else resolve_authoritative_server(query_name, resolver_ip, timeout)
-        server, server_port = split_dns_server(server)
         started = time.time()
         try:
+            server = resolver_ip if server_mode == "resolver" else resolve_authoritative_server(query_name, resolver_ip, timeout)
+            server, server_port = split_dns_server(server)
             transfer = dns.query.xfr(server, query_name, timeout=timeout, lifetime=timeout, port=server_port)
             zone = dns.zone.from_xfr(transfer, relativize=False)
             answer_lines = []
@@ -1482,8 +1482,6 @@ def run_single_dns_query(query_name, record_type, resolver_ip, timeout, transpor
                 "server_mode": server_mode,
             }
 
-    server = resolver_ip if server_mode == "resolver" else resolve_authoritative_server(query_name, resolver_ip, timeout)
-    server, server_port = split_dns_server(server)
     query = dns.message.make_query(
         query_name,
         dns.rdatatype.from_text(record_type),
@@ -1494,6 +1492,8 @@ def run_single_dns_query(query_name, record_type, resolver_ip, timeout, transpor
         query.flags &= ~dns.flags.RD
     started = time.time()
     try:
+        server = resolver_ip if server_mode == "resolver" else resolve_authoritative_server(query_name, resolver_ip, timeout)
+        server, server_port = split_dns_server(server)
         response = dns.query.tcp(query, server, timeout=timeout, port=server_port) if transport == "tcp" else dns.query.udp(query, server, timeout=timeout, port=server_port)
         latency_ms = round((time.time() - started) * 1000, 2)
         answer_lines = rrset_lines(response.answer)
