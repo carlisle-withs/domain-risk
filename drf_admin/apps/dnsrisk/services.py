@@ -368,6 +368,9 @@ def get_probe_dispatch_app():
             result_serializer="json",
             accept_content=["json"],
             enable_utc=False,
+            # 默认 result_backend_thread_safe=False 时 app._backend 存在线程局部变量里，
+            # 后台线程会各自退回 django-db；必须开启为进程共享缓存，Remote 扫描线程才都拿到 Redis 后端。
+            result_backend_thread_safe=True,
         )
         # Celery 的 Settings.result_backend 属性会优先读取环境变量 CELERY_RESULT_BACKEND；
         # 后端容器里该变量是 django-db，仅 update conf 无法覆盖。这里显式按 probe 结果后端
