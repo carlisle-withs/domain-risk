@@ -1429,7 +1429,9 @@ def resolve_authoritative_server(query_name, resolver_ip, timeout):
 def _dnssec_find_rrset_and_rrsig(response, qname, rrtype):
     target = None
     sigset = None
-    expected_name = qname.to_text().lower() if hasattr(qname, "to_text") else str(qname or "").strip().rstrip(".").lower()
+    expected_name = normalize_dns_name(
+        qname.to_text() if hasattr(qname, "to_text") else str(qname or "")
+    )
     for rrset in response.answer:
         if normalize_dns_name(rrset.name.to_text()) != expected_name:
             continue
