@@ -514,16 +514,23 @@ def _build_resolution_path_evidence(snapshot, zone_domain, baseline_ns_names, ba
     )
 
     reasons = []
-    if trace_status in {"failed", "error"}:
-        reasons.append("critical_path_failed")
-    recovered_hops = _trace_recovered_hop_indexes(trace)
-    for error in errors:
-        if error.get("hop") in recovered_hops:
-            continue
-        error_type = str(error.get("type") or "").lower()
-        error_role = str(error.get("role") or "")
-        if error_type in {"timeout", "servfail", "refused", "connection_refused", "timeouterror", "dns_error"}:
-            reasons.append("%s_%s" % (error_role or "path", error_type))
+    network_error_types = {"timeout", "servfail", "refused", "connection_refused", "timeouterror", "dns_error"}
+    network_errors_only = bool(errors) and all(str(error.get("type") or "").lower() in network_error_types for error in errors)
+    trace_insufficient = not terminal_ips and (trace_status in {"failed", "error"} or network_errors_only)
+    if trace_insufficient:
+        # 只有网络超时/连接失败、没有拿到任何权威终端 IP：属于探测环境不可达，不能判解析路径异常
+        evidence["traceInsufficient"] = True
+    else:
+        if trace_status in {"failed", "error"}:
+            reasons.append("critical_path_failed")
+        recovered_hops = _trace_recovered_hop_indexes(trace)
+        for error in errors:
+            if error.get("hop") in recovered_hops:
+                continue
+            error_type = str(error.get("type") or "").lower()
+            error_role = str(error.get("role") or "")
+            if error_type in network_error_types:
+                reasons.append("%s_%s" % (error_role or "path", error_type))
     if baseline_ns and terminal_ns and _ns_sets_materially_differ(baseline_ns, terminal_ns, zone_domain):
         reasons.append("terminal_ns_mismatch")
     if baseline_ips and terminal_ips and set(baseline_ips).isdisjoint(set(terminal_ips)):

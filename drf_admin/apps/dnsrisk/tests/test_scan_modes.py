@@ -242,3 +242,41 @@ class ResolverConsensusMalformedNsTests(TestCase):
 
         self.assertFalse(consensus["divergence"])
         self.assertEqual(consensus["divergentKeys"], [])
+
+
+class NetworkTimeoutPathTests(TestCase):
+    def test_auth_timeout_without_terminal_ips_is_not_path_anomaly(self):
+        from dnsrisk.risk_rules import _build_resolution_path_evidence
+
+        class Snap:
+            flags = {
+                "resolutionTrace": {
+                    "status": "failed",
+                    "terminalNs": ["ns1.example."],
+                    "terminalIps": [],
+                    "errors": [{"hop": 3, "role": "auth", "type": "timeout"}],
+                    "hops": [],
+                }
+            }
+
+        hit, evidence, _summary = _build_resolution_path_evidence(Snap(), "example.com", ["ns1.example"], [])
+        self.assertFalse(hit)
+        self.assertTrue(evidence.get("traceInsufficient"))
+
+    def test_complete_terminal_ip_mismatch_is_still_path_anomaly(self):
+        from dnsrisk.risk_rules import _build_resolution_path_evidence
+
+        class Snap:
+            flags = {
+                "resolutionTrace": {
+                    "status": "complete",
+                    "terminalNs": ["ns1.example."],
+                    "terminalIps": ["2.2.2.2"],
+                    "errors": [],
+                    "hops": [],
+                }
+            }
+
+        hit, evidence, _summary = _build_resolution_path_evidence(Snap(), "example.com", ["ns1.example"], ["1.1.1.1"])
+        self.assertTrue(hit)
+        self.assertIn("terminal_ip_mismatch", evidence["traceMismatchReasons"])

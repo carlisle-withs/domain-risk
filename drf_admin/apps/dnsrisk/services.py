@@ -907,29 +907,37 @@ def import_trust_manifest(manifest_text, format_code="auto", source_label="", re
     }
 
 
-def build_host_discovery_plan(host):
+def _configured_query_transport():
+    transport = str(getattr(settings, "DNSRISK_QUERY_TRANSPORT", "udp") or "udp").strip().lower()
+    return transport if transport in {"udp", "tcp"} else "udp"
+
+
+def build_host_discovery_plan(host, transport=None):
     zone_domain = normalize_name(host.domain.domain)
     role_notes = str(host.notes or "").lower()
     is_apex = normalize_name(host.fqdn) == zone_domain
     is_ns_host = "role=ns_host" in role_notes or role_notes.startswith("ns host") or host.fqdn.startswith("ns")
+    transport = str(transport or _configured_query_transport()).strip().lower()
+    if transport not in {"udp", "tcp"}:
+        transport = "udp"
     if is_apex:
         return [
-            {"query_name": zone_domain, "record_type": "A", "transport": "udp", "server_mode": "resolver"},
-            {"query_name": zone_domain, "record_type": "AAAA", "transport": "udp", "server_mode": "resolver"},
-            {"query_name": zone_domain, "record_type": "NS", "transport": "udp", "server_mode": "resolver"},
-            {"query_name": zone_domain, "record_type": "SOA", "transport": "udp", "server_mode": "resolver"},
-            {"query_name": zone_domain, "record_type": "A", "transport": "udp", "server_mode": "resolver", "random_label": True},
+            {"query_name": zone_domain, "record_type": "A", "transport": transport, "server_mode": "resolver"},
+            {"query_name": zone_domain, "record_type": "AAAA", "transport": transport, "server_mode": "resolver"},
+            {"query_name": zone_domain, "record_type": "NS", "transport": transport, "server_mode": "resolver"},
+            {"query_name": zone_domain, "record_type": "SOA", "transport": transport, "server_mode": "resolver"},
+            {"query_name": zone_domain, "record_type": "A", "transport": transport, "server_mode": "resolver", "random_label": True},
             {"query_name": zone_domain, "record_type": "AXFR", "transport": "tcp", "server_mode": "authoritative"},
         ]
     if is_ns_host:
         return [
-            {"query_name": host.fqdn, "record_type": "A", "transport": "udp", "server_mode": "resolver"},
-            {"query_name": host.fqdn, "record_type": "AAAA", "transport": "udp", "server_mode": "resolver"},
+            {"query_name": host.fqdn, "record_type": "A", "transport": transport, "server_mode": "resolver"},
+            {"query_name": host.fqdn, "record_type": "AAAA", "transport": transport, "server_mode": "resolver"},
         ]
     return [
-        {"query_name": host.fqdn, "record_type": "A", "transport": "udp", "server_mode": "resolver"},
-        {"query_name": host.fqdn, "record_type": "AAAA", "transport": "udp", "server_mode": "resolver"},
-        {"query_name": host.fqdn, "record_type": "CNAME", "transport": "udp", "server_mode": "resolver"},
+        {"query_name": host.fqdn, "record_type": "A", "transport": transport, "server_mode": "resolver"},
+        {"query_name": host.fqdn, "record_type": "AAAA", "transport": transport, "server_mode": "resolver"},
+        {"query_name": host.fqdn, "record_type": "CNAME", "transport": transport, "server_mode": "resolver"},
     ]
 
 
@@ -1545,25 +1553,28 @@ def bulk_review_host_candidates(
     }
 
 
-def build_batch_scan_query_plan(host):
+def build_batch_scan_query_plan(host, transport=None):
     zone_domain = normalize_name(host.domain.domain)
     fqdn = normalize_name(host.fqdn)
+    transport = str(transport or _configured_query_transport()).strip().lower()
+    if transport not in {"udp", "tcp"}:
+        transport = "udp"
     if fqdn == zone_domain:
         return [
-            {"query_name": zone_domain, "record_type": "A", "transport": "udp", "server_mode": "resolver"},
-            {"query_name": zone_domain, "record_type": "AAAA", "transport": "udp", "server_mode": "resolver"},
-            {"query_name": zone_domain, "record_type": "NS", "transport": "udp", "server_mode": "resolver"},
-            {"query_name": zone_domain, "record_type": "SOA", "transport": "udp", "server_mode": "resolver"},
+            {"query_name": zone_domain, "record_type": "A", "transport": transport, "server_mode": "resolver"},
+            {"query_name": zone_domain, "record_type": "AAAA", "transport": transport, "server_mode": "resolver"},
+            {"query_name": zone_domain, "record_type": "NS", "transport": transport, "server_mode": "resolver"},
+            {"query_name": zone_domain, "record_type": "SOA", "transport": transport, "server_mode": "resolver"},
         ]
     if _is_ns_host(host):
         return [
-            {"query_name": fqdn, "record_type": "A", "transport": "udp", "server_mode": "resolver"},
-            {"query_name": fqdn, "record_type": "AAAA", "transport": "udp", "server_mode": "resolver"},
+            {"query_name": fqdn, "record_type": "A", "transport": transport, "server_mode": "resolver"},
+            {"query_name": fqdn, "record_type": "AAAA", "transport": transport, "server_mode": "resolver"},
         ]
     return [
-        {"query_name": fqdn, "record_type": "A", "transport": "udp", "server_mode": "resolver"},
-        {"query_name": fqdn, "record_type": "AAAA", "transport": "udp", "server_mode": "resolver"},
-        {"query_name": fqdn, "record_type": "CNAME", "transport": "udp", "server_mode": "resolver"},
+        {"query_name": fqdn, "record_type": "A", "transport": transport, "server_mode": "resolver"},
+        {"query_name": fqdn, "record_type": "AAAA", "transport": transport, "server_mode": "resolver"},
+        {"query_name": fqdn, "record_type": "CNAME", "transport": transport, "server_mode": "resolver"},
     ]
 
 

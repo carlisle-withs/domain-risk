@@ -400,6 +400,8 @@ DNSRISK_TRACE_TRANSPORT = os.getenv('DNSRISK_TRACE_TRANSPORT', 'udp').strip().lo
 DNSRISK_LATENCY_TRANSPORT = os.getenv('DNSRISK_LATENCY_TRANSPORT', DNSRISK_TRACE_TRANSPORT).strip().lower() or DNSRISK_TRACE_TRANSPORT
 # 跨解析器一致性检查的传输方式与默认解析器池（UDP/53 被劫持时改 tcp，并只保留 TCP 可达解析器）
 DNSRISK_RESOLVER_TRANSPORT = os.getenv('DNSRISK_RESOLVER_TRANSPORT', 'udp').strip().lower() or 'udp'
+# 扫描主查询计划 / 发现计划的 DNS 传输方式：udp（默认）或 tcp
+DNSRISK_QUERY_TRANSPORT = os.getenv('DNSRISK_QUERY_TRANSPORT', 'udp').strip().lower() or 'udp'
 DNSRISK_DEFAULT_RESOLVER_POOL = [
     item.strip()
     for item in os.getenv('DNSRISK_DEFAULT_RESOLVER_POOL', '223.5.5.5,119.29.29.29,180.76.76.76').split(',')

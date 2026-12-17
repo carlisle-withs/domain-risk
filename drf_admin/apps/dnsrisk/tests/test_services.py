@@ -411,7 +411,7 @@ class DnsRiskServicesTestCase(TestCase):
         verdict = DnsRiskVerdictLatest.objects.get(host=snapshot.host, risk_type="resolution_path_anomaly")
         self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
 
-    def test_resolution_trace_failure_marks_anomaly_with_method(self):
+    def test_resolution_trace_network_timeout_is_insufficient_not_anomaly(self):
         snapshot = self._create_trace_snapshot(
             {
                 "status": "failed",
@@ -423,11 +423,9 @@ class DnsRiskServicesTestCase(TestCase):
         )
         evaluate_snapshot(snapshot, allowed_risks=["resolution_path_anomaly"])
         verdict = DnsRiskVerdictLatest.objects.get(host=snapshot.host, risk_type="resolution_path_anomaly")
-        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_SUSPICIOUS)
-        self.assertIn("critical_path_failed", verdict.evidence["traceMismatchReasons"])
-        summary = dnsrisk_services._serialize_verdict_summary(verdict)
-        self.assertEqual(summary["methodCode"], "resolution_path_analysis")
-        self.assertEqual(summary["methodLabel"], "解析路径分析")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
+        self.assertEqual(verdict.evidence["traceMismatchReasons"], [])
+        self.assertTrue(verdict.evidence.get("traceInsufficient"))
 
     def test_resolution_trace_terminal_ns_mismatch_marks_anomaly(self):
         snapshot = self._create_trace_snapshot(
@@ -519,7 +517,7 @@ class DnsRiskServicesTestCase(TestCase):
         self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
         self.assertEqual(verdict.evidence["traceMismatchReasons"], [])
 
-    def test_resolution_trace_whole_hop_timeout_still_marks_anomaly(self):
+    def test_resolution_trace_whole_hop_timeout_is_insufficient_not_anomaly(self):
         snapshot = self._create_trace_snapshot(
             {
                 "status": "failed",
@@ -538,8 +536,9 @@ class DnsRiskServicesTestCase(TestCase):
         )
         evaluate_snapshot(snapshot, allowed_risks=["resolution_path_anomaly"])
         verdict = DnsRiskVerdictLatest.objects.get(host=snapshot.host, risk_type="resolution_path_anomaly")
-        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_SUSPICIOUS)
-        self.assertEqual(verdict.evidence["traceMismatchReasons"], ["critical_path_failed", "root_timeout"])
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
+        self.assertEqual(verdict.evidence["traceMismatchReasons"], [])
+        self.assertTrue(verdict.evidence.get("traceInsufficient"))
 
     def test_resolution_trace_terminal_ns_prefers_authoritative_ns(self):
         snapshot = self._create_trace_snapshot(
