@@ -284,6 +284,12 @@ class DnsBatchScanJobCreateSerializer(serializers.Serializer):
     resolver_pool = serializers.ListField(child=serializers.CharField(), required=False, default=list)
     timeout = serializers.FloatField(required=False, default=3)
     concurrency = serializers.IntegerField(required=False, allow_null=True, default=None, min_value=0, max_value=128)
+    analysis_mode = serializers.ChoiceField(
+        choices=DnsBatchScanJob.ANALYSIS_MODE_CHOICES,
+        required=False,
+        default=DnsBatchScanJob.ANALYSIS_MODE_DEEP,
+    )
+    route_sample_percent = serializers.IntegerField(required=False, min_value=0, max_value=100, default=100)
     keyword = serializers.CharField(required=False, allow_blank=True, default="")
     limit = serializers.IntegerField(required=False, min_value=1, max_value=5000)
 
@@ -304,6 +310,8 @@ class DnsBatchScanJobSerializer(serializers.ModelSerializer):
             "resolver_ip",
             "timeout_seconds",
             "concurrency",
+            "analysis_mode",
+            "route_sample_percent",
             "total_domains",
             "total_hosts",
             "processed_hosts",

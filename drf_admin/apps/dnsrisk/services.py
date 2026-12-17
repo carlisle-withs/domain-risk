@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import statistics
@@ -1575,8 +1576,22 @@ def _build_scan_result_defaults(job, host, snapshot, result_payload, suspicious_
     }
 
 
+def _should_run_route_path_analysis(job, host):
+    if str(getattr(job, "analysis_mode", "") or DnsBatchScanJob.ANALYSIS_MODE_DEEP).strip().lower() == DnsBatchScanJob.ANALYSIS_MODE_FAST:
+        return False
+    percent = getattr(job, "route_sample_percent", 100)
+    percent = 100 if percent is None else max(0, min(100, int(percent)))
+    if percent >= 100:
+        return True
+    if percent <= 0:
+        return False
+    fqdn = str(getattr(host, "fqdn", "") or "").strip().lower()
+    bucket = int(hashlib.sha1(fqdn.encode("utf-8")).hexdigest(), 16) % 100
+    return bucket < percent
+
+
 def _build_scan_probe_options(job, host):
-    return {
+    options = {
         "resolver": job.resolver_ip,
         "record_type": "A",
         "timeout": job.timeout_seconds,
@@ -1586,6 +1601,20 @@ def _build_scan_probe_options(job, host):
         "hostId": host.id,
         "query_plan": build_batch_scan_query_plan(host),
     }
+    analysis_mode = str(getattr(job, "analysis_mode", "") or DnsBatchScanJob.ANALYSIS_MODE_DEEP).strip().lower()
+    if analysis_mode == DnsBatchScanJob.ANALYSIS_MODE_FAST:
+        # 快速模式：只做主查询/基线比对/跨解析器复核，跳过解析路径追踪、延迟分布与 MTR 路由
+        options.update(
+            {
+                "trace_resolution_path": False,
+                "authority_method_analysis": False,
+                "route_path_analysis": False,
+                "latency_sample_count": 1,
+            }
+        )
+    else:
+        options["route_path_analysis"] = _should_run_route_path_analysis(job, host)
+    return options
 
 
 def _build_scan_probe_task(job, host):
@@ -2283,8 +2312,16 @@ def create_scan_job(
     requested_by=None,
     auto_start=True,
     extra_filters=None,
+    analysis_mode=DnsBatchScanJob.ANALYSIS_MODE_DEEP,
+    route_sample_percent=100,
 ):
     normalized_concurrency = max(1, int(concurrency or 0)) if concurrency else get_dnsrisk_recommended_scan_concurrency(default_value=10)
+    normalized_analysis_mode = str(analysis_mode or DnsBatchScanJob.ANALYSIS_MODE_DEEP).strip().lower()
+    if normalized_analysis_mode not in {DnsBatchScanJob.ANALYSIS_MODE_DEEP, DnsBatchScanJob.ANALYSIS_MODE_FAST}:
+        raise ValueError("analysis_mode 仅支持 deep/fast")
+    normalized_route_sample_percent = max(0, min(100, int(route_sample_percent if route_sample_percent is not None else 100)))
+    if normalized_analysis_mode == DnsBatchScanJob.ANALYSIS_MODE_FAST:
+        normalized_route_sample_percent = 0
     queryset = _build_scan_job_queryset(environment=environment, domain_ids=domain_ids, host_ids=host_ids, keyword=keyword)
     normalized_limit = max(1, int(limit)) if limit else None
     if normalized_limit and not host_ids:
@@ -2309,6 +2346,8 @@ def create_scan_job(
         "keyword": str(keyword or ""),
         "limit": int(limit or 0),
         "stableRisks": STABLE_BATCH_RISKS,
+        "analysisMode": normalized_analysis_mode,
+        "routeSamplePercent": normalized_route_sample_percent,
     }
     if extra_filters:
         filters_payload.update(dict(extra_filters or {}))
@@ -2320,6 +2359,8 @@ def create_scan_job(
         resolver_ip=str(resolver or "8.8.8.8"),
         timeout_seconds=float(timeout or 3),
         concurrency=normalized_concurrency,
+        analysis_mode=normalized_analysis_mode,
+        route_sample_percent=normalized_route_sample_percent,
         total_domains=len(domain_names),
         total_hosts=len(selected_host_ids),
         summary_message="待执行：%s 个域名 / %s 个主机" % (len(domain_names), len(selected_host_ids)),

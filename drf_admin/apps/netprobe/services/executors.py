@@ -1,9 +1,11 @@
+import copy
 import json
 import platform
 import re
 import socket
 import statistics
 import subprocess
+import threading
 import time
 from hashlib import sha256
 from urllib.parse import urlparse
@@ -67,6 +69,55 @@ PUBLIC_ROOT_HINTS = [
     "202.12.27.33",
 ]
 LAB_TRACE_ROOTS = {"test": ["10.250.30.54"]}
+
+# 终端权威 IP 的方法证据（延迟分布 / MTR 路由）缓存：
+# 同一扫描批次里大量域名共用同一组权威 NS/IP，按终端 IP 复用结果避免重复执行 MTR。
+METHOD_EVIDENCE_CACHE_TTL_SECONDS = 300
+_METHOD_EVIDENCE_CACHE = {}
+_METHOD_EVIDENCE_INFLIGHT = {}
+_METHOD_EVIDENCE_CACHE_LOCK = threading.Lock()
+
+
+def clear_method_evidence_cache():
+    with _METHOD_EVIDENCE_CACHE_LOCK:
+        _METHOD_EVIDENCE_CACHE.clear()
+        _METHOD_EVIDENCE_INFLIGHT.clear()
+
+
+def _get_or_compute_method_evidence(cache_key, factory, ttl=METHOD_EVIDENCE_CACHE_TTL_SECONDS):
+    """线程安全 + 同 key 单飞：并发请求同一终端 IP 时只计算一次，其余线程等待复用结果。"""
+    now = time.monotonic()
+    with _METHOD_EVIDENCE_CACHE_LOCK:
+        entry = _METHOD_EVIDENCE_CACHE.get(cache_key)
+        if entry and entry[0] > now:
+            return copy.deepcopy(entry[1])
+        event = _METHOD_EVIDENCE_INFLIGHT.get(cache_key)
+        if event is None:
+            event = threading.Event()
+            _METHOD_EVIDENCE_INFLIGHT[cache_key] = event
+            owner = True
+        else:
+            owner = False
+    if not owner:
+        event.wait(timeout=120)
+        with _METHOD_EVIDENCE_CACHE_LOCK:
+            entry = _METHOD_EVIDENCE_CACHE.get(cache_key)
+            if entry and entry[0] > time.monotonic():
+                return copy.deepcopy(entry[1])
+        return factory()
+    try:
+        result = factory()
+        with _METHOD_EVIDENCE_CACHE_LOCK:
+            if len(_METHOD_EVIDENCE_CACHE) > 4096:
+                current = time.monotonic()
+                for key in [k for k, value in _METHOD_EVIDENCE_CACHE.items() if value[0] <= current]:
+                    _METHOD_EVIDENCE_CACHE.pop(key, None)
+            _METHOD_EVIDENCE_CACHE[cache_key] = (time.monotonic() + float(ttl or METHOD_EVIDENCE_CACHE_TTL_SECONDS), copy.deepcopy(result))
+        return result
+    finally:
+        with _METHOD_EVIDENCE_CACHE_LOCK:
+            _METHOD_EVIDENCE_INFLIGHT.pop(cache_key, None)
+        event.set()
 
 
 def normalize_trace_root_servers(values):
@@ -223,6 +274,7 @@ def clean_dns_probe_options(target, options):
         "trace_max_hops": max(1, min(8, int(options.get("trace_max_hops", 8) or 8))),
         "trace_max_ns_per_hop": max(1, min(3, int(options.get("trace_max_ns_per_hop", 3) or 3))),
         "authority_method_analysis": bool(options.get("authority_method_analysis", options.get("compare_with_trust", False))),
+        "route_path_analysis": bool(options.get("route_path_analysis", True)),
         "latency_sample_count": max(1, min(5, int(options.get("latency_sample_count", 5) or 5))),
         "route_max_hops": max(3, min(30, int(options.get("route_max_hops", 16) or 16))),
         "trust_context": options.get("trust_context") if isinstance(options.get("trust_context"), dict) else None,
@@ -905,22 +957,44 @@ def execute_dns_probe(target, options, region=None, node=None):
             raw_output_parts.append(";; RESOLUTION TRACE\n%s" % resolution_trace["rawSummary"])
         if cleaned.get("authority_method_analysis"):
             authority_target = _first_authority_target(resolution_trace)
-            latency_evidence = collect_authority_latency_distribution(
-                host_target,
-                cleaned["record_type"],
-                authority_target,
-                cleaned["timeout"],
-                cleaned.get("latency_sample_count") or 5,
-            )
-            route_evidence = collect_authority_route_path(
-                authority_target,
-                cleaned["timeout"],
-                cleaned.get("route_max_hops") or 16,
-            )
-            authority_method_evidence = [latency_evidence, route_evidence]
+            terminal_ip = str(authority_target.get("targetIp") or "").strip()
+            sample_count = cleaned.get("latency_sample_count") or 5
+            if terminal_ip:
+                latency_evidence = _get_or_compute_method_evidence(
+                    ("latency_distribution_analysis", terminal_ip, cleaned["timeout"], sample_count),
+                    lambda: collect_authority_latency_distribution(
+                        host_target,
+                        cleaned["record_type"],
+                        authority_target,
+                        cleaned["timeout"],
+                        sample_count,
+                    ),
+                )
+            else:
+                latency_evidence = collect_authority_latency_distribution(
+                    host_target,
+                    cleaned["record_type"],
+                    authority_target,
+                    cleaned["timeout"],
+                    sample_count,
+                )
+            latency_evidence["targetName"] = authority_target.get("targetName") or latency_evidence.get("targetName") or ""
+            authority_method_evidence = [latency_evidence]
+            route_evidence = None
+            if cleaned.get("route_path_analysis", True):
+                route_max_hops = cleaned.get("route_max_hops") or 16
+                if terminal_ip:
+                    route_evidence = _get_or_compute_method_evidence(
+                        ("route_path_analysis", terminal_ip, cleaned["timeout"], route_max_hops),
+                        lambda: collect_authority_route_path(authority_target, cleaned["timeout"], route_max_hops),
+                    )
+                else:
+                    route_evidence = collect_authority_route_path(authority_target, cleaned["timeout"], route_max_hops)
+                route_evidence["targetName"] = authority_target.get("targetName") or route_evidence.get("targetName") or ""
+                authority_method_evidence.append(route_evidence)
             if latency_evidence.get("summary"):
                 raw_output_parts.append(";; LATENCY DISTRIBUTION\n%s" % latency_evidence["summary"])
-            if route_evidence.get("summary"):
+            if route_evidence and route_evidence.get("summary"):
                 raw_output_parts.append(";; ROUTE PATH\n%s" % route_evidence["summary"])
 
     finished_at = timezone_now()

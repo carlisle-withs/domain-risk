@@ -8,7 +8,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_jwt.authentication import JSONWebTokenAuthentication
 
-from dnsrisk.models import DnsTrustCandidateRecord, DnsTrustDomain, DnsTrustHost, DnsTrustRecordBaseline
+from dnsrisk.models import DnsBatchScanJob, DnsTrustCandidateRecord, DnsTrustDomain, DnsTrustHost, DnsTrustRecordBaseline
 from dnsrisk.reporting import (
     DnsRiskReportContextBuildError,
     DnsRiskReportDependencyUnavailable,
@@ -374,6 +374,8 @@ class ScanJobListCreateAPIView(BaseDnsTrustAPIView):
             resolver_pool=serializer.validated_data.get("resolver_pool") or [],
             timeout=serializer.validated_data.get("timeout", 3),
             concurrency=serializer.validated_data.get("concurrency"),
+            analysis_mode=serializer.validated_data.get("analysis_mode", DnsBatchScanJob.ANALYSIS_MODE_DEEP),
+            route_sample_percent=serializer.validated_data.get("route_sample_percent", 100),
             keyword=serializer.validated_data.get("keyword", ""),
             limit=serializer.validated_data.get("limit"),
             requested_by=request.user,

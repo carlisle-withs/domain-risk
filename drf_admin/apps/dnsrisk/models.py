@@ -513,6 +513,12 @@ class DnsBatchScanJob(BaseModel, JsonTextMixin):
         (STATUS_COMPLETED, "已完成"),
         (STATUS_FAILED, "失败"),
     )
+    ANALYSIS_MODE_DEEP = "deep"
+    ANALYSIS_MODE_FAST = "fast"
+    ANALYSIS_MODE_CHOICES = (
+        (ANALYSIS_MODE_DEEP, "深度分析"),
+        (ANALYSIS_MODE_FAST, "快速扫描"),
+    )
 
     environment = models.CharField(
         max_length=16,
@@ -532,6 +538,13 @@ class DnsBatchScanJob(BaseModel, JsonTextMixin):
     resolver_ip = models.CharField(max_length=64, default="8.8.8.8", verbose_name="解析器")
     timeout_seconds = models.FloatField(default=3, verbose_name="超时秒数")
     concurrency = models.PositiveIntegerField(default=10, verbose_name="并发数")
+    analysis_mode = models.CharField(
+        max_length=16,
+        choices=ANALYSIS_MODE_CHOICES,
+        default=ANALYSIS_MODE_DEEP,
+        verbose_name="分析模式",
+    )
+    route_sample_percent = models.PositiveSmallIntegerField(default=100, verbose_name="MTR 路由抽样百分比")
     total_domains = models.PositiveIntegerField(default=0, verbose_name="域名总数")
     total_hosts = models.PositiveIntegerField(default=0, verbose_name="主机总数")
     processed_hosts = models.PositiveIntegerField(default=0, verbose_name="已处理主机数")

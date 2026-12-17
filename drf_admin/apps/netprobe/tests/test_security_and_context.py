@@ -101,3 +101,54 @@ class SingleTaskAccessTests(TestCase):
         self.assertEqual(client.get("/api/netprobe/tasks/%s" % task.id).status_code, 403)
         client.force_authenticate(user=owner)
         self.assertEqual(client.get("/api/netprobe/tasks/%s" % task.id).status_code, 200)
+
+
+class MethodEvidenceCacheTests(TestCase):
+    def test_cache_reuses_result_and_singleflights_concurrent_callers(self):
+        import threading
+        import time
+        from netprobe.services import executors
+
+        executors.clear_method_evidence_cache()
+        calls = []
+
+        def factory():
+            calls.append(1)
+            time.sleep(0.1)
+            return {"targetIp": "10.0.0.1", "status": "success"}
+
+        key = ("route_path_analysis", "10.0.0.1", 2, 16)
+        results = []
+
+        def worker():
+            results.append(executors._get_or_compute_method_evidence(key, factory))
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(results), 4)
+        self.assertTrue(all(item["status"] == "success" for item in results))
+        # 再次调用直接命中缓存
+        executors._get_or_compute_method_evidence(key, factory)
+        self.assertEqual(len(calls), 1)
+        executors.clear_method_evidence_cache()
+
+    def test_clean_options_keeps_route_path_switch(self):
+        from netprobe.services.executors import clean_dns_probe_options
+
+        cleaned_fast = clean_dns_probe_options(
+            "example.com",
+            {"compare_with_trust": True, "trace_resolution_path": False, "authority_method_analysis": False, "route_path_analysis": False},
+        )
+        self.assertFalse(cleaned_fast["trace_resolution_path"])
+        self.assertFalse(cleaned_fast["authority_method_analysis"])
+        self.assertFalse(cleaned_fast["route_path_analysis"])
+
+        cleaned_default = clean_dns_probe_options("example.com", {"compare_with_trust": True})
+        self.assertTrue(cleaned_default["trace_resolution_path"])
+        self.assertTrue(cleaned_default["authority_method_analysis"])
+        self.assertTrue(cleaned_default["route_path_analysis"])
