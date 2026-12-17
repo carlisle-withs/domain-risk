@@ -495,6 +495,7 @@ def _build_resolution_path_evidence(
     delegation_ns_names=None,
     delegation_ns_glue=None,
     strict_external_delegation=False,
+    resolver_view=None,
 ):
     trace = (snapshot.flags or {}).get("resolutionTrace") if snapshot else None
     evidence = {
@@ -539,9 +540,49 @@ def _build_resolution_path_evidence(
     )
     if delegation_baseline_available:
         baseline_chain += ["Delegation"] + external_delegation_ns + external_delegation_ips
+    authority_answer_ips = []
+    authority_ns = []
+    authority_aa = False
+    for hop in trace.get("hops") or []:
+        if str(hop.get("role") or "") != "auth" or _trace_hop_failed(hop):
+            continue
+        flags_dict = hop.get("flags") if isinstance(hop.get("flags"), dict) else {}
+        authority_aa = bool(flags_dict.get("aa"))
+        if hop.get("answerNs"):
+            authority_ns = sorted(_normalize_dns_value_set(hop.get("answerNs")))
+        elif hop.get("ns"):
+            authority_ns = sorted(_normalize_dns_value_set(hop.get("ns")))
+        for line in hop.get("answer") or []:
+            parsed = parse_rr_line(line)
+            if not parsed:
+                continue
+            if str(parsed.get("rrtype") or "").upper() in {"A", "AAAA"}:
+                authority_answer_ips.append(str(parsed.get("rrvalue") or "").strip())
+    observed_tld_ns = []
+    observed_tld_glue = []
+    for hop in observed_hops:
+        if hop.get("role") == "tld":
+            observed_tld_ns.extend(hop.get("ns") or [])
+            observed_tld_glue.extend(hop.get("glueIps") or [])
+    fact_sources = {
+        "registry": {
+            "observedNs": sorted(_normalize_dns_value_set(observed_tld_ns)),
+            "observedGlueIps": sorted(_normalize_ip_value_set(observed_tld_glue)),
+            "baselineNs": external_delegation_ns,
+            "baselineGlueIps": external_delegation_ips,
+        },
+        "resolver": resolver_view or {},
+        "authority": {
+            "aa": authority_aa,
+            "ns": authority_ns or terminal_ns,
+            "ips": terminal_ips,
+            "answerIps": sorted(_normalize_ip_value_set(authority_answer_ips)),
+        },
+    }
     evidence.update(
         {
             "traceStatus": trace_status,
+            "factSources": fact_sources,
             "baselineChain": baseline_chain,
             "observedChain": ["Root"]
             + [
@@ -784,6 +825,8 @@ def _evaluate_latency_distribution_evidence(snapshot):
     current_p95 = _safe_metric_float(metrics.get("p95Ms"))
     current_avg = _safe_metric_float(metrics.get("avgMs"))
     timeout_count = int(metrics.get("timeoutCount") or 0)
+    p95_threshold = None
+    avg_threshold = None
     if current_p95 is not None and baseline["p95AvgMs"] is not None:
         p95_threshold = max(baseline["p95AvgMs"] * 1.8, baseline["p95AvgMs"] + max(baseline["p95StddevMs"] * 3, 50))
         if current_p95 > p95_threshold:
@@ -792,12 +835,18 @@ def _evaluate_latency_distribution_evidence(snapshot):
         avg_threshold = max(baseline["avgAvgMs"] * 1.8, baseline["avgAvgMs"] + max(baseline["avgStddevMs"] * 3, 30))
         if current_avg > avg_threshold:
             reasons.append("avg_latency_regression")
-    if timeout_count >= max(2, int(metrics.get("sampleCount") or 0) // 2):
+    timeout_samples_threshold = max(2, int(metrics.get("sampleCount") or 0) // 2)
+    if timeout_count >= timeout_samples_threshold:
         reasons.append("authority_latency_timeouts")
     evidence = {
         "latencyDistributionSummary": item.summary_message,
         "latencyMetrics": metrics,
         "latencyBaseline": baseline,
+        "thresholds": {
+            "p95RegressionThresholdMs": round(p95_threshold, 2) if p95_threshold is not None else None,
+            "avgRegressionThresholdMs": round(avg_threshold, 2) if avg_threshold is not None else None,
+            "timeoutCountThreshold": timeout_samples_threshold,
+        },
         "methodEvidenceIds": [item.id],
         "baselineStatus": "ready",
         "anomalyReasons": sorted(set(reasons)),
@@ -840,6 +889,7 @@ def _evaluate_route_path_evidence(snapshot):
     current_hop = _safe_metric_float(metrics.get("hopCount"))
     baseline_hop = _safe_metric_float(baseline.get("hopAvg"))
     reached_ratio = _safe_metric_float(baseline.get("destinationReachedRatio"))
+    hop_threshold = None
     if reached_ratio is not None and reached_ratio >= 0.67 and not metrics.get("destinationReached"):
         reasons.append("authority_route_unreached")
     if current_hop is not None and baseline_hop is not None:
@@ -857,6 +907,10 @@ def _evaluate_route_path_evidence(snapshot):
         "routePathSummary": item.summary_message,
         "routeHops": route_hops,
         "routeBaseline": baseline,
+        "thresholds": {
+            "destinationReachedRatioThreshold": 0.67,
+            "hopCountDeviationThreshold": hop_threshold,
+        },
         "methodEvidenceIds": [item.id],
         "baselineStatus": "ready",
         "anomalyReasons": sorted(set(reasons)),
@@ -874,6 +928,8 @@ def create_or_update_verdict(host, snapshot, risk_type, status, summary_message,
         "severity": RISK_SEVERITY.get(risk_type, ""),
         "summary_message": summary_message[:255],
         "detected_at": detected_at,
+        "rule_version": str(getattr(settings, "DNSRISK_RULE_VERSION", "") or "")[:64],
+        "confidence_tier": get_risk_confidence_tier(risk_type),
         "evidence_text": json_dumps(evidence, {}),
         # QuerySet.update() 不触发 auto_now，必须显式写入；否则情报接口按 update_time 的排序和 updated_since 增量拿不到重新检测的结论
         "update_time": detected_at,
@@ -900,8 +956,11 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
     current_egress_version = get_dnsrisk_egress_version()
     zone_host = get_zone_reference_host(host)
     host_records = list(host.baseline_records.all())
+    original_host_records = list(host_records)
     zone_domain = normalize_name(snapshot.zone_domain or host.domain.domain)
     zone_records = get_zone_related_baseline_records(zone_host, zone_domain) if zone_host else host_records
+    is_prod_environment = str(getattr(getattr(host, "domain", None), "environment", "")) == "prod"
+    baseline_missing = bool(is_prod_environment and not original_host_records)
     baseline_stale = False
     if current_egress_version:
         for candidate_host in {item.id: item for item in (host, zone_host) if item is not None}.values():
@@ -920,10 +979,7 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
     fqdn = normalize_name(snapshot.fqdn)
     delegation_ns_names = []
     delegation_ns_glue = []
-    strict_external_delegation = bool(
-        current_egress_version
-        and str(getattr(getattr(host, "domain", None), "environment", "")) == "prod"
-    )
+    strict_external_delegation = bool(current_egress_version and is_prod_environment)
     if not baseline_stale and zone_host:
         delegation_obj = DnsTrustDelegationBaseline.objects.filter(host=zone_host).first()
         if delegation_obj:
@@ -964,6 +1020,21 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         for item in observed_records
         if item.rrtype in {"A", "AAAA"} and normalize_name(item.rrname) in {normalize_name(x) for x in observed_ns_names}
     }
+    resolver_view = {
+        "observedNs": sorted(_normalize_dns_value_set(observed_ns_names)),
+        "observedNsGlueIps": sorted(_normalize_ip_value_set(observed_ns_glue)),
+        "answerIps": sorted(
+            _normalize_ip_value_set(
+                [
+                    item.rrvalue
+                    for item in observed_records
+                    if item.section == DnsTrustRecordBaseline.SECTION_ANSWER
+                    and normalize_name(item.rrname) == fqdn
+                    and str(item.rrtype or "").upper() in {"A", "AAAA"}
+                ]
+            )
+        ),
+    }
     resolution_path_hit, resolution_path_evidence, resolution_path_summary = _build_resolution_path_evidence(
         snapshot,
         zone_domain,
@@ -972,9 +1043,30 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         delegation_ns_names=delegation_ns_names,
         delegation_ns_glue=delegation_ns_glue,
         strict_external_delegation=strict_external_delegation,
+        resolver_view=resolver_view,
     )
     resolution_path_evidence["baselineEgressStale"] = baseline_stale
     resolution_path_evidence["egressVersion"] = current_egress_version
+    resolution_path_evidence["baselineProvenance"] = {
+        "egressVersion": current_egress_version,
+        "approvalBatchId": host.baseline_batch_id,
+        "approvedBy": getattr(getattr(host, "baseline_approved_by", None), "username", ""),
+        "approvedAt": host.baseline_approved_at.isoformat() if host.baseline_approved_at else "",
+        "source": str(host.baseline_source or ""),
+        "note": str(host.baseline_note or ""),
+        "delegationCaptured": bool(delegation_ns_names or delegation_ns_glue),
+    }
+    dnssec_validation = (snapshot.flags or {}).get("dnssecValidation")
+    if isinstance(dnssec_validation, dict):
+        resolution_path_evidence["dnssecValidation"] = dnssec_validation
+        if dnssec_validation.get("status") == "invalid":
+            dnssec_reasons = list(dnssec_validation.get("reasons") or [])
+            if dnssec_reasons:
+                resolution_path_evidence["traceMismatchReasons"] = sorted(
+                    set(resolution_path_evidence.get("traceMismatchReasons") or []) | {"dnssec_validation_failed"}
+                )
+                resolution_path_hit = True
+                resolution_path_summary = "需复核异常：DNSSEC 链验证失败（%s）" % ",".join(dnssec_reasons[:4])
     latency_distribution_hit, latency_distribution_evidence, latency_distribution_summary = _evaluate_latency_distribution_evidence(snapshot)
     route_path_hit, route_path_evidence, route_path_summary = _evaluate_route_path_evidence(snapshot)
 
@@ -1170,6 +1262,50 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         "AXFR 可成功传送整区" if (not zone_host.allow_axfr and snapshot.axfr_success) else "未发现 AXFR 暴露风险",
         {"allowAxfr": zone_host.allow_axfr, "axfrSuccess": snapshot.axfr_success, "axfrRecordCount": snapshot.axfr_record_count, "axfrZoneHash": snapshot.axfr_zone_hash},
     )
+
+    baseline_insufficient = bool(is_prod_environment and (baseline_stale or baseline_missing))
+    path_delegation_insufficient = bool(
+        strict_external_delegation
+        and not (delegation_ns_names or delegation_ns_glue)
+        and not baseline_insufficient
+    )
+    baseline_dependent_risks = {
+        "empty_answer",
+        "record_deletion",
+        "resolution_path_anomaly",
+        "latency_distribution_anomaly",
+        "route_path_anomaly",
+        "ns_ip_hijack",
+        "ns_name_hijack",
+    }
+    risk_scope = allowed_risks if allowed_risks is not None else list(baseline_dependent_risks)
+    for risk_type in baseline_dependent_risks:
+        if risk_type not in risk_scope:
+            continue
+        verdict = DnsRiskVerdictLatest.objects.filter(host=host, risk_type=risk_type).first()
+        if not verdict or verdict.status != DnsRiskVerdictLatest.STATUS_NORMAL:
+            continue
+        reason = ""
+        if baseline_insufficient:
+            reason = "baseline_stale" if baseline_stale else "baseline_missing"
+        elif risk_type == "resolution_path_anomaly" and path_delegation_insufficient:
+            reason = "delegation_baseline_missing"
+        elif risk_type in {"latency_distribution_anomaly", "route_path_anomaly"}:
+            if str(verdict.evidence.get("baselineStatus") or "") != "ready":
+                reason = "method_baseline_insufficient"
+        if not reason:
+            continue
+        evidence = dict(verdict.evidence or {})
+        evidence["baselineInsufficient"] = True
+        evidence["baselineInsufficientReason"] = reason
+        DnsRiskVerdictLatest.objects.filter(pk=verdict.pk).update(
+            status=DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE,
+            summary_message="基线缺失、过期或样本不足，暂无法完成基线判定",
+            evidence_text=json_dumps(evidence, {}),
+            rule_version=str(getattr(settings, "DNSRISK_RULE_VERSION", "") or "")[:64],
+            confidence_tier=get_risk_confidence_tier(risk_type),
+            update_time=timezone.now(),
+        )
 
 
 def _extract_signature_from_dns_result(query_name, record_type, step_result):

@@ -38,6 +38,8 @@ from dnsrisk.serializers import (
 )
 from dnsrisk.services import (
     bulk_review_host_candidates,
+    get_rule_quality_stats,
+    submit_risk_feedback,
     create_monitor_profile,
     create_trust_build_job,
     create_scan_job,
@@ -665,4 +667,52 @@ class IntelScanTaskResultsAPIView(BaseIntelOpenAPIView):
                 page=params.get("page", 1),
                 page_size=params.get("page_size", 50),
             )
+        )
+
+
+class VerdictReviewAPIView(BaseDnsTrustAPIView):
+    def post(self, request, pk):
+        label = request.data.get("reviewStatus") or request.data.get("label") or ""
+        note = request.data.get("reviewNote") or request.data.get("note") or ""
+        try:
+            payload = submit_risk_feedback(
+                verdict_id=pk,
+                label=label,
+                note=note,
+                reviewer=request.user if getattr(request.user, "is_authenticated", False) else None,
+            )
+        except ValueError as exc:
+            raise ValidationError({"detail": str(exc)})
+        return Response({"code": 20000, "msg": "success", "data": payload})
+
+
+class RiskFeedbackCreateAPIView(BaseDnsTrustAPIView):
+    def post(self, request):
+        try:
+            payload = submit_risk_feedback(
+                verdict_id=request.data.get("verdictId") or request.data.get("verdict_id"),
+                host_id=request.data.get("hostId") or request.data.get("host_id"),
+                risk_type=request.data.get("riskType") or request.data.get("risk_type") or "",
+                label=request.data.get("label") or request.data.get("reviewStatus") or "",
+                note=request.data.get("note") or request.data.get("reviewNote") or "",
+                reviewer=request.user if getattr(request.user, "is_authenticated", False) else None,
+            )
+        except ValueError as exc:
+            raise ValidationError({"detail": str(exc)})
+        return Response({"code": 20000, "msg": "success", "data": payload})
+
+
+class RuleQualityAPIView(BaseDnsTrustAPIView):
+    def get(self, request):
+        environment = str(request.query_params.get("environment") or "").strip()
+        try:
+            days = int(request.query_params.get("days") or 30)
+        except (TypeError, ValueError):
+            days = 30
+        return Response(
+            {
+                "code": 20000,
+                "msg": "success",
+                "data": get_rule_quality_stats(environment=environment, days=days),
+            }
         )

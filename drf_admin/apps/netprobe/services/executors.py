@@ -275,6 +275,12 @@ def clean_dns_probe_options(target, options):
         "trace_max_ns_per_hop": max(1, min(3, int(options.get("trace_max_ns_per_hop", 3) or 3))),
         "trace_transport": str(options.get("trace_transport") or "udp").strip().lower() if str(options.get("trace_transport") or "udp").strip().lower() in {"udp", "tcp"} else "udp",
         "capture_delegation_baseline": bool(options.get("capture_delegation_baseline", False)),
+        "collect_dnssec_validation": bool(options.get("collect_dnssec_validation", False)),
+        "dnssec_resolvers": [
+            str(item).strip()
+            for item in (options.get("dnssec_resolvers") or [])
+            if str(item or "").strip()
+        ][:4],
         "latency_transport": str(options.get("latency_transport") or options.get("trace_transport") or "udp").strip().lower() if str(options.get("latency_transport") or options.get("trace_transport") or "udp").strip().lower() in {"udp", "tcp"} else "udp",
         "authority_method_analysis": bool(options.get("authority_method_analysis", options.get("compare_with_trust", False))),
         "route_path_analysis": bool(options.get("route_path_analysis", True)),
@@ -862,6 +868,7 @@ def execute_dns_probe(target, options, region=None, node=None):
     axfr_zone_hash = ""
     resolution_trace = None
     delegation_baseline_payload = None
+    dnssec_validation = None
     authority_method_evidence = []
 
     for step_index, step in enumerate(cleaned["query_plan"], start=1):
@@ -1006,6 +1013,31 @@ def execute_dns_probe(target, options, region=None, node=None):
                     "nsNames": sorted(delegation_ns),
                     "glueIps": sorted(delegation_glue),
                 }
+        if cleaned.get("collect_dnssec_validation"):
+            dnssec_zone = cleaned.get("zone_domain") or infer_zone_domain(host_target, fallback=host_target)
+            dnssec_resolvers = [resolver_ip] + list(cleaned.get("dnssec_resolvers") or [])
+            dnssec_validation = _get_or_compute_method_evidence(
+                (
+                    "dnssec_validation",
+                    dnssec_zone,
+                    resolver_ip,
+                    cleaned["timeout"],
+                    cleaned["transport"],
+                    tuple(dnssec_resolvers),
+                ),
+                lambda: collect_dnssec_validation(
+                    dnssec_zone,
+                    resolver_ip=resolver_ip,
+                    timeout=cleaned["timeout"],
+                    transport=cleaned["transport"],
+                    resolvers=dnssec_resolvers,
+                ),
+            )
+            if dnssec_validation and dnssec_validation.get("status"):
+                raw_output_parts.append(";; DNSSEC\nstatus=%s reasons=%s" % (
+                    dnssec_validation.get("status"),
+                    ",".join(dnssec_validation.get("reasons") or [])[:200],
+                ))
         if cleaned.get("authority_method_analysis"):
             authority_target = _first_authority_target(resolution_trace)
             terminal_ip = str(authority_target.get("targetIp") or "").strip()
@@ -1076,6 +1108,8 @@ def execute_dns_probe(target, options, region=None, node=None):
         flags["resolutionTrace"] = resolution_trace
     if delegation_baseline_payload:
         flags["delegationBaseline"] = delegation_baseline_payload
+    if dnssec_validation:
+        flags["dnssecValidation"] = dnssec_validation
     if authority_method_evidence:
         for item in authority_method_evidence:
             if item.get("methodCode") == "latency_distribution_analysis":
@@ -1390,6 +1424,183 @@ def resolve_authoritative_server(query_name, resolver_ip, timeout):
         for item in ns_ip_answer:
             return item.to_text()
     raise RuntimeError("unable to resolve authoritative server address")
+
+
+def _dnssec_find_rrset_and_rrsig(response, qname, rrtype):
+    target = None
+    sigset = None
+    expected_name = qname.to_text().lower() if hasattr(qname, "to_text") else str(qname or "").strip().rstrip(".").lower()
+    for rrset in response.answer:
+        if normalize_dns_name(rrset.name.to_text()) != expected_name:
+            continue
+        if rrset.rdtype == rrtype:
+            target = rrset
+        if rrset.rdtype == dns.rdatatype.RRSIG:
+            for rdata in rrset:
+                if getattr(rdata, "type_covered", None) == rrtype:
+                    sigset = rrset
+                    break
+    return target, sigset
+
+
+def _dnssec_direct_query(server, name, rrtype, timeout, transport):
+    host, port = split_dns_server(server)
+    query = dns.message.make_query(name, rrtype, use_edns=0, want_dnssec=True)
+    if str(transport or "udp").lower() == "tcp":
+        return dns.query.tcp(query, host, timeout=timeout, port=port)
+    return dns.query.udp(query, host, timeout=timeout, port=port)
+
+
+def _dnssec_ds_matches_key(zone_name, ds_rrset, dnskey_rrset):
+    digest_names = {1: "SHA1", 2: "SHA256", 4: "SHA384"}
+    for ds in ds_rrset:
+        algorithm = getattr(ds, "algorithm", None)
+        digest_type = int(getattr(ds, "digest_type", 0) or 0)
+        digest_name = digest_names.get(digest_type)
+        if not digest_name:
+            continue
+        for key in dnskey_rrset:
+            if getattr(key, "algorithm", None) != algorithm:
+                continue
+            try:
+                computed = dns.dnssec.make_ds(zone_name, key, digest_name)
+            except Exception:
+                continue
+            if getattr(computed, "digest", None) == getattr(ds, "digest", None):
+                return True
+    return False
+
+
+def _dnssec_validate_rrset(rrset, sig_rrset, keys):
+    if rrset is None or sig_rrset is None:
+        return False, "missing_rrsig"
+    try:
+        dns.dnssec.validate(rrset, sig_rrset, keys)
+        return True, ""
+    except Exception as exc:
+        return False, "%s: %s" % (type(exc).__name__, str(exc)[:120])
+
+
+def collect_dnssec_validation(zone_domain, resolver_ip="", timeout=3, transport="tcp", resolvers=None):
+    """轻量 DNSSEC 链校验：DS 摘要匹配 DNSKEY + DNSKEY/区域 RRset 的 RRSIG 验证。
+
+    只返回事实和原因，不直接抛异常；探测环境无加密库或网络失败时记录 error，不误判为被篡改。
+    """
+    result = {
+        "zone": normalize_dns_name(zone_domain),
+        "status": "error",
+        "validated": False,
+        "dsCount": 0,
+        "dnskeyCount": 0,
+        "resolver": "",
+        "reasons": [],
+        "scope": "ds_dnskey_rrsig_zone",
+    }
+    zone = result["zone"]
+    if not zone:
+        result["reasons"].append("missing_zone")
+        return result
+    candidates = []
+    for item in [resolver_ip] + list(resolvers or []):
+        value = str(item or "").strip()
+        if value and value not in candidates:
+            candidates.append(value)
+    if not candidates:
+        result["reasons"].append("no_resolver")
+        return result
+    try:
+        zone_name = dns.name.from_text(zone)
+        ds_rrset = None
+        ds_query_ok = False
+        query_errors = []
+        for server in candidates:
+            try:
+                response = _dnssec_direct_query(server, zone_name, dns.rdatatype.DS, timeout, transport)
+            except Exception as exc:
+                query_errors.append("DS@%s:%s" % (server, type(exc).__name__))
+                continue
+            ds_query_ok = True
+            ds_rrset, _ = _dnssec_find_rrset_and_rrsig(response, zone_name, dns.rdatatype.DS)
+            if ds_rrset is not None:
+                result["resolver"] = server
+                break
+        if ds_rrset is None:
+            if ds_query_ok:
+                result["status"] = "unsigned"
+                result["validated"] = False
+                return result
+            result["reasons"] = query_errors[:4] or ["ds_query_failed"]
+            return result
+        result["dsCount"] = len(ds_rrset)
+        dnskey_rrset = None
+        dnskey_sig = None
+        dnskey_query_errors = []
+        for server in candidates:
+            try:
+                response = _dnssec_direct_query(server, zone_name, dns.rdatatype.DNSKEY, timeout, transport)
+            except Exception as exc:
+                dnskey_query_errors.append("DNSKEY@%s:%s" % (server, type(exc).__name__))
+                continue
+            key_candidate, sig_candidate = _dnssec_find_rrset_and_rrsig(response, zone_name, dns.rdatatype.DNSKEY)
+            if key_candidate is not None and (sig_candidate is not None or dnskey_rrset is None):
+                dnskey_rrset = key_candidate
+                dnskey_sig = sig_candidate
+                result["resolver"] = server
+            if dnskey_rrset is not None and dnskey_sig is not None:
+                break
+        if dnskey_rrset is None:
+            result["status"] = "invalid"
+            result["reasons"] = ["missing_dnskey"] + dnskey_query_errors[:2]
+            return result
+        result["dnskeyCount"] = len(dnskey_rrset)
+        if not _dnssec_ds_matches_key(zone_name, ds_rrset, dnskey_rrset):
+            result["status"] = "invalid"
+            result["reasons"] = ["ds_dnskey_mismatch"]
+            return result
+        if dnskey_sig is None:
+            result["status"] = "invalid"
+            result["reasons"] = ["missing_rrsig_dnskey"]
+            return result
+        keys = {zone_name: dnskey_rrset}
+        ok, reason = _dnssec_validate_rrset(dnskey_rrset, dnskey_sig, keys)
+        if not ok:
+            result["status"] = "invalid"
+            result["reasons"] = ["dnskey_rrsig_invalid", reason]
+            return result
+        zone_rrset_validated = False
+        zone_reasons = []
+        for rrtype, label in ((dns.rdatatype.SOA, "soa"), (dns.rdatatype.NS, "ns")):
+            candidate_rrset = None
+            candidate_sig = None
+            for server in candidates:
+                try:
+                    response = _dnssec_direct_query(server, zone_name, rrtype, timeout, transport)
+                except Exception as exc:
+                    zone_reasons.append("%s@%s:%s" % (label, server, type(exc).__name__))
+                    continue
+                candidate_rrset, candidate_sig = _dnssec_find_rrset_and_rrsig(response, zone_name, rrtype)
+                if candidate_rrset is not None and candidate_sig is not None:
+                    result["resolver"] = server
+                    break
+            if candidate_rrset is None or candidate_sig is None:
+                zone_reasons.append("missing_rrsig_%s" % label)
+                continue
+            ok, reason = _dnssec_validate_rrset(candidate_rrset, candidate_sig, keys)
+            if ok:
+                zone_rrset_validated = True
+                break
+            zone_reasons.append("%s_rrsig_invalid:%s" % (label, reason))
+        if not zone_rrset_validated:
+            result["status"] = "invalid"
+            result["reasons"] = ["zone_rrsig_validation_failed"] + zone_reasons[:4]
+            return result
+        result["status"] = "valid"
+        result["validated"] = True
+        return result
+    except Exception as exc:
+        result["status"] = "error"
+        result["reasons"] = ["%s: %s" % (type(exc).__name__, str(exc)[:120])]
+        return result
 
 
 def response_flags_dict(response):

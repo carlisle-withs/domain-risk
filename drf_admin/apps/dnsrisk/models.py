@@ -2,6 +2,7 @@ import json
 
 from django.conf import settings
 from django.db import models
+from django.utils import timezone
 
 from drf_admin.utils.models import BaseModel
 
@@ -109,6 +110,24 @@ class DnsTrustHost(BaseModel):
         default="",
         verbose_name="基线采集出口版本",
     )
+    baseline_batch = models.ForeignKey(
+        "DnsTrustCandidateBatch",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="approved_baseline_hosts",
+        verbose_name="基线批准批次",
+    )
+    baseline_approved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="dns_trust_baseline_approvals",
+        verbose_name="基线审批人",
+    )
+    baseline_approved_at = models.DateTimeField(null=True, blank=True, verbose_name="基线审批时间")
+    baseline_note = models.TextField(blank=True, default="", verbose_name="基线变更说明")
     allow_wildcard = models.BooleanField(default=False, verbose_name="允许泛解析")
     allow_axfr = models.BooleanField(default=False, verbose_name="允许 AXFR")
     allow_rebind = models.BooleanField(default=False, verbose_name="允许 Rebind")
@@ -819,11 +838,22 @@ class DnsObservationMethodEvidence(BaseModel, JsonTextMixin):
 class DnsRiskVerdictLatest(BaseModel, JsonTextMixin):
     STATUS_NORMAL = "normal"
     STATUS_SUSPICIOUS = "suspicious"
+    STATUS_INSUFFICIENT_BASELINE = "insufficient_baseline"
     STATUS_ERROR = "error"
     STATUS_CHOICES = (
         (STATUS_NORMAL, "正常"),
         (STATUS_SUSPICIOUS, "异常"),
+        (STATUS_INSUFFICIENT_BASELINE, "基线不足"),
         (STATUS_ERROR, "错误"),
+    )
+
+    REVIEW_STATUS_UNREVIEWED = "unreviewed"
+    REVIEW_STATUS_CONFIRMED = "confirmed"
+    REVIEW_STATUS_FALSE_POSITIVE = "false_positive"
+    REVIEW_STATUS_CHOICES = (
+        (REVIEW_STATUS_UNREVIEWED, "未复核"),
+        (REVIEW_STATUS_CONFIRMED, "确认属实"),
+        (REVIEW_STATUS_FALSE_POSITIVE, "误报"),
     )
 
     host = models.ForeignKey(
@@ -846,6 +876,24 @@ class DnsRiskVerdictLatest(BaseModel, JsonTextMixin):
     summary_message = models.CharField(max_length=255, blank=True, default="", verbose_name="摘要")
     detected_at = models.DateTimeField(null=True, blank=True, verbose_name="判定时间")
     evidence_text = models.TextField(default="{}", verbose_name="证据")
+    rule_version = models.CharField(max_length=64, blank=True, default="", verbose_name="规则版本")
+    confidence_tier = models.CharField(max_length=32, blank=True, default="", verbose_name="置信级别")
+    review_status = models.CharField(
+        max_length=16,
+        choices=REVIEW_STATUS_CHOICES,
+        default=REVIEW_STATUS_UNREVIEWED,
+        verbose_name="人工复核结论",
+    )
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="dns_risk_verdict_reviews",
+        verbose_name="复核人",
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True, verbose_name="复核时间")
+    review_note = models.TextField(blank=True, default="", verbose_name="复核说明")
 
     class Meta:
         db_table = "dnsrisk_verdict_latest"
@@ -862,9 +910,68 @@ class DnsRiskVerdictLatest(BaseModel, JsonTextMixin):
         return self.loads(self.evidence_text, {})
 
 
+class DnsRiskFeedback(BaseModel, JsonTextMixin):
+    LABEL_CONFIRMED = "confirmed"
+    LABEL_FALSE_POSITIVE = "false_positive"
+    LABEL_FALSE_NEGATIVE = "false_negative"
+    LABEL_CHOICES = (
+        (LABEL_CONFIRMED, "确认属实"),
+        (LABEL_FALSE_POSITIVE, "误报"),
+        (LABEL_FALSE_NEGATIVE, "漏报"),
+    )
+
+    host = models.ForeignKey(
+        DnsTrustHost,
+        on_delete=models.CASCADE,
+        related_name="risk_feedbacks",
+        verbose_name="主机",
+    )
+    verdict = models.ForeignKey(
+        DnsRiskVerdictLatest,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="feedbacks",
+        verbose_name="判定结论",
+    )
+    snapshot = models.ForeignKey(
+        DnsObservationSnapshot,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="risk_feedbacks",
+        verbose_name="快照",
+    )
+    environment = models.CharField(max_length=16, blank=True, default="prod", verbose_name="环境")
+    risk_type = models.CharField(max_length=32, verbose_name="风险类型")
+    label = models.CharField(max_length=32, choices=LABEL_CHOICES, verbose_name="标注结论")
+    note = models.TextField(blank=True, default="", verbose_name="标注说明")
+    reviewer = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="dns_risk_feedbacks",
+        verbose_name="复核人",
+    )
+    rule_version = models.CharField(max_length=64, blank=True, default="", verbose_name="规则版本")
+    reviewed_at = models.DateTimeField(default=timezone.now, verbose_name="复核时间")
+
+    class Meta:
+        db_table = "dnsrisk_risk_feedback"
+        verbose_name = "DNS 风险人工反馈"
+        verbose_name_plural = verbose_name
+        ordering = ("-id",)
+        indexes = [
+            models.Index(fields=["risk_type", "label"]),
+            models.Index(fields=["environment", "reviewed_at"]),
+        ]
+
+
 class DnsBatchScanResult(BaseModel, JsonTextMixin):
     STATUS_NORMAL = DnsRiskVerdictLatest.STATUS_NORMAL
     STATUS_SUSPICIOUS = DnsRiskVerdictLatest.STATUS_SUSPICIOUS
+    STATUS_INSUFFICIENT_BASELINE = DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE
     STATUS_ERROR = DnsRiskVerdictLatest.STATUS_ERROR
     STATUS_CHOICES = DnsRiskVerdictLatest.STATUS_CHOICES
 

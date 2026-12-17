@@ -32,4 +32,7 @@ urlpatterns = [
     path("hosts/<int:pk>/reject", views.HostRejectAPIView.as_view()),
     path("hosts/<int:pk>/snapshots", views.HostSnapshotsAPIView.as_view()),
     path("hosts/<int:pk>/verdicts", views.HostVerdictsAPIView.as_view()),
+    path("verdicts/<int:pk>/review", views.VerdictReviewAPIView.as_view()),
+    path("feedback", views.RiskFeedbackCreateAPIView.as_view()),
+    path("rule-quality", views.RuleQualityAPIView.as_view()),
 ]

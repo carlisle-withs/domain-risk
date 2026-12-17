@@ -29,6 +29,7 @@ from dnsrisk.models import (
     DnsTrustCandidateBatch,
     DnsTrustCandidateRecord,
     DnsTrustDelegationBaseline,
+    DnsRiskFeedback,
     DnsTrustDomain,
     DnsTrustHost,
     DnsTrustRecordBaseline,
@@ -1567,12 +1568,20 @@ def review_host_candidates(host_id, batch_id, reviewer=None, approve=True, revie
             DnsTrustDelegationBaseline.objects.filter(host=host).delete()
         host.baseline_status = DnsTrustHost.STATUS_TRUSTED
         host.baseline_egress_version = batch_egress_version
+        host.baseline_batch = batch
+        host.baseline_approved_by = reviewer
+        host.baseline_approved_at = now
+        host.baseline_note = str(review_note or "")
         if host.domain.environment == DnsTrustDomain.ENV_PROD:
             host.baseline_source = DnsTrustHost.SOURCE_MANUAL
         host.save(
             update_fields=[
                 "baseline_status",
                 "baseline_egress_version",
+                "baseline_batch",
+                "baseline_approved_by",
+                "baseline_approved_at",
+                "baseline_note",
                 "baseline_source",
                 "update_time",
             ]
@@ -1697,6 +1706,11 @@ def _serialize_verdict_summary(verdict):
         "summary": verdict.summary_message,
         "detectedAt": verdict.detected_at.isoformat() if verdict.detected_at else None,
         "snapshotId": verdict.snapshot_id,
+        "ruleVersion": verdict.rule_version,
+        "confidenceTierStored": verdict.confidence_tier,
+        "reviewStatus": verdict.review_status,
+        "reviewedAt": verdict.reviewed_at.isoformat() if verdict.reviewed_at else None,
+        "reviewNote": verdict.review_note,
         "evidence": verdict.evidence,
     }
 
@@ -1723,8 +1737,10 @@ def _build_suspicious_result_summary(suspicious_verdicts):
     )
 
 
-def _build_scan_result_defaults(job, host, snapshot, result_payload, suspicious_verdicts):
+def _build_scan_result_defaults(job, host, snapshot, result_payload, suspicious_verdicts, insufficient_verdicts=None):
     suspicious_risk_types = [verdict.risk_type for verdict in suspicious_verdicts]
+    insufficient_verdicts = list(insufficient_verdicts or [])
+    insufficient_risk_types = [verdict.risk_type for verdict in insufficient_verdicts]
     method_codes = sorted({get_method_code_by_risk(item) for item in suspicious_risk_types if get_method_code_by_risk(item)})
     confidence_tier = get_highest_confidence_tier(suspicious_risk_types)
     confidence_label = (
@@ -1738,6 +1754,9 @@ def _build_scan_result_defaults(job, host, snapshot, result_payload, suspicious_
     elif snapshot and snapshot.error_kind == "environment_fake_ip":
         status = DnsBatchScanResult.STATUS_ERROR
         summary_message = snapshot.summary_message or "检测到 fake-IP 解析结果，已跳过风险判定"
+    elif insufficient_verdicts:
+        status = DnsBatchScanResult.STATUS_INSUFFICIENT_BASELINE
+        summary_message = "基线缺失、过期或样本不足，%s 类基线判定无法完成" % len(insufficient_risk_types)
     elif snapshot:
         status = DnsBatchScanResult.STATUS_NORMAL
         summary_message = snapshot.summary_message or "扫描完成，未发现 DNS 异常"
@@ -1762,6 +1781,14 @@ def _build_scan_result_defaults(job, host, snapshot, result_payload, suspicious_
                 "resolver": job.resolver_ip,
                 "queryPlan": snapshot.query_plan if snapshot else [],
                 "verdicts": [_serialize_verdict_summary(item) for item in suspicious_verdicts],
+                "insufficientBaselineRiskTypes": insufficient_risk_types,
+                "insufficientBaselineReasons": sorted(
+                    {
+                        str((item.evidence or {}).get("baselineInsufficientReason") or "")
+                        for item in insufficient_verdicts
+                        if (item.evidence or {}).get("baselineInsufficientReason")
+                    }
+                ),
                 "methodCodes": method_codes,
                 "methodLabels": [item["label"] for item in OWNERSHIP_METHOD_CATALOG if item["code"] in method_codes],
                 "methodCount": len(method_codes),
@@ -1804,6 +1831,8 @@ def _build_scan_probe_options(job, host):
     }
     options["trace_transport"] = str(getattr(settings, "DNSRISK_TRACE_TRANSPORT", "udp") or "udp").strip().lower()
     options["latency_transport"] = str(getattr(settings, "DNSRISK_LATENCY_TRANSPORT", options["trace_transport"]) or options["trace_transport"]).strip().lower()
+    options["collect_dnssec_validation"] = True
+    options["dnssec_resolvers"] = normalize_resolver_pool(job.resolver_ip, (job.filters or {}).get("resolverPool"))
     analysis_mode = str(getattr(job, "analysis_mode", "") or DnsBatchScanJob.ANALYSIS_MODE_DEEP).strip().lower()
     if analysis_mode == DnsBatchScanJob.ANALYSIS_MODE_FAST:
         # 快速模式：只做主查询/基线比对/跨解析器复核，跳过解析路径追踪、延迟分布与 MTR 路由
@@ -1911,6 +1940,7 @@ def _persist_scan_host_result(job, host, result_payload):
         host=host,
     ) if observation_payload else None
     suspicious_verdicts = []
+    insufficient_verdicts = []
     if snapshot and snapshot.error_kind != "environment_fake_ip" and host.baseline_status == DnsTrustHost.STATUS_TRUSTED:
         evaluate_resolver_divergence(
             snapshot,
@@ -1926,7 +1956,22 @@ def _persist_scan_host_result(job, host, result_payload):
                 status=DnsRiskVerdictLatest.STATUS_SUSPICIOUS,
             ).order_by("risk_type")
         )
-    defaults = _build_scan_result_defaults(job, host, snapshot, result_payload, suspicious_verdicts)
+        insufficient_verdicts = list(
+            DnsRiskVerdictLatest.objects.filter(
+                host=host,
+                snapshot=snapshot,
+                risk_type__in=STABLE_BATCH_RISKS,
+                status=DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE,
+            ).order_by("risk_type")
+        )
+    defaults = _build_scan_result_defaults(
+        job,
+        host,
+        snapshot,
+        result_payload,
+        suspicious_verdicts,
+        insufficient_verdicts=insufficient_verdicts,
+    )
     confidence_tier = get_highest_confidence_tier([item.risk_type for item in suspicious_verdicts])
     _upsert_scan_result(job, host, defaults)
     return {
@@ -1990,6 +2035,7 @@ def _build_scan_chunk_stats(results):
         "processedHosts": 0,
         "successHosts": 0,
         "suspiciousHosts": 0,
+        "insufficientBaselineHosts": 0,
         "errorHosts": 0,
         "riskCounter": Counter(),
         "severityCounter": Counter(),
@@ -2019,6 +2065,9 @@ def _build_scan_chunk_stats(results):
                 stats["confidenceCounter"].update([result["confidenceTier"]])
             if result.get("domain"):
                 stats["domainCounter"].update([result["domain"]])
+        elif status == DnsBatchScanResult.STATUS_INSUFFICIENT_BASELINE:
+            stats["insufficientBaselineHosts"] += 1
+            stats["successHosts"] += 1
         elif status == DnsBatchScanResult.STATUS_ERROR:
             stats["errorHosts"] += 1
         else:
@@ -2058,6 +2107,7 @@ def _merge_scan_job_progress(job_id, results, last_error=""):
         job.success_hosts = int(job.success_hosts or 0) + stats["successHosts"]
         job.suspicious_hosts = int(job.suspicious_hosts or 0) + stats["suspiciousHosts"]
         job.error_hosts = int(job.error_hosts or 0) + stats["errorHosts"]
+        insufficient_baseline_hosts = int(existing_summary.get("insufficientBaselineHosts") or 0) + stats["insufficientBaselineHosts"]
         job.status = DnsBatchScanJob.STATUS_RUNNING
         job.summary_message = "已完成 %s/%s 主机，异常 %s，错误 %s" % (
             job.processed_hosts,
@@ -2072,6 +2122,7 @@ def _merge_scan_job_progress(job_id, results, last_error=""):
                 "totalHosts": job.total_hosts,
                 "successHosts": job.success_hosts,
                 "suspiciousHosts": job.suspicious_hosts,
+                "insufficientBaselineHosts": insufficient_baseline_hosts,
                 "errorHosts": job.error_hosts,
                 "riskTypeCounts": dict(risk_counter),
                 "severityCounts": dict(severity_counter),
@@ -2115,6 +2166,7 @@ def _build_scan_summary_from_db(job):
     latency_samples = []
     success_hosts = 0
     suspicious_hosts = 0
+    insufficient_baseline_hosts = 0
     error_hosts = 0
     for row in rows:
         if row.status == DnsBatchScanResult.STATUS_SUSPICIOUS:
@@ -2133,6 +2185,9 @@ def _build_scan_summary_from_db(job):
                 confidence_counter.update([confidence_tier])
             if row.domain_id and row.domain:
                 domain_counter.update([row.domain.domain])
+        elif row.status == DnsBatchScanResult.STATUS_INSUFFICIENT_BASELINE:
+            insufficient_baseline_hosts += 1
+            success_hosts += 1
         elif row.status == DnsBatchScanResult.STATUS_ERROR:
             error_hosts += 1
         else:
@@ -2151,11 +2206,13 @@ def _build_scan_summary_from_db(job):
         domain_counter,
         method_counter,
         latency_samples,
+        insufficient_baseline_hosts=insufficient_baseline_hosts,
     )
     return {
         "processed_hosts": len(rows),
         "success_hosts": success_hosts,
         "suspicious_hosts": suspicious_hosts,
+        "insufficient_baseline_hosts": insufficient_baseline_hosts,
         "error_hosts": error_hosts,
         "summary": summary,
     }
@@ -2308,6 +2365,7 @@ def _build_scan_job_summary(
     domain_counter,
     method_counter,
     latency_samples,
+    insufficient_baseline_hosts=0,
 ):
     top_domains = [
         {"domain": domain, "riskCount": count}
@@ -2319,6 +2377,7 @@ def _build_scan_job_summary(
         "totalHosts": total_hosts,
         "successHosts": success_hosts,
         "suspiciousHosts": suspicious_hosts,
+        "insufficientBaselineHosts": int(insufficient_baseline_hosts or 0),
         "errorHosts": error_hosts,
         "riskTypeCounts": dict(risk_counter),
         "severityCounts": dict(severity_counter),
@@ -3586,3 +3645,152 @@ def run_trust_build_job_sync(job_id):
 def _probe_resolver_consensus(host, resolver_pool, timeout_seconds):
     """转发到 risk_rules 的真实探测实现（保留历史 patch 点 dnsrisk.services._probe_resolver_consensus）。"""
     return risk_rules.probe_resolver_consensus(host, resolver_pool, timeout_seconds)
+
+
+def submit_risk_feedback(
+    verdict_id=None,
+    host_id=None,
+    risk_type="",
+    label="",
+    note="",
+    reviewer=None,
+):
+    """记录人工复核反馈，并同步最新结论的复核状态。"""
+    normalized_label = str(label or "").strip().lower()
+    valid_labels = {code for code, _ in DnsRiskFeedback.LABEL_CHOICES}
+    if normalized_label not in valid_labels:
+        raise ValueError("反馈结论仅支持 confirmed/false_positive/false_negative")
+    verdict = None
+    if verdict_id:
+        verdict = DnsRiskVerdictLatest.objects.select_related("host__domain").filter(pk=verdict_id).first()
+        if not verdict:
+            raise ValueError("风险结论不存在")
+    host = verdict.host if verdict else None
+    if host is None and host_id:
+        host = DnsTrustHost.objects.select_related("domain").filter(pk=host_id).first()
+    if host is None:
+        raise ValueError("主机不存在或未指定")
+    normalized_risk_type = str(risk_type or (verdict.risk_type if verdict else "") or "").strip()
+    if not normalized_risk_type:
+        raise ValueError("缺少风险类型")
+    now = timezone.now()
+    defaults = {
+        "host": host,
+        "snapshot": verdict.snapshot if verdict else None,
+        "environment": getattr(host.domain, "environment", "") or "prod",
+        "risk_type": normalized_risk_type,
+        "label": normalized_label,
+        "note": str(note or ""),
+        "reviewer": reviewer,
+        "rule_version": str(
+            (verdict.rule_version if verdict else "") or getattr(settings, "DNSRISK_RULE_VERSION", "") or ""
+        )[:64],
+        "reviewed_at": now,
+    }
+    if verdict is not None:
+        feedback, _ = DnsRiskFeedback.objects.update_or_create(verdict=verdict, defaults=defaults)
+        if normalized_label == DnsRiskFeedback.LABEL_CONFIRMED:
+            DnsRiskVerdictLatest.objects.filter(pk=verdict.pk).update(
+                review_status=DnsRiskVerdictLatest.REVIEW_STATUS_CONFIRMED,
+                reviewed_by=reviewer,
+                reviewed_at=now,
+                review_note=str(note or ""),
+                update_time=now,
+            )
+        elif normalized_label == DnsRiskFeedback.LABEL_FALSE_POSITIVE:
+            DnsRiskVerdictLatest.objects.filter(pk=verdict.pk).update(
+                review_status=DnsRiskVerdictLatest.REVIEW_STATUS_FALSE_POSITIVE,
+                reviewed_by=reviewer,
+                reviewed_at=now,
+                review_note=str(note or ""),
+                update_time=now,
+            )
+    else:
+        feedback = DnsRiskFeedback.objects.create(verdict=None, **defaults)
+    return {
+        "id": feedback.id,
+        "verdictId": feedback.verdict_id,
+        "hostId": host.id,
+        "fqdn": host.fqdn,
+        "riskType": feedback.risk_type,
+        "label": feedback.label,
+        "note": feedback.note,
+        "environment": feedback.environment,
+        "ruleVersion": feedback.rule_version,
+        "reviewedAt": feedback.reviewed_at.isoformat() if feedback.reviewed_at else None,
+        "reviewer": getattr(reviewer, "username", ""),
+    }
+
+
+def get_rule_quality_stats(environment="", days=30):
+    """按风险类型统计人工反馈的确认/误报/漏报与估算准确率。"""
+    from collections import Counter, defaultdict
+    from datetime import timedelta
+
+    normalized_days = max(1, int(days or 30))
+    since = timezone.now() - timedelta(days=normalized_days)
+    verdict_qs = DnsRiskVerdictLatest.objects.filter(update_time__gte=since)
+    feedback_qs = DnsRiskFeedback.objects.filter(reviewed_at__gte=since)
+    if environment:
+        verdict_qs = verdict_qs.filter(host__domain__environment=environment)
+        feedback_qs = feedback_qs.filter(environment=environment)
+    risk_types = set(verdict_qs.values_list("risk_type", flat=True).distinct())
+    risk_types.update(feedback_qs.values_list("risk_type", flat=True).distinct())
+    verdict_status_counts = defaultdict(Counter)
+    for row in verdict_qs.values("risk_type", "status"):
+        verdict_status_counts[row["risk_type"]][row["status"]] += 1
+    feedback_counts = defaultdict(Counter)
+    for row in feedback_qs.values("risk_type", "label"):
+        feedback_counts[row["risk_type"]][row["label"]] += 1
+    by_risk = {}
+    totals = Counter()
+    for risk_type in sorted(risk_types):
+        suspicious = int(verdict_status_counts[risk_type].get(DnsRiskVerdictLatest.STATUS_SUSPICIOUS, 0))
+        insufficient = int(verdict_status_counts[risk_type].get(DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE, 0))
+        normal = int(verdict_status_counts[risk_type].get(DnsRiskVerdictLatest.STATUS_NORMAL, 0))
+        error = int(verdict_status_counts[risk_type].get(DnsRiskVerdictLatest.STATUS_ERROR, 0))
+        confirmed = int(feedback_counts[risk_type].get(DnsRiskFeedback.LABEL_CONFIRMED, 0))
+        false_positive = int(feedback_counts[risk_type].get(DnsRiskFeedback.LABEL_FALSE_POSITIVE, 0))
+        false_negative = int(feedback_counts[risk_type].get(DnsRiskFeedback.LABEL_FALSE_NEGATIVE, 0))
+        reviewed_positive = confirmed + false_positive
+        by_risk[risk_type] = {
+            "normal": normal,
+            "suspicious": suspicious,
+            "insufficientBaseline": insufficient,
+            "error": error,
+            "confirmed": confirmed,
+            "falsePositive": false_positive,
+            "falseNegative": false_negative,
+            "unreviewedSuspicious": max(0, suspicious - reviewed_positive),
+            "precision": round(confirmed / reviewed_positive, 4) if reviewed_positive else None,
+            "falsePositiveRate": round(false_positive / reviewed_positive, 4) if reviewed_positive else None,
+            "recall": round(confirmed / (confirmed + false_negative), 4) if (confirmed + false_negative) else None,
+            "reviewCoverage": round(reviewed_positive / suspicious, 4) if suspicious else None,
+        }
+        totals["normal"] += normal
+        totals["suspicious"] += suspicious
+        totals["insufficientBaseline"] += insufficient
+        totals["error"] += error
+        totals["confirmed"] += confirmed
+        totals["falsePositive"] += false_positive
+        totals["falseNegative"] += false_negative
+        totals["reviewedPositive"] += reviewed_positive
+    totals["precision"] = (
+        round(totals["confirmed"] / totals["reviewedPositive"], 4) if totals["reviewedPositive"] else None
+    )
+    totals["falsePositiveRate"] = (
+        round(totals["falsePositive"] / totals["reviewedPositive"], 4) if totals["reviewedPositive"] else None
+    )
+    totals["recall"] = (
+        round(totals["confirmed"] / (totals["confirmed"] + totals["falseNegative"]), 4)
+        if (totals["confirmed"] + totals["falseNegative"])
+        else None
+    )
+    return {
+        "generatedAt": timezone.now().isoformat(),
+        "environment": environment or "all",
+        "days": normalized_days,
+        "ruleVersion": getattr(settings, "DNSRISK_RULE_VERSION", ""),
+        "summary": dict(totals),
+        "byRiskType": by_risk,
+    }

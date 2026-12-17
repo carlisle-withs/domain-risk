@@ -661,7 +661,7 @@ class DnsRiskServicesTestCase(TestCase):
         )
         evaluate_snapshot(snapshot, allowed_risks=["latency_distribution_anomaly"])
         verdict = DnsRiskVerdictLatest.objects.get(host=snapshot.host, risk_type="latency_distribution_anomaly")
-        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE)
         self.assertEqual(verdict.evidence["baselineStatus"], "insufficient")
 
     def test_latency_distribution_baseline_regression_marks_anomaly(self):
@@ -707,7 +707,7 @@ class DnsRiskServicesTestCase(TestCase):
         )
         evaluate_snapshot(snapshot, allowed_risks=["route_path_anomaly"])
         verdict = DnsRiskVerdictLatest.objects.get(host=snapshot.host, risk_type="route_path_anomaly")
-        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE)
         self.assertEqual(verdict.evidence["baselineStatus"], "insufficient")
 
     def test_failed_route_collection_does_not_mark_with_ready_baseline(self):

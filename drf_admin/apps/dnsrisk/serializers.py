@@ -58,6 +58,10 @@ class DnsTrustHostSerializer(serializers.ModelSerializer):
             "fqdn",
             "baseline_source",
             "baseline_status",
+            "baseline_egress_version",
+            "baseline_batch_id",
+            "baseline_approved_at",
+            "baseline_note",
             "allow_wildcard",
             "allow_axfr",
             "allow_rebind",
@@ -593,6 +597,11 @@ class DnsRiskVerdictSerializer(serializers.ModelSerializer):
             "summary_message",
             "detected_at",
             "snapshot_id",
+            "rule_version",
+            "confidence_tier",
+            "review_status",
+            "reviewed_at",
+            "review_note",
             "evidence",
         )
 

@@ -537,7 +537,7 @@ class EgressVersionAndDelegationTests(TestCase):
         with override_settings(DNSRISK_EGRESS_VERSION="wg-v2"):
             evaluate_snapshot(snapshot, allowed_risks=["resolution_path_anomaly"])
         verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="resolution_path_anomaly")
-        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE)
         self.assertTrue(verdict.evidence.get("baselineEgressStale"))
         self.assertEqual(verdict.evidence["traceMismatchReasons"], [])
 
@@ -612,9 +612,12 @@ class EgressVersionAndDelegationTests(TestCase):
             rrtype="A",
             rrvalue="1.2.3.4",
         )
-        review_host_candidates(host.id, batch.id, approve=True)
+        review_host_candidates(host.id, batch.id, approve=True, review_note="initial approval")
         host.refresh_from_db()
         self.assertEqual(host.baseline_egress_version, "wg-v2")
+        self.assertEqual(host.baseline_batch_id, batch.id)
+        self.assertEqual(host.baseline_note, "initial approval")
+        self.assertIsNotNone(host.baseline_approved_at)
         self.assertTrue(DnsTrustRecordBaseline.objects.filter(host=host, egress_version="wg-v2").exists())
         delegation = DnsTrustDelegationBaseline.objects.get(host=host)
         self.assertEqual(delegation.ns_names, ["ns3.dnsv2.com"])
