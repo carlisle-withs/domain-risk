@@ -31,6 +31,16 @@ def _rebuild_midterm_indexes(apps, schema_editor):
         ("DnsMidtermReviewStepRecord", "dnsrisk_mid_review__53bee6_idx", ["review_run", "step_no"]),
         ("DnsMidtermReviewStepRecord", "dnsrisk_mid_review__a9dd4f_idx", ["review_run", "status"]),
     ]
+    # 必须先建新索引再删旧索引：MySQL 中外键列上旧的联合索引可能承担 FK 索引职责，
+    # 先删会导致 "Cannot drop index ... needed in a foreign key constraint"。
+    for model_name, name, fields in adds:
+        model = apps.get_model("dnsrisk", model_name)
+        table = model._meta.db_table
+        if name in _index_names(connection, table):
+            continue
+        columns = [quote(model._meta.get_field(field).column) for field in fields]
+        with connection.cursor() as cursor:
+            cursor.execute("CREATE INDEX %s ON %s (%s)" % (quote(name), quote(table), ", ".join(columns)))
     for model_name, name in drops:
         model = apps.get_model("dnsrisk", model_name)
         table = model._meta.db_table
@@ -41,14 +51,6 @@ def _rebuild_midterm_indexes(apps, schema_editor):
                 cursor.execute("ALTER TABLE %s DROP INDEX %s" % (quote(table), quote(name)))
             else:
                 cursor.execute("DROP INDEX IF EXISTS %s" % quote(name))
-    for model_name, name, fields in adds:
-        model = apps.get_model("dnsrisk", model_name)
-        table = model._meta.db_table
-        if name in _index_names(connection, table):
-            continue
-        columns = [quote(model._meta.get_field(field).column) for field in fields]
-        with connection.cursor() as cursor:
-            cursor.execute("CREATE INDEX %s ON %s (%s)" % (quote(name), quote(table), ", ".join(columns)))
 
 
 class Migration(migrations.Migration):
