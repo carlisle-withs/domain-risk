@@ -39,6 +39,8 @@ RISK_ORDER = [
     "refused",
     "empty_answer",
     "record_deletion",
+    "missing_record",
+    "record_value_drift",
     "resolution_path_anomaly",
     "latency_distribution_anomaly",
     "route_path_anomaly",
@@ -57,6 +59,8 @@ RISK_SEVERITY = {
     "refused": "high",
     "empty_answer": "medium",
     "record_deletion": "medium",
+    "missing_record": "medium",
+    "record_value_drift": "medium",
     "resolution_path_anomaly": "high",
     "latency_distribution_anomaly": "medium",
     "route_path_anomaly": "medium",
@@ -77,6 +81,8 @@ HIGH_CONFIDENCE_RISKS = {
 REVIEW_REQUIRED_RISKS = {
     "empty_answer",
     "record_deletion",
+    "missing_record",
+    "record_value_drift",
     "resolution_path_anomaly",
     "latency_distribution_anomaly",
     "route_path_anomaly",
@@ -92,6 +98,8 @@ STABLE_BATCH_RISKS = [
     "refused",
     "empty_answer",
     "record_deletion",
+    "missing_record",
+    "record_value_drift",
     "resolution_path_anomaly",
     "latency_distribution_anomaly",
     "route_path_anomaly",
@@ -120,7 +128,7 @@ OWNERSHIP_METHOD_CATALOG = [
         "code": "availability_baseline_validation",
         "label": "服务可达性与记录基线校验",
         "description": "通过可达性、RCODE 和主记录基线比对发现停服、拒绝服务、空应答与记录缺失。",
-        "riskTypes": ["unreach", "no_service", "refused", "empty_answer", "record_deletion"],
+        "riskTypes": ["unreach", "no_service", "refused", "empty_answer", "record_deletion", "missing_record", "record_value_drift"],
     },
     {
         "code": "authority_chain_integrity",
@@ -389,6 +397,105 @@ def _material_record_deletion_state(host_records, observed_records, fqdn, rcode)
     return False, expected_fingerprints, observed_fingerprints
 
 
+def _normalize_answer_record_value(rrtype, value):
+    record_type = str(rrtype or "").upper().strip()
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if record_type in {"A", "AAAA"}:
+        return text.lower()
+    if record_type in {"NS", "CNAME", "PTR"}:
+        return normalize_name(text)
+    if record_type == "SOA":
+        parts = text.split()
+        if parts:
+            return " ".join([normalize_name(parts[0])] + [item.lower() for item in parts[1:]])
+        return text.lower()
+    if record_type == "MX":
+        parts = text.split()
+        if len(parts) >= 2:
+            return "%s %s" % (parts[0], normalize_name(parts[-1]))
+        return text.lower()
+    if record_type == "TXT":
+        return text
+    return " ".join(text.split())
+
+
+def _answer_record_value_sets(records, fqdn, required_only=False):
+    grouped = defaultdict(set)
+    normalized_fqdn = normalize_name(fqdn)
+    for item in records:
+        if str(getattr(item, "section", "") or "") != DnsTrustRecordBaseline.SECTION_ANSWER:
+            continue
+        if normalize_name(getattr(item, "rrname", "")) != normalized_fqdn:
+            continue
+        if required_only and getattr(item, "is_required", True) is False:
+            continue
+        rrtype = str(getattr(item, "rrtype", "") or "").upper().strip()
+        if not rrtype:
+            continue
+        value = _normalize_answer_record_value(rrtype, getattr(item, "rrvalue", ""))
+        if value:
+            grouped[rrtype].add(value)
+    return grouped
+
+
+def _evaluate_record_presence_and_drift(host_records, observed_records, fqdn):
+    expected_by_type = _answer_record_value_sets(host_records, fqdn, required_only=True)
+    observed_by_type = _answer_record_value_sets(observed_records, fqdn)
+    missing_types = []
+    drifts = {}
+    for rrtype, expected_values in expected_by_type.items():
+        observed_values = observed_by_type.get(rrtype) or set()
+        if not observed_values:
+            missing_types.append(
+                {
+                    "rrtype": rrtype,
+                    "expected": sorted(expected_values),
+                }
+            )
+            continue
+        if expected_values != observed_values:
+            drifts[rrtype] = {
+                "baseline": sorted(expected_values),
+                "observed": sorted(observed_values),
+                "added": sorted(observed_values - expected_values),
+                "removed": sorted(expected_values - observed_values),
+            }
+    missing_evidence = {
+        "fqdn": fqdn,
+        "baselineTypes": sorted(expected_by_type.keys()),
+        "observedTypes": sorted(observed_by_type.keys()),
+        "missingTypes": missing_types,
+    }
+    drift_evidence = {
+        "fqdn": fqdn,
+        "baselineTypes": sorted(expected_by_type.keys()),
+        "observedTypes": sorted(observed_by_type.keys()),
+        "valueDrifts": drifts,
+    }
+    missing_hit = bool(missing_types)
+    drift_hit = bool(drifts)
+    if missing_hit:
+        missing_summary = "需复核异常：基线 required 主记录类型缺失（%s）" % ",".join(
+            item["rrtype"] for item in missing_types[:4]
+        )
+    else:
+        missing_summary = "未发现基线主记录类型缺失"
+    if drift_hit:
+        drift_summary = "需复核异常：主记录值与基线存在差异（%s）" % ",".join(sorted(drifts.keys())[:4])
+    else:
+        drift_summary = "未发现主记录值相对基线漂移"
+    return (
+        missing_hit,
+        missing_evidence,
+        missing_summary,
+        drift_hit,
+        drift_evidence,
+        drift_summary,
+    )
+
+
 def _material_ns_ip_mismatch(expected_ips, observed_ips):
     normalized_expected = {str(item or "").strip() for item in expected_ips if str(item or "").strip()}
     normalized_observed = {str(item or "").strip() for item in observed_ips if str(item or "").strip()}
@@ -485,6 +592,15 @@ def _ns_sets_materially_differ(baseline_ns, terminal_ns, zone_domain=""):
     if _ns_provider_families_overlap(baseline_ns, terminal_ns):
         return False
     return baseline_zones.isdisjoint(terminal_zones)
+
+
+def _failure_confirmation_allows_alert(confirmation):
+    if not isinstance(confirmation, dict):
+        # 旧快照/手工构造快照没有复核字段：保持兼容行为
+        return True
+    if not confirmation.get("attempted"):
+        return True
+    return bool(confirmation.get("allFailed"))
 
 
 def _build_resolution_path_evidence(
@@ -1008,6 +1124,24 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         fqdn,
         snapshot.rcode,
     )
+    (
+        missing_record_hit,
+        missing_record_evidence,
+        missing_record_summary,
+        record_value_drift_hit,
+        record_value_drift_evidence,
+        record_value_drift_summary,
+    ) = _evaluate_record_presence_and_drift(host_records, observed_records, fqdn)
+    response_available_for_record_compare = bool(
+        str(snapshot.rcode or "").upper() == "NOERROR" and not str(snapshot.error_kind or "").strip()
+    )
+    if not response_available_for_record_compare:
+        missing_record_hit = False
+        record_value_drift_hit = False
+        missing_record_evidence["skippedReason"] = str(snapshot.error_kind or snapshot.rcode or "response_unavailable")
+        record_value_drift_evidence["skippedReason"] = str(snapshot.error_kind or snapshot.rcode or "response_unavailable")
+        missing_record_summary = "当前响应不可用，暂不比较记录类型缺失"
+        record_value_drift_summary = "当前响应不可用，暂不比较记录值漂移"
     primary_ttls = [
         item.ttl
         for item in observed_records
@@ -1125,13 +1259,24 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         ns_ip_evidence.update(trace_support)
         ns_name_evidence.update(trace_support)
 
+    failure_confirmation = (snapshot.flags or {}).get("failureConfirmation")
+    failure_confirmation_confirmed = _failure_confirmation_allows_alert(failure_confirmation)
+    unreach_hit = bool(primary_expected and snapshot.error_kind == "timeout" and failure_confirmation_confirmed)
+    unreach_recovered = bool(primary_expected and snapshot.error_kind == "timeout" and not failure_confirmation_confirmed)
     _evaluate_risk(
         snapshot,
         allowed_risks,
         "unreach",
-        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if primary_expected and snapshot.error_kind == "timeout" else DnsRiskVerdictLatest.STATUS_NORMAL,
-        "高置信异常：查询超时，建议优先排查解析链路" if primary_expected and snapshot.error_kind == "timeout" else "未发现不可达异常",
-        {"expected": sorted(primary_expected), "errorKind": snapshot.error_kind, "rcode": snapshot.rcode},
+        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if unreach_hit else DnsRiskVerdictLatest.STATUS_NORMAL,
+        "需复核超时并已确认：查询超时，建议优先排查解析链路" if unreach_hit else (
+            "初次查询超时，复核重试已恢复，不判不可达异常" if unreach_recovered else "未发现不可达异常"
+        ),
+        {
+            "expected": sorted(primary_expected),
+            "errorKind": snapshot.error_kind,
+            "rcode": snapshot.rcode,
+            "failureConfirmation": failure_confirmation,
+        },
     )
     service_failure_kinds = {"servfail", "connection_refused"}
     service_failure_matches_baseline = snapshot.error_kind in service_failure_kinds
@@ -1150,27 +1295,37 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
                 service_failure_matches_baseline = bool(failed_types & expected_primary_types)
             else:
                 service_failure_matches_baseline = bool(failed_types)
-    no_service_hit = bool(primary_expected and service_failure_matches_baseline)
+    no_service_candidate = bool(primary_expected and service_failure_matches_baseline)
+    no_service_hit = bool(no_service_candidate and failure_confirmation_confirmed)
+    no_service_recovered = bool(no_service_candidate and not failure_confirmation_confirmed)
     _evaluate_risk(
         snapshot,
         allowed_risks,
         "no_service",
         DnsRiskVerdictLatest.STATUS_SUSPICIOUS if no_service_hit else DnsRiskVerdictLatest.STATUS_NORMAL,
-        "高置信异常：目标 DNS 服务返回 SERVFAIL 或连接被拒绝" if no_service_hit else "未发现 no-service 异常",
+        "需复核并已确认：目标 DNS 服务返回 SERVFAIL 或连接被拒绝" if no_service_hit else (
+            "初次 SERVFAIL/连接失败，复核重试已恢复，不判 no-service 异常" if no_service_recovered else "未发现 no-service 异常"
+        ),
         {
             "expected": sorted(primary_expected),
             "expectedTypes": sorted(expected_primary_types),
             "errorKind": snapshot.error_kind,
             "rcode": snapshot.rcode,
+            "failureConfirmation": failure_confirmation,
         },
     )
+    refused_candidate = bool(snapshot.rcode == "REFUSED")
+    refused_hit = bool(refused_candidate and failure_confirmation_confirmed)
+    refused_recovered = bool(refused_candidate and not failure_confirmation_confirmed)
     _evaluate_risk(
         snapshot,
         allowed_risks,
         "refused",
-        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if snapshot.rcode == "REFUSED" else DnsRiskVerdictLatest.STATUS_NORMAL,
-        "高置信异常：目标返回 REFUSED" if snapshot.rcode == "REFUSED" else "未发现拒绝查询异常",
-        {"rcode": snapshot.rcode},
+        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if refused_hit else DnsRiskVerdictLatest.STATUS_NORMAL,
+        "需复核并已确认：目标返回 REFUSED" if refused_hit else (
+            "初次返回 REFUSED，复核重试已恢复，不判拒绝异常" if refused_recovered else "未发现拒绝查询异常"
+        ),
+        {"rcode": snapshot.rcode, "failureConfirmation": failure_confirmation},
     )
     _evaluate_risk(
         snapshot,
@@ -1193,6 +1348,22 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
             "observedFingerprints": [list(item) for item in sorted(observed_fingerprints)],
             "rcode": snapshot.rcode,
         },
+    )
+    _evaluate_risk(
+        snapshot,
+        allowed_risks,
+        "missing_record",
+        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if missing_record_hit else DnsRiskVerdictLatest.STATUS_NORMAL,
+        missing_record_summary,
+        missing_record_evidence,
+    )
+    _evaluate_risk(
+        snapshot,
+        allowed_risks,
+        "record_value_drift",
+        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if record_value_drift_hit else DnsRiskVerdictLatest.STATUS_NORMAL,
+        record_value_drift_summary,
+        record_value_drift_evidence,
     )
     _evaluate_risk(
         snapshot,
@@ -1278,6 +1449,8 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
     baseline_dependent_risks = {
         "empty_answer",
         "record_deletion",
+        "missing_record",
+        "record_value_drift",
         "resolution_path_anomaly",
         "latency_distribution_anomaly",
         "route_path_anomaly",
@@ -1292,21 +1465,42 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         if not verdict or verdict.status != DnsRiskVerdictLatest.STATUS_NORMAL:
             continue
         reason = ""
+        target_status = DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE
         if baseline_insufficient:
             reason = "baseline_stale" if baseline_stale else "baseline_missing"
         elif risk_type == "resolution_path_anomaly" and path_delegation_insufficient:
             reason = "delegation_baseline_missing"
+        elif risk_type == "resolution_path_anomaly" and not resolution_path_evidence.get("resolutionTraceSummary"):
+            reason = "missing_method_evidence"
+            target_status = DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE
+        elif risk_type == "resolution_path_anomaly" and resolution_path_evidence.get("traceInsufficient"):
+            reason = "trace_insufficient"
+            target_status = DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE
         elif risk_type in {"latency_distribution_anomaly", "route_path_anomaly"}:
-            if str(verdict.evidence.get("baselineStatus") or "") != "ready":
+            evidence_now = verdict.evidence or {}
+            anomaly_reasons = set(evidence_now.get("anomalyReasons") or [])
+            if "missing_method_evidence" in anomaly_reasons:
+                reason = "missing_method_evidence"
+                target_status = DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE
+            elif str(evidence_now.get("collectionStatus") or "") in {"failed", "insufficient"}:
+                reason = "method_collection_failed"
+                target_status = DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE
+            elif str(evidence_now.get("baselineStatus") or "") != "ready":
                 reason = "method_baseline_insufficient"
         if not reason:
             continue
         evidence = dict(verdict.evidence or {})
-        evidence["baselineInsufficient"] = True
+        evidence["baselineInsufficient"] = target_status == DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE
+        evidence["insufficientReason"] = reason
         evidence["baselineInsufficientReason"] = reason
+        summary = (
+            "基线缺失、过期或样本不足，暂无法完成基线判定"
+            if target_status == DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE
+            else "方法证据未采集/采集失败，暂无法完成判定"
+        )
         DnsRiskVerdictLatest.objects.filter(pk=verdict.pk).update(
-            status=DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE,
-            summary_message="基线缺失、过期或样本不足，暂无法完成基线判定",
+            status=target_status,
+            summary_message=summary,
             evidence_text=json_dumps(evidence, {}),
             rule_version=str(getattr(settings, "DNSRISK_RULE_VERSION", "") or "")[:64],
             confidence_tier=get_risk_confidence_tier(risk_type),

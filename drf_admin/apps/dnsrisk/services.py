@@ -447,11 +447,13 @@ def build_records_from_section(lines, section, step_index, repeat_index, query_n
     return rows
 
 
-def find_trust_host(fqdn, host_id=None):
+def find_trust_host(fqdn, host_id=None, environment=""):
     queryset = DnsTrustHost.objects.select_related("domain").filter(fqdn=normalize_name(fqdn), enabled=True, domain__enabled=True)
     if host_id:
         # 同名主机可能同时存在于生产和实验环境，调用方指定了主机时只认该主机
         return queryset.filter(pk=host_id).first()
+    if environment:
+        queryset = queryset.filter(domain__environment=str(environment).strip())
     return queryset.first()
 
 
@@ -484,7 +486,11 @@ def record_dns_observation(region_result, observation_payload, scan_job=None, al
     if host is not None and normalize_name(getattr(host, "fqdn", "")) != fqdn:
         host = None
     if host is None:
-        host = find_trust_host(fqdn, host_id=observation_payload.get("host_id") or observation_payload.get("hostId"))
+        host = find_trust_host(
+            fqdn,
+            host_id=observation_payload.get("host_id") or observation_payload.get("hostId"),
+            environment=(getattr(scan_job, "environment", "") if scan_job else ""),
+        )
     fake_probe_ips = _find_fake_probe_ips(observation_payload.get("records") or [])
     snapshot_defaults = {
         "scan_job": scan_job,
@@ -1659,6 +1665,32 @@ def bulk_review_host_candidates(
     }
 
 
+_BASELINE_EXTRA_QUERY_TYPES = ("A", "AAAA", "CNAME", "MX", "TXT", "NS", "SOA", "PTR", "SRV", "CAA")
+
+
+def _baseline_required_answer_types(host, fqdn):
+    if not host or not getattr(host, "pk", None):
+        return []
+    result = []
+    seen = set()
+    try:
+        rows = host.baseline_records.filter(
+            section=DnsTrustRecordBaseline.SECTION_ANSWER,
+            is_required=True,
+        ).values_list("rrname", "rrtype")
+    except Exception:
+        return []
+    normalized_fqdn = normalize_name(fqdn)
+    for rrname, rrtype in rows:
+        if normalize_name(rrname) != normalized_fqdn:
+            continue
+        record_type = str(rrtype or "").upper().strip()
+        if record_type in _BASELINE_EXTRA_QUERY_TYPES and record_type not in seen:
+            seen.add(record_type)
+            result.append(record_type)
+    return result
+
+
 def build_batch_scan_query_plan(host, transport=None):
     zone_domain = normalize_name(host.domain.domain)
     fqdn = normalize_name(host.fqdn)
@@ -1666,22 +1698,30 @@ def build_batch_scan_query_plan(host, transport=None):
     if transport not in {"udp", "tcp"}:
         transport = "udp"
     if fqdn == zone_domain:
-        return [
+        plan = [
             {"query_name": zone_domain, "record_type": "A", "transport": transport, "server_mode": "resolver"},
             {"query_name": zone_domain, "record_type": "AAAA", "transport": transport, "server_mode": "resolver"},
             {"query_name": zone_domain, "record_type": "NS", "transport": transport, "server_mode": "resolver"},
             {"query_name": zone_domain, "record_type": "SOA", "transport": transport, "server_mode": "resolver"},
         ]
-    if _is_ns_host(host):
-        return [
+    elif _is_ns_host(host):
+        plan = [
             {"query_name": fqdn, "record_type": "A", "transport": transport, "server_mode": "resolver"},
             {"query_name": fqdn, "record_type": "AAAA", "transport": transport, "server_mode": "resolver"},
         ]
-    return [
-        {"query_name": fqdn, "record_type": "A", "transport": transport, "server_mode": "resolver"},
-        {"query_name": fqdn, "record_type": "AAAA", "transport": transport, "server_mode": "resolver"},
-        {"query_name": fqdn, "record_type": "CNAME", "transport": transport, "server_mode": "resolver"},
-    ]
+    else:
+        plan = [
+            {"query_name": fqdn, "record_type": "A", "transport": transport, "server_mode": "resolver"},
+            {"query_name": fqdn, "record_type": "AAAA", "transport": transport, "server_mode": "resolver"},
+            {"query_name": fqdn, "record_type": "CNAME", "transport": transport, "server_mode": "resolver"},
+        ]
+    existing_types = {str(item.get("record_type") or "").upper() for item in plan if item.get("query_name") == fqdn}
+    for record_type in _baseline_required_answer_types(host, fqdn):
+        if record_type in existing_types:
+            continue
+        plan.append({"query_name": fqdn, "record_type": record_type, "transport": transport, "server_mode": "resolver"})
+        existing_types.add(record_type)
+    return plan
 
 
 def _highest_severity(verdicts):
@@ -1741,6 +1781,14 @@ def _build_scan_result_defaults(job, host, snapshot, result_payload, suspicious_
     suspicious_risk_types = [verdict.risk_type for verdict in suspicious_verdicts]
     insufficient_verdicts = list(insufficient_verdicts or [])
     insufficient_risk_types = [verdict.risk_type for verdict in insufficient_verdicts]
+    insufficient_baseline_verdicts = [
+        item for item in insufficient_verdicts
+        if item.status == DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE
+    ]
+    insufficient_evidence_verdicts = [
+        item for item in insufficient_verdicts
+        if item.status == DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE
+    ]
     method_codes = sorted({get_method_code_by_risk(item) for item in suspicious_risk_types if get_method_code_by_risk(item)})
     confidence_tier = get_highest_confidence_tier(suspicious_risk_types)
     confidence_label = (
@@ -1754,9 +1802,12 @@ def _build_scan_result_defaults(job, host, snapshot, result_payload, suspicious_
     elif snapshot and snapshot.error_kind == "environment_fake_ip":
         status = DnsBatchScanResult.STATUS_ERROR
         summary_message = snapshot.summary_message or "检测到 fake-IP 解析结果，已跳过风险判定"
-    elif insufficient_verdicts:
+    elif insufficient_baseline_verdicts:
         status = DnsBatchScanResult.STATUS_INSUFFICIENT_BASELINE
-        summary_message = "基线缺失、过期或样本不足，%s 类基线判定无法完成" % len(insufficient_risk_types)
+        summary_message = "基线缺失、过期或样本不足，%s 类基线判定无法完成" % len(insufficient_baseline_verdicts)
+    elif insufficient_evidence_verdicts:
+        status = DnsBatchScanResult.STATUS_INSUFFICIENT_EVIDENCE
+        summary_message = "方法证据未采集或采集失败，%s 类判定无法完成" % len(insufficient_evidence_verdicts)
     elif snapshot:
         status = DnsBatchScanResult.STATUS_NORMAL
         summary_message = snapshot.summary_message or "扫描完成，未发现 DNS 异常"
@@ -1781,14 +1832,23 @@ def _build_scan_result_defaults(job, host, snapshot, result_payload, suspicious_
                 "resolver": job.resolver_ip,
                 "queryPlan": snapshot.query_plan if snapshot else [],
                 "verdicts": [_serialize_verdict_summary(item) for item in suspicious_verdicts],
-                "insufficientBaselineRiskTypes": insufficient_risk_types,
+                "insufficientBaselineRiskTypes": [item.risk_type for item in insufficient_baseline_verdicts],
                 "insufficientBaselineReasons": sorted(
                     {
                         str((item.evidence or {}).get("baselineInsufficientReason") or "")
-                        for item in insufficient_verdicts
+                        for item in insufficient_baseline_verdicts
                         if (item.evidence or {}).get("baselineInsufficientReason")
                     }
                 ),
+                "insufficientEvidenceRiskTypes": [item.risk_type for item in insufficient_evidence_verdicts],
+                "insufficientEvidenceReasons": sorted(
+                    {
+                        str((item.evidence or {}).get("insufficientReason") or "")
+                        for item in insufficient_evidence_verdicts
+                        if (item.evidence or {}).get("insufficientReason")
+                    }
+                ),
+                "insufficientRiskTypes": insufficient_risk_types,
                 "methodCodes": method_codes,
                 "methodLabels": [item["label"] for item in OWNERSHIP_METHOD_CATALOG if item["code"] in method_codes],
                 "methodCount": len(method_codes),
@@ -1832,7 +1892,9 @@ def _build_scan_probe_options(job, host):
     options["trace_transport"] = str(getattr(settings, "DNSRISK_TRACE_TRANSPORT", "udp") or "udp").strip().lower()
     options["latency_transport"] = str(getattr(settings, "DNSRISK_LATENCY_TRANSPORT", options["trace_transport"]) or options["trace_transport"]).strip().lower()
     options["collect_dnssec_validation"] = True
-    options["dnssec_resolvers"] = normalize_resolver_pool(job.resolver_ip, (job.filters or {}).get("resolverPool"))
+    resolver_pool = normalize_resolver_pool(job.resolver_ip, (job.filters or {}).get("resolverPool"))
+    options["dnssec_resolvers"] = resolver_pool
+    options["confirmation_resolvers"] = resolver_pool
     analysis_mode = str(getattr(job, "analysis_mode", "") or DnsBatchScanJob.ANALYSIS_MODE_DEEP).strip().lower()
     if analysis_mode == DnsBatchScanJob.ANALYSIS_MODE_FAST:
         # 快速模式：只做主查询/基线比对/跨解析器复核，跳过解析路径追踪、延迟分布与 MTR 路由
@@ -1961,7 +2023,10 @@ def _persist_scan_host_result(job, host, result_payload):
                 host=host,
                 snapshot=snapshot,
                 risk_type__in=STABLE_BATCH_RISKS,
-                status=DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE,
+                status__in=[
+                    DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE,
+                    DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE,
+                ],
             ).order_by("risk_type")
         )
     defaults = _build_scan_result_defaults(
@@ -2036,6 +2101,7 @@ def _build_scan_chunk_stats(results):
         "successHosts": 0,
         "suspiciousHosts": 0,
         "insufficientBaselineHosts": 0,
+        "insufficientEvidenceHosts": 0,
         "errorHosts": 0,
         "riskCounter": Counter(),
         "severityCounter": Counter(),
@@ -2067,6 +2133,9 @@ def _build_scan_chunk_stats(results):
                 stats["domainCounter"].update([result["domain"]])
         elif status == DnsBatchScanResult.STATUS_INSUFFICIENT_BASELINE:
             stats["insufficientBaselineHosts"] += 1
+            stats["successHosts"] += 1
+        elif status == DnsBatchScanResult.STATUS_INSUFFICIENT_EVIDENCE:
+            stats["insufficientEvidenceHosts"] += 1
             stats["successHosts"] += 1
         elif status == DnsBatchScanResult.STATUS_ERROR:
             stats["errorHosts"] += 1
@@ -2108,6 +2177,7 @@ def _merge_scan_job_progress(job_id, results, last_error=""):
         job.suspicious_hosts = int(job.suspicious_hosts or 0) + stats["suspiciousHosts"]
         job.error_hosts = int(job.error_hosts or 0) + stats["errorHosts"]
         insufficient_baseline_hosts = int(existing_summary.get("insufficientBaselineHosts") or 0) + stats["insufficientBaselineHosts"]
+        insufficient_evidence_hosts = int(existing_summary.get("insufficientEvidenceHosts") or 0) + stats["insufficientEvidenceHosts"]
         job.status = DnsBatchScanJob.STATUS_RUNNING
         job.summary_message = "已完成 %s/%s 主机，异常 %s，错误 %s" % (
             job.processed_hosts,
@@ -2123,6 +2193,7 @@ def _merge_scan_job_progress(job_id, results, last_error=""):
                 "successHosts": job.success_hosts,
                 "suspiciousHosts": job.suspicious_hosts,
                 "insufficientBaselineHosts": insufficient_baseline_hosts,
+                "insufficientEvidenceHosts": insufficient_evidence_hosts,
                 "errorHosts": job.error_hosts,
                 "riskTypeCounts": dict(risk_counter),
                 "severityCounts": dict(severity_counter),
@@ -2167,6 +2238,7 @@ def _build_scan_summary_from_db(job):
     success_hosts = 0
     suspicious_hosts = 0
     insufficient_baseline_hosts = 0
+    insufficient_evidence_hosts = 0
     error_hosts = 0
     for row in rows:
         if row.status == DnsBatchScanResult.STATUS_SUSPICIOUS:
@@ -2188,6 +2260,9 @@ def _build_scan_summary_from_db(job):
         elif row.status == DnsBatchScanResult.STATUS_INSUFFICIENT_BASELINE:
             insufficient_baseline_hosts += 1
             success_hosts += 1
+        elif row.status == DnsBatchScanResult.STATUS_INSUFFICIENT_EVIDENCE:
+            insufficient_evidence_hosts += 1
+            success_hosts += 1
         elif row.status == DnsBatchScanResult.STATUS_ERROR:
             error_hosts += 1
         else:
@@ -2207,12 +2282,14 @@ def _build_scan_summary_from_db(job):
         method_counter,
         latency_samples,
         insufficient_baseline_hosts=insufficient_baseline_hosts,
+        insufficient_evidence_hosts=insufficient_evidence_hosts,
     )
     return {
         "processed_hosts": len(rows),
         "success_hosts": success_hosts,
         "suspicious_hosts": suspicious_hosts,
         "insufficient_baseline_hosts": insufficient_baseline_hosts,
+        "insufficient_evidence_hosts": insufficient_evidence_hosts,
         "error_hosts": error_hosts,
         "summary": summary,
     }
@@ -2366,6 +2443,7 @@ def _build_scan_job_summary(
     method_counter,
     latency_samples,
     insufficient_baseline_hosts=0,
+    insufficient_evidence_hosts=0,
 ):
     top_domains = [
         {"domain": domain, "riskCount": count}
@@ -2378,6 +2456,7 @@ def _build_scan_job_summary(
         "successHosts": success_hosts,
         "suspiciousHosts": suspicious_hosts,
         "insufficientBaselineHosts": int(insufficient_baseline_hosts or 0),
+        "insufficientEvidenceHosts": int(insufficient_evidence_hosts or 0),
         "errorHosts": error_hosts,
         "riskTypeCounts": dict(risk_counter),
         "severityCounts": dict(severity_counter),
@@ -3105,12 +3184,32 @@ def _load_recent_completed_scan_jobs(environment, limit=20):
 def _build_real_measurement_stats(recent_jobs):
     jobs = list(recent_jobs or [])
     latest_job = jobs[0] if jobs else None
+    measured_hosts = sum(int(item.processed_hosts or 0) for item in jobs)
+    success_hosts = sum(int(item.success_hosts or 0) for item in jobs)
+    suspicious_hosts = sum(int(item.suspicious_hosts or 0) for item in jobs)
+    error_hosts = sum(int(item.error_hosts or 0) for item in jobs)
+    insufficient_baseline_hosts = 0
+    insufficient_evidence_hosts = 0
+    for item in jobs:
+        summary = {}
+        try:
+            summary = json.loads(item.summary_text or "{}")
+        except (TypeError, ValueError):
+            summary = {}
+        insufficient_baseline_hosts += int(summary.get("insufficientBaselineHosts") or 0)
+        insufficient_evidence_hosts += int(summary.get("insufficientEvidenceHosts") or 0)
+    normal_hosts = max(0, success_hosts - insufficient_baseline_hosts - insufficient_evidence_hosts)
+    determined_hosts = normal_hosts + suspicious_hosts
     return {
         "recentCompletedJobCount": len(jobs),
-        "recentMeasuredHostCount": sum(int(item.processed_hosts or 0) for item in jobs),
-        "recentNormalHostCount": sum(int(item.success_hosts or 0) for item in jobs),
-        "recentSuspiciousHostCount": sum(int(item.suspicious_hosts or 0) for item in jobs),
-        "recentErrorHostCount": sum(int(item.error_hosts or 0) for item in jobs),
+        "recentMeasuredHostCount": measured_hosts,
+        "recentNormalHostCount": normal_hosts,
+        "recentSuspiciousHostCount": suspicious_hosts,
+        "recentErrorHostCount": error_hosts,
+        "recentInsufficientBaselineHostCount": insufficient_baseline_hosts,
+        "recentInsufficientEvidenceHostCount": insufficient_evidence_hosts,
+        "recentDeterminedHostCount": determined_hosts,
+        "validDeterminationPercent": round((determined_hosts / measured_hosts) * 100, 2) if measured_hosts else 0,
         "latestCompletedAt": latest_job.finished_at.isoformat() if latest_job and latest_job.finished_at else None,
     }
 
@@ -3120,7 +3219,10 @@ def get_ownership_kpi_payload(environment=DnsTrustDomain.ENV_PROD):
     measurement = _build_real_measurement_stats(recent_jobs)
     measured_hosts = int(measurement.get("recentMeasuredHostCount") or 0)
     normal_hosts = int(measurement.get("recentNormalHostCount") or 0)
-    accuracy_percent = round((normal_hosts / measured_hosts) * 100, 2) if measured_hosts else 0
+    normal_ratio_percent = round((normal_hosts / measured_hosts) * 100, 2) if measured_hosts else 0
+    quality_payload = get_rule_quality_stats(environment=environment, days=30)
+    feedback_precision = (quality_payload.get("summary") or {}).get("precision")
+    accuracy_percent = round(feedback_precision * 100, 2) if feedback_precision is not None else None
     profiles = list(
         DnsOwnershipMonitorProfile.objects.select_related("last_job")
         .filter(environment=environment, enabled=True)
@@ -3142,6 +3244,8 @@ def get_ownership_kpi_payload(environment=DnsTrustDomain.ENV_PROD):
         "supportedMethodCount": len(OWNERSHIP_METHOD_CATALOG),
         "methodQualified": len(OWNERSHIP_METHOD_CATALOG) >= 3,
         "accuracyPercent": accuracy_percent,
+        "normalRatioPercent": normal_ratio_percent,
+        "determinationCoveragePercent": measurement.get("validDeterminationPercent"),
         "methodCatalog": build_method_catalog(),
         "enabledProfileCount": len(profiles),
         "recentAvgScanSeconds": avg_scan_seconds,

@@ -282,6 +282,11 @@ def clean_dns_probe_options(target, options):
             for item in (options.get("dnssec_resolvers") or [])
             if str(item or "").strip()
         ][:4],
+        "confirmation_resolvers": [
+            str(item).strip()
+            for item in (options.get("confirmation_resolvers") or [])
+            if str(item or "").strip()
+        ][:4],
         "latency_transport": str(options.get("latency_transport") or options.get("trace_transport") or "udp").strip().lower() if str(options.get("latency_transport") or options.get("trace_transport") or "udp").strip().lower() in {"udp", "tcp"} else "udp",
         "authority_method_analysis": bool(options.get("authority_method_analysis", options.get("compare_with_trust", False))),
         "route_path_analysis": bool(options.get("route_path_analysis", True)),
@@ -1102,6 +1107,56 @@ def execute_dns_probe(target, options, region=None, node=None):
     raw_payload["resolution_trace"] = resolution_trace
     raw_payload["authority_method_evidence"] = authority_method_evidence
     success = bool(primary["answer"]) and primary["rcode"] == "NOERROR"
+    failure_confirmation_payload = None
+    primary_error_kind = str(primary.get("error_kind") or "").lower()
+    primary_rcode = str(primary.get("rcode") or "").upper()
+    if not success and (
+        primary_error_kind in {"timeout", "servfail", "connection_refused"}
+        or primary_rcode in {"TIMEOUT", "SERVFAIL", "REFUSED"}
+    ):
+        confirmation_candidates = []
+        for item in cleaned.get("confirmation_resolvers") or []:
+            candidate = str(item or "").strip()
+            if candidate and candidate != resolver_ip and candidate not in confirmation_candidates:
+                confirmation_candidates.append(candidate)
+                break
+        if resolver_ip and resolver_ip not in confirmation_candidates:
+            confirmation_candidates.append(resolver_ip)
+        confirmation_outcomes = []
+        for server in confirmation_candidates[:2]:
+            try:
+                confirm_result = run_single_dns_query(
+                    query_name=host_target,
+                    record_type=cleaned["record_type"] if cleaned["record_type"] != "AXFR" else "A",
+                    resolver_ip=server,
+                    timeout=cleaned["timeout"],
+                    transport=cleaned["transport"],
+                    server_mode=cleaned["server_mode"],
+                    edns=cleaned["edns"],
+                    dnssec=cleaned["dnssec"],
+                )
+            except Exception as exc:
+                confirm_result = {
+                    "success": False,
+                    "rcode": "DNSERROR",
+                    "error_kind": "dns_error",
+                    "error_message": str(exc),
+                }
+            confirmation_outcomes.append(
+                {
+                    "resolver": server,
+                    "success": bool(confirm_result.get("success")),
+                    "rcode": str(confirm_result.get("rcode") or ""),
+                    "error_kind": str(confirm_result.get("error_kind") or ""),
+                    "error_message": str(confirm_result.get("error_message") or "")[:200],
+                }
+            )
+        if confirmation_outcomes:
+            failure_confirmation_payload = {
+                "attempted": True,
+                "allFailed": all(not item.get("success") for item in confirmation_outcomes),
+                "outcomes": confirmation_outcomes,
+            }
     flags = dict(primary.get("flags") or {})
     if step_outcomes:
         flags["stepOutcomes"] = step_outcomes
@@ -1111,6 +1166,8 @@ def execute_dns_probe(target, options, region=None, node=None):
         flags["delegationBaseline"] = delegation_baseline_payload
     if dnssec_validation:
         flags["dnssecValidation"] = dnssec_validation
+    if failure_confirmation_payload:
+        flags["failureConfirmation"] = failure_confirmation_payload
     if authority_method_evidence:
         for item in authority_method_evidence:
             if item.get("methodCode") == "latency_distribution_analysis":

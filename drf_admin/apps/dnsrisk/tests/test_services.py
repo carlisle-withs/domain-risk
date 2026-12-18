@@ -423,7 +423,7 @@ class DnsRiskServicesTestCase(TestCase):
         )
         evaluate_snapshot(snapshot, allowed_risks=["resolution_path_anomaly"])
         verdict = DnsRiskVerdictLatest.objects.get(host=snapshot.host, risk_type="resolution_path_anomaly")
-        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE)
         self.assertEqual(verdict.evidence["traceMismatchReasons"], [])
         self.assertTrue(verdict.evidence.get("traceInsufficient"))
 
@@ -536,7 +536,7 @@ class DnsRiskServicesTestCase(TestCase):
         )
         evaluate_snapshot(snapshot, allowed_risks=["resolution_path_anomaly"])
         verdict = DnsRiskVerdictLatest.objects.get(host=snapshot.host, risk_type="resolution_path_anomaly")
-        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE)
         self.assertEqual(verdict.evidence["traceMismatchReasons"], [])
         self.assertTrue(verdict.evidence.get("traceInsufficient"))
 
@@ -707,8 +707,8 @@ class DnsRiskServicesTestCase(TestCase):
         )
         evaluate_snapshot(snapshot, allowed_risks=["route_path_anomaly"])
         verdict = DnsRiskVerdictLatest.objects.get(host=snapshot.host, risk_type="route_path_anomaly")
-        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE)
-        self.assertEqual(verdict.evidence["baselineStatus"], "insufficient")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE)
+        self.assertEqual(verdict.evidence["collectionStatus"], "failed")
 
     def test_failed_route_collection_does_not_mark_with_ready_baseline(self):
         current = self._create_trace_snapshot({"status": "complete", "terminalNs": ["ns1.example.com"], "terminalIps": ["1.1.1.53"], "errors": []})
@@ -726,7 +726,7 @@ class DnsRiskServicesTestCase(TestCase):
         )
         evaluate_snapshot(current, allowed_risks=["route_path_anomaly"])
         verdict = DnsRiskVerdictLatest.objects.get(host=current.host, risk_type="route_path_anomaly")
-        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE)
         self.assertEqual(verdict.evidence["collectionStatus"], "failed")
         self.assertEqual(verdict.evidence["baselineStatus"], "ready")
 

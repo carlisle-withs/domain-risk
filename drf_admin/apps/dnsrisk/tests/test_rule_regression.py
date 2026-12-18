@@ -59,7 +59,7 @@ class RuleRegressionTests(TestCase):
             "records": records or [],
             "method_evidence": [],
         }
-        return record_dns_observation(None, observation, allowed_risks=None, host=host)
+        return record_dns_observation(None, observation, allowed_risks=[], host=host)
 
     def _record(self, step_index, query_name, query_type, rrname, rrtype, rrvalue, section="answer"):
         return {
@@ -189,6 +189,53 @@ class RuleRegressionTests(TestCase):
         self.assertTrue(verdict.rule_version)
         self.assertTrue(verdict.confidence_tier)
 
+    def test_missing_required_record_type_alerts_missing_record(self):
+        host = self._make_host([
+            ("regression.example.com", "A", "1.2.3.4"),
+            ("regression.example.com", "MX", "10 mail.regression.example.com"),
+        ])
+        snapshot = self._make_observation(
+            host,
+            records=[self._record(1, host.fqdn, "A", host.fqdn, "A", "1.2.3.4")],
+        )
+        suspicious = self._suspicious_types(snapshot, ["missing_record"])
+        self.assertEqual(suspicious, {"missing_record"})
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="missing_record")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_SUSPICIOUS)
+        self.assertIn("MX", [item["rrtype"] for item in verdict.evidence["missingTypes"]])
+
+    def test_single_public_ip_value_change_alerts_record_value_drift(self):
+        host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
+        snapshot = self._make_observation(
+            host,
+            records=[self._record(1, host.fqdn, "A", host.fqdn, "A", "5.6.7.8")],
+        )
+        suspicious = self._suspicious_types(snapshot, ["record_value_drift"])
+        self.assertEqual(suspicious, {"record_value_drift"})
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="record_value_drift")
+        drift = verdict.evidence["valueDrifts"]["A"]
+        self.assertEqual(drift["baseline"], ["1.2.3.4"])
+        self.assertEqual(drift["observed"], ["5.6.7.8"])
+        self.assertEqual(drift["added"], ["5.6.7.8"])
+        self.assertEqual(drift["removed"], ["1.2.3.4"])
+
+    def test_confirmed_failure_marker_is_required_when_recovered(self):
+        host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
+        flags = {"failureConfirmation": {"attempted": True, "allFailed": False, "outcomes": [{"resolver": "8.8.8.8", "success": True}]}}
+        snapshot = self._make_observation(host, records=[], rcode="TIMEOUT", error_kind="timeout", flags=flags)
+        suspicious = self._suspicious_types(snapshot, ["unreach"])
+        self.assertEqual(suspicious, set())
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="unreach")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
+        self.assertIn("复核重试已恢复", verdict.summary_message)
+
+    def test_confirmed_failure_marker_alerts_when_all_confirmations_fail(self):
+        host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
+        flags = {"failureConfirmation": {"attempted": True, "allFailed": True, "outcomes": [{"resolver": "8.8.8.8", "success": False}, {"resolver": "223.5.5.5", "success": False}]}}
+        snapshot = self._make_observation(host, records=[], rcode="TIMEOUT", error_kind="timeout", flags=flags)
+        suspicious = self._suspicious_types(snapshot, ["unreach"])
+        self.assertEqual(suspicious, {"unreach"})
+
     def test_missing_baseline_reports_insufficient_baseline_not_normal(self):
         host = self._make_host([])
         snapshot = self._make_observation(
@@ -208,6 +255,12 @@ class RuleRegressionTests(TestCase):
         for verdict in verdicts:
             self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE)
             self.assertTrue(verdict.evidence.get("baselineInsufficient"))
+
+    def test_timeout_does_not_also_trigger_missing_record(self):
+        host = self._make_host([("regression.example.com", "A", "1.2.3.4"), ("regression.example.com", "MX", "10 mail.regression.example.com")])
+        snapshot = self._make_observation(host, records=[], rcode="TIMEOUT", error_kind="timeout")
+        suspicious = self._suspicious_types(snapshot, ["unreach", "missing_record", "record_value_drift"])
+        self.assertEqual(suspicious, {"unreach"})
 
 
 class RiskFeedbackTests(TestCase):
@@ -251,3 +304,50 @@ class RiskFeedbackTests(TestCase):
         self.assertEqual(stats["summary"]["falsePositive"], 1)
         self.assertEqual(stats["summary"]["confirmed"], 1)
         self.assertEqual(stats["summary"]["falseNegative"], 1)
+
+    def test_scan_query_plan_includes_baseline_extra_record_types(self):
+        from dnsrisk.services import build_batch_scan_query_plan
+        from dnsrisk.models import DnsTrustDomain, DnsTrustHost, DnsTrustRecordBaseline
+
+        domain = DnsTrustDomain.objects.create(domain="extra-type.example.com", environment="prod")
+        host = DnsTrustHost.objects.create(domain=domain, fqdn="www.extra-type.example.com", baseline_status=DnsTrustHost.STATUS_TRUSTED)
+        DnsTrustRecordBaseline.objects.create(
+            host=host, section="answer", rrname=host.fqdn, rrtype="MX", rrvalue="10 mail.extra-type.example.com", is_required=True
+        )
+        plan = build_batch_scan_query_plan(host)
+        self.assertIn("MX", [item["record_type"] for item in plan])
+
+    def test_find_trust_host_filters_environment(self):
+        from dnsrisk.services import find_trust_host
+
+        prod_domain = DnsTrustDomain.objects.create(domain="env-filter.example.com", environment="prod")
+        lab_domain = DnsTrustDomain.objects.create(domain="env-filter.example.com", environment="lab")
+        DnsTrustHost.objects.create(domain=prod_domain, fqdn="env-filter.example.com", baseline_status=DnsTrustHost.STATUS_TRUSTED)
+        lab_host = DnsTrustHost.objects.create(domain=lab_domain, fqdn="env-filter.example.com", baseline_status=DnsTrustHost.STATUS_TRUSTED)
+        self.assertNotEqual(find_trust_host("env-filter.example.com", environment="prod").id, lab_host.id)
+        self.assertEqual(find_trust_host("env-filter.example.com", environment="lab").id, lab_host.id)
+
+    def test_kpi_does_not_count_insufficient_hosts_as_normal(self):
+        from dnsrisk.models import DnsBatchScanJob
+        from dnsrisk.services import get_ownership_kpi_payload
+        from django.utils import timezone
+        import json as _json
+
+        job = DnsBatchScanJob.objects.create(
+            environment="prod",
+            status=DnsBatchScanJob.STATUS_COMPLETED,
+            processed_hosts=2,
+            success_hosts=2,
+            suspicious_hosts=0,
+            error_hosts=0,
+            summary_text=_json.dumps({"insufficientBaselineHosts": 1, "insufficientEvidenceHosts": 1}),
+            started_at=timezone.now(),
+            finished_at=timezone.now(),
+        )
+        payload = get_ownership_kpi_payload(environment="prod")
+        self.assertEqual(payload["recentMeasuredHostCount"], 2)
+        self.assertEqual(payload["recentNormalHostCount"], 0)
+        self.assertEqual(payload["recentInsufficientBaselineHostCount"], 1)
+        self.assertEqual(payload["recentInsufficientEvidenceHostCount"], 1)
+        self.assertIsNone(payload["accuracyPercent"])
+        self.assertEqual(payload["determinationCoveragePercent"], 0)

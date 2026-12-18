@@ -405,7 +405,7 @@ DNSRISK_QUERY_TRANSPORT = os.getenv('DNSRISK_QUERY_TRANSPORT', 'udp').strip().lo
 # 探测出口版本：换出口/换探针网络后更新该值，旧版本基线/方法证据不再参与比较
 DNSRISK_EGRESS_VERSION = os.getenv('DNSRISK_EGRESS_VERSION', '').strip()[:64]
 # 判定规则版本：规则逻辑/阈值调整时更新，结论会记录该版本用于追溯
-DNSRISK_RULE_VERSION = os.getenv('DNSRISK_RULE_VERSION', '2026.12.18-rules-v3').strip()[:64]
+DNSRISK_RULE_VERSION = os.getenv('DNSRISK_RULE_VERSION', '2026.12.18-rules-v4').strip()[:64]
 DNSRISK_DEFAULT_RESOLVER_POOL = [
     item.strip()
     for item in os.getenv('DNSRISK_DEFAULT_RESOLVER_POOL', '223.5.5.5,119.29.29.29,180.76.76.76').split(',')

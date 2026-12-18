@@ -108,6 +108,24 @@ const RISK_CATALOG: RiskCatalogItem[] = [
     color: "#b86a2e"
   },
   {
+    code: "missing_record",
+    label: "主记录类型缺失",
+    severity: "medium",
+    description: "基线要求存在的主记录类型在当前应答中完全缺失，例如 A 仍在但 MX 消失。",
+    method: "服务与记录基线校验",
+    signal: "基线 required 主记录类型在 ANSWER 中缺失",
+    color: "#b86a2e"
+  },
+  {
+    code: "record_value_drift",
+    label: "主记录值变化",
+    severity: "medium",
+    description: "主记录类型仍存在，但记录值相对已批准基线发生变化。",
+    method: "服务与记录基线校验",
+    signal: "A/AAAA/CNAME/MX 等主记录值集合与基线不同",
+    color: "#b86a2e"
+  },
+  {
     code: "ns_ip_hijack",
     label: "NS IP 异常",
     severity: "high",
@@ -178,6 +196,8 @@ const RISK_METHOD_CODES: Record<string, string> = {
   refused: "availability_baseline_validation",
   empty_answer: "availability_baseline_validation",
   record_deletion: "availability_baseline_validation",
+  missing_record: "availability_baseline_validation",
+  record_value_drift: "availability_baseline_validation",
   resolution_path_anomaly: "resolution_path_analysis",
   latency_distribution_anomaly: "latency_distribution_analysis",
   route_path_anomaly: "route_path_analysis",
@@ -1316,7 +1336,7 @@ onUnmounted(() => {
     <section class="hero">
       <h1>公网 DNS 批量检测</h1>
       <p class="subtitle">面向已审批可信主机的域名所有权风险检测控制台</p>
-      <p class="desc">当前版本输出 11 类风险：不可达、无服务、REFUSED、空应答、记录删除、解析路径异常、延迟分布异常、路由路径异常、NS IP 劫持、NS 名称劫持、跨解析器差异。</p>
+      <p class="desc">当前版本输出 13 类风险：不可达、无服务、REFUSED、空应答、记录整体缺失、主记录类型缺失、主记录值变化、解析路径异常、延迟分布异常、路由路径异常、NS IP 劫持、NS 名称劫持、跨解析器差异。</p>
       <p class="desc">系统同时内置 6 类检测方法：服务与记录基线校验、权威链完整性校验、解析路径分析、延迟分布分析、路由路径分析、跨解析器差异对比，并支持 60 秒级连续监测调度。</p>
     </section>
 

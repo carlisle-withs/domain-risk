@@ -839,11 +839,13 @@ class DnsRiskVerdictLatest(BaseModel, JsonTextMixin):
     STATUS_NORMAL = "normal"
     STATUS_SUSPICIOUS = "suspicious"
     STATUS_INSUFFICIENT_BASELINE = "insufficient_baseline"
+    STATUS_INSUFFICIENT_EVIDENCE = "insufficient_evidence"
     STATUS_ERROR = "error"
     STATUS_CHOICES = (
         (STATUS_NORMAL, "正常"),
         (STATUS_SUSPICIOUS, "异常"),
         (STATUS_INSUFFICIENT_BASELINE, "基线不足"),
+        (STATUS_INSUFFICIENT_EVIDENCE, "证据不足"),
         (STATUS_ERROR, "错误"),
     )
 
@@ -972,6 +974,7 @@ class DnsBatchScanResult(BaseModel, JsonTextMixin):
     STATUS_NORMAL = DnsRiskVerdictLatest.STATUS_NORMAL
     STATUS_SUSPICIOUS = DnsRiskVerdictLatest.STATUS_SUSPICIOUS
     STATUS_INSUFFICIENT_BASELINE = DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE
+    STATUS_INSUFFICIENT_EVIDENCE = DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE
     STATUS_ERROR = DnsRiskVerdictLatest.STATUS_ERROR
     STATUS_CHOICES = DnsRiskVerdictLatest.STATUS_CHOICES
 
