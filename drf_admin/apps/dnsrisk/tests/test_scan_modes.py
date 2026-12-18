@@ -425,7 +425,20 @@ class FalsePositiveReductionTests(TestCase):
             status=DnsObservationSnapshot.STATUS_FAILED,
             rcode="SERVFAIL",
             error_kind="servfail",
-            flags_text=json.dumps({"stepOutcomes": step_outcomes}),
+            flags_text=json.dumps({
+                "stepOutcomes": step_outcomes,
+                "resolutionTrace": {
+                    "status": "failed",
+                    "hops": [
+                        {"index": 1, "role": "root", "server": "198.41.0.4", "rcode": "SERVFAIL", "errorKind": "servfail"},
+                        {"index": 1, "role": "root", "server": "199.9.14.201", "rcode": "SERVFAIL", "errorKind": "servfail"},
+                    ],
+                    "errors": [
+                        {"hop": 1, "role": "root", "server": "198.41.0.4", "type": "servfail"},
+                        {"hop": 1, "role": "root", "server": "199.9.14.201", "type": "servfail"},
+                    ],
+                },
+            }),
         )
         evaluate_snapshot(snapshot, allowed_risks=["no_service"])
         return DnsRiskVerdictLatest.objects.get(host=host, risk_type="no_service")

@@ -2965,7 +2965,21 @@ def run_synthetic_ownership_benchmark():
                     "rcode": "SERVFAIL",
                     "error_kind": "timeout",
                     "query_plan": [],
-                    "flags": {},
+                    "flags": {
+                        "resolutionTrace": {
+                            "status": "failed",
+                            "hopCount": 1,
+                            "hops": [
+                                {"index": 1, "role": "root", "server": "198.41.0.4", "rcode": "TIMEOUT", "errorKind": "timeout"},
+                                {"index": 1, "role": "root", "server": "199.9.14.201", "rcode": "TIMEOUT", "errorKind": "timeout"},
+                            ],
+                            "errors": [
+                                {"hop": 1, "role": "root", "server": "198.41.0.4", "type": "timeout", "message": "TIMEOUT"},
+                                {"hop": 1, "role": "root", "server": "199.9.14.201", "type": "timeout", "message": "TIMEOUT"},
+                            ],
+                            "rawSummary": "root hop timeout",
+                        }
+                    },
                     "ns_name_list": [],
                     "ns_glue_ip_list": [],
                     "unique_ip_set": [],
@@ -2987,7 +3001,21 @@ def run_synthetic_ownership_benchmark():
                     "rcode": "SERVFAIL",
                     "error_kind": "connection_refused",
                     "query_plan": [],
-                    "flags": {},
+                    "flags": {
+                        "resolutionTrace": {
+                            "status": "failed",
+                            "hopCount": 1,
+                            "hops": [
+                                {"index": 1, "role": "root", "server": "198.41.0.4", "rcode": "SERVFAIL", "errorKind": "servfail"},
+                                {"index": 1, "role": "root", "server": "199.9.14.201", "rcode": "SERVFAIL", "errorKind": "servfail"},
+                            ],
+                            "errors": [
+                                {"hop": 1, "role": "root", "server": "198.41.0.4", "type": "servfail", "message": "SERVFAIL"},
+                                {"hop": 1, "role": "root", "server": "199.9.14.201", "type": "servfail", "message": "SERVFAIL"},
+                            ],
+                            "rawSummary": "root hop servfail",
+                        }
+                    },
                     "ns_name_list": [],
                     "ns_glue_ip_list": [],
                     "unique_ip_set": [],

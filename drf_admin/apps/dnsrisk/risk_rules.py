@@ -620,6 +620,116 @@ def _ns_sets_materially_differ(baseline_ns, terminal_ns, zone_domain=""):
     return baseline_zones.isdisjoint(terminal_zones)
 
 
+
+def _snapshot_primary_failed(snapshot):
+    """判断本次主查询是否失败（用于根因归因，不等同于最终风险结论）。"""
+    if str(getattr(snapshot, "status", "") or "").lower() == "failed":
+        return True
+    if str(getattr(snapshot, "error_kind", "") or "").strip():
+        return True
+    rcode = str(getattr(snapshot, "rcode", "") or "").upper().strip()
+    return bool(rcode and rcode != "NOERROR")
+
+
+def _trace_hop_failure_kind(hop):
+    kind = str(hop.get("errorKind") or "").strip().lower()
+    rcode = str(hop.get("rcode") or "").strip().upper()
+    if kind in {"timeout", "timeouterror", "timedout"} or rcode == "TIMEOUT":
+        return "timeout"
+    if kind == "servfail" or rcode == "SERVFAIL":
+        return "servfail"
+    if kind == "connection_refused":
+        return "connection_refused"
+    if kind == "refused" or rcode == "REFUSED":
+        return "refused"
+    if kind:
+        return kind
+    if rcode in {"DNSERROR", "AXFRERROR"}:
+        return "dns_error"
+    return ""
+
+
+def _build_root_layer_evidence(snapshot):
+    """从 Root 跳 trace 判断根服务层是否可用，以及是否可归因到根服务。
+
+    只有多个不同根服务器都失败且失败形态一致时，才认为根服务层有充分证据；
+    根跳有任一成功，或主查询成功但 trace 根跳失败，都不归因到根服务层。
+    """
+    trace = (snapshot.flags or {}).get("resolutionTrace") if snapshot else None
+    evidence = {
+        "available": False,
+        "evaluable": False,
+        "reason": "missing_root_trace",
+        "rootHopCount": 0,
+        "rootServerCount": 0,
+        "rootSuccessCount": 0,
+        "rootFailureCount": 0,
+        "allRootServersFailed": False,
+        "failureMode": "",
+        "successServers": [],
+        "failures": [],
+    }
+    if not isinstance(trace, dict):
+        return evidence, False, False
+    root_hops = [hop for hop in _trace_hops(trace) if str(hop.get("role") or "") == "root"]
+    if not root_hops:
+        evidence["reason"] = "missing_root_hop"
+        return evidence, False, False
+
+    successes = []
+    failures = []
+    for hop in root_hops:
+        server = str(hop.get("server") or "")
+        if _trace_hop_failed(hop):
+            failures.append(
+                {
+                    "server": server,
+                    "failureKind": _trace_hop_failure_kind(hop),
+                    "rcode": str(hop.get("rcode") or ""),
+                    "errorKind": str(hop.get("errorKind") or ""),
+                }
+            )
+        else:
+            successes.append(server)
+
+    root_servers = sorted({str(hop.get("server") or "") for hop in root_hops if str(hop.get("server") or "")})
+    evidence.update(
+        {
+            "available": True,
+            "rootHopCount": len(root_hops),
+            "rootServerCount": len(root_servers),
+            "rootSuccessCount": len(successes),
+            "rootFailureCount": len(failures),
+            "successServers": successes,
+            "failures": failures,
+        }
+    )
+    if successes:
+        # 有根服务器正常应答，根服务层未被孤立/致盲
+        evidence["evaluable"] = True
+        evidence["reason"] = ""
+        return evidence, False, False
+
+    evidence["allRootServersFailed"] = True
+    failure_types = {item["failureKind"] for item in failures if item["failureKind"]}
+    if "timeout" in failure_types:
+        mode = "timeout"
+    elif failure_types and failure_types.issubset({"servfail", "connection_refused", "refused"}):
+        mode = "service_error"
+    else:
+        mode = "unknown"
+    evidence["failureMode"] = mode
+
+    if len(root_servers) < 2:
+        evidence["reason"] = "insufficient_root_servers"
+        return evidence, False, False
+    evidence["evaluable"] = True
+    evidence["reason"] = ""
+    root_unreachable = mode == "timeout"
+    root_no_service = mode == "service_error"
+    return evidence, root_unreachable, root_no_service
+
+
 def _failure_confirmation_allows_alert(confirmation):
     if not isinstance(confirmation, dict):
         # 旧快照/手工构造快照没有复核字段：保持兼容行为
@@ -1287,22 +1397,59 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
 
     failure_confirmation = (snapshot.flags or {}).get("failureConfirmation")
     failure_confirmation_confirmed = _failure_confirmation_allows_alert(failure_confirmation)
-    unreach_hit = bool(primary_expected and snapshot.error_kind == "timeout" and failure_confirmation_confirmed)
-    unreach_recovered = bool(primary_expected and snapshot.error_kind == "timeout" and not failure_confirmation_confirmed)
+    primary_query_failed = _snapshot_primary_failed(snapshot)
+    baseline_insufficient = bool(is_prod_environment and (baseline_stale or baseline_missing))
+    root_layer_evidence, root_unreachable, root_no_service = _build_root_layer_evidence(snapshot)
+    root_evidence_evaluable = bool(root_layer_evidence.get("evaluable"))
+    primary_root_failure_confirmed = bool(
+        primary_expected and primary_query_failed and failure_confirmation_confirmed
+    )
+    unreach_hit = bool(primary_root_failure_confirmed and root_unreachable)
+    unreach_recovered = bool(
+        primary_expected
+        and primary_query_failed
+        and snapshot.error_kind == "timeout"
+        and not failure_confirmation_confirmed
+    )
+    unreach_insufficient = bool(
+        primary_expected
+        and primary_query_failed
+        and failure_confirmation_confirmed
+        and not baseline_insufficient
+        and not root_evidence_evaluable
+    )
+    unreach_status = (
+        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if unreach_hit else (
+            DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE if unreach_insufficient else DnsRiskVerdictLatest.STATUS_NORMAL
+        )
+    )
+    unreach_summary = (
+        "根服务网络不可达：根跳多服务器探测失败且已确认，目标查询同时失败"
+        if unreach_hit else (
+            "初次查询失败，复核重试已恢复，不判根服务不可达"
+            if unreach_recovered else (
+                "缺少根跳探测证据，无法判断是否为根服务原因"
+                if unreach_insufficient else "未发现根服务不可达"
+            )
+        )
+    )
+    unreach_evidence = {
+        "expected": sorted(primary_expected),
+        "errorKind": snapshot.error_kind,
+        "rcode": snapshot.rcode,
+        "failureConfirmation": failure_confirmation,
+        "primaryQueryFailed": primary_query_failed,
+        "rootLayer": root_layer_evidence,
+    }
+    if unreach_insufficient:
+        unreach_evidence["insufficientReason"] = root_layer_evidence.get("reason") or "insufficient_root_evidence"
     _evaluate_risk(
         snapshot,
         allowed_risks,
         "unreach",
-        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if unreach_hit else DnsRiskVerdictLatest.STATUS_NORMAL,
-        "需复核超时并已确认：查询超时，建议优先排查解析链路" if unreach_hit else (
-            "初次查询超时，复核重试已恢复，不判不可达异常" if unreach_recovered else "未发现不可达异常"
-        ),
-        {
-            "expected": sorted(primary_expected),
-            "errorKind": snapshot.error_kind,
-            "rcode": snapshot.rcode,
-            "failureConfirmation": failure_confirmation,
-        },
+        unreach_status,
+        unreach_summary,
+        unreach_evidence,
     )
     service_failure_kinds = {"servfail", "connection_refused"}
     service_failure_matches_baseline = snapshot.error_kind in service_failure_kinds
@@ -1321,24 +1468,52 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
                 service_failure_matches_baseline = bool(failed_types & expected_primary_types)
             else:
                 service_failure_matches_baseline = bool(failed_types)
-    no_service_candidate = bool(primary_expected and service_failure_matches_baseline)
-    no_service_hit = bool(no_service_candidate and failure_confirmation_confirmed)
-    no_service_recovered = bool(no_service_candidate and not failure_confirmation_confirmed)
+    no_service_hit = bool(primary_root_failure_confirmed and root_no_service and service_failure_matches_baseline)
+    no_service_recovered = bool(
+        primary_expected
+        and snapshot.error_kind in service_failure_kinds
+        and not failure_confirmation_confirmed
+    )
+    no_service_insufficient = bool(
+        primary_expected
+        and primary_query_failed
+        and failure_confirmation_confirmed
+        and not baseline_insufficient
+        and not root_evidence_evaluable
+    )
+    no_service_status = (
+        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if no_service_hit else (
+            DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE if no_service_insufficient else DnsRiskVerdictLatest.STATUS_NORMAL
+        )
+    )
+    no_service_summary = (
+        "根服务不可用：根跳多服务器返回 SERVFAIL/连接被拒且已确认，目标查询同时失败"
+        if no_service_hit else (
+            "初次 SERVFAIL/连接失败，复核重试已恢复，不判根服务不可用"
+            if no_service_recovered else (
+                "缺少根跳探测证据，无法判断是否为根服务原因"
+                if no_service_insufficient else "未发现根服务不可用"
+            )
+        )
+    )
+    no_service_evidence = {
+        "expected": sorted(primary_expected),
+        "expectedTypes": sorted(expected_primary_types),
+        "errorKind": snapshot.error_kind,
+        "rcode": snapshot.rcode,
+        "failureConfirmation": failure_confirmation,
+        "primaryQueryFailed": primary_query_failed,
+        "rootLayer": root_layer_evidence,
+    }
+    if no_service_insufficient:
+        no_service_evidence["insufficientReason"] = root_layer_evidence.get("reason") or "insufficient_root_evidence"
     _evaluate_risk(
         snapshot,
         allowed_risks,
         "no_service",
-        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if no_service_hit else DnsRiskVerdictLatest.STATUS_NORMAL,
-        "需复核并已确认：目标 DNS 服务返回 SERVFAIL 或连接被拒绝" if no_service_hit else (
-            "初次 SERVFAIL/连接失败，复核重试已恢复，不判 no-service 异常" if no_service_recovered else "未发现 no-service 异常"
-        ),
-        {
-            "expected": sorted(primary_expected),
-            "expectedTypes": sorted(expected_primary_types),
-            "errorKind": snapshot.error_kind,
-            "rcode": snapshot.rcode,
-            "failureConfirmation": failure_confirmation,
-        },
+        no_service_status,
+        no_service_summary,
+        no_service_evidence,
     )
     refused_candidate = bool(snapshot.rcode == "REFUSED")
     refused_hit = bool(refused_candidate and failure_confirmation_confirmed)
@@ -1473,6 +1648,8 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         and not baseline_insufficient
     )
     baseline_dependent_risks = {
+        "unreach",
+        "no_service",
         "empty_answer",
         "record_deletion",
         "missing_record",

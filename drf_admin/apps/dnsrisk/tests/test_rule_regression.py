@@ -79,6 +79,34 @@ class RuleRegressionTests(TestCase):
             "raw_line": "%s %s IN %s %s" % (rrname, 300, rrtype, rrvalue),
         }
 
+    def _root_timeout_trace(self):
+        return {
+            "status": "failed",
+            "hops": [
+                {"index": 1, "role": "root", "server": "198.41.0.4", "rcode": "TIMEOUT", "errorKind": "timeout"},
+                {"index": 1, "role": "root", "server": "199.9.14.201", "rcode": "TIMEOUT", "errorKind": "timeout"},
+            ],
+            "errors": [
+                {"hop": 1, "role": "root", "server": "198.41.0.4", "type": "timeout"},
+                {"hop": 1, "role": "root", "server": "199.9.14.201", "type": "timeout"},
+            ],
+            "rawSummary": "root timeout",
+        }
+
+    def _root_servfail_trace(self):
+        return {
+            "status": "failed",
+            "hops": [
+                {"index": 1, "role": "root", "server": "198.41.0.4", "rcode": "SERVFAIL", "errorKind": "servfail"},
+                {"index": 1, "role": "root", "server": "199.9.14.201", "rcode": "SERVFAIL", "errorKind": "servfail"},
+            ],
+            "errors": [
+                {"hop": 1, "role": "root", "server": "198.41.0.4", "type": "servfail"},
+                {"hop": 1, "role": "root", "server": "199.9.14.201", "type": "servfail"},
+            ],
+            "rawSummary": "root servfail",
+        }
+
     def _suspicious_types(self, snapshot, allowed):
         from dnsrisk.risk_rules import evaluate_snapshot
 
@@ -145,13 +173,19 @@ class RuleRegressionTests(TestCase):
 
     def test_no_service_scenario_alerts_only_for_baseline_required_type(self):
         host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
-        flags = {"stepOutcomes": [{"record_type": "A", "success": False, "error_kind": "servfail"}]}
+        flags = {
+            "stepOutcomes": [{"record_type": "A", "success": False, "error_kind": "servfail"}],
+            "resolutionTrace": self._root_servfail_trace(),
+        }
         snapshot = self._make_observation(host, records=[], rcode="SERVFAIL", error_kind="servfail", flags=flags)
         self.assertEqual(self._suspicious_types(snapshot, ["no_service"]), {"no_service"})
 
     def test_unreach_scenario_alerts(self):
         host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
-        snapshot = self._make_observation(host, records=[], rcode="TIMEOUT", error_kind="timeout")
+        snapshot = self._make_observation(
+            host, records=[], rcode="TIMEOUT", error_kind="timeout",
+            flags={"resolutionTrace": self._root_timeout_trace()},
+        )
         self.assertEqual(self._suspicious_types(snapshot, ["unreach"]), {"unreach"})
 
     def test_dnssec_invalid_marks_resolution_path_anomaly(self):
@@ -221,7 +255,10 @@ class RuleRegressionTests(TestCase):
 
     def test_confirmed_failure_marker_is_required_when_recovered(self):
         host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
-        flags = {"failureConfirmation": {"attempted": True, "allFailed": False, "outcomes": [{"resolver": "8.8.8.8", "success": True}]}}
+        flags = {
+            "failureConfirmation": {"attempted": True, "allFailed": False, "outcomes": [{"resolver": "8.8.8.8", "success": True}]},
+            "resolutionTrace": self._root_timeout_trace(),
+        }
         snapshot = self._make_observation(host, records=[], rcode="TIMEOUT", error_kind="timeout", flags=flags)
         suspicious = self._suspicious_types(snapshot, ["unreach"])
         self.assertEqual(suspicious, set())
@@ -231,10 +268,57 @@ class RuleRegressionTests(TestCase):
 
     def test_confirmed_failure_marker_alerts_when_all_confirmations_fail(self):
         host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
-        flags = {"failureConfirmation": {"attempted": True, "allFailed": True, "outcomes": [{"resolver": "8.8.8.8", "success": False}, {"resolver": "223.5.5.5", "success": False}]}}
+        flags = {
+            "failureConfirmation": {"attempted": True, "allFailed": True, "outcomes": [{"resolver": "8.8.8.8", "success": False}, {"resolver": "223.5.5.5", "success": False}]},
+            "resolutionTrace": self._root_timeout_trace(),
+        }
         snapshot = self._make_observation(host, records=[], rcode="TIMEOUT", error_kind="timeout", flags=flags)
         suspicious = self._suspicious_types(snapshot, ["unreach"])
         self.assertEqual(suspicious, {"unreach"})
+
+    def test_unreach_not_attributed_to_root_when_root_hop_succeeds(self):
+        host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
+        flags = {
+            "resolutionTrace": {
+                "status": "partial",
+                "hops": [
+                    {"index": 1, "role": "root", "server": "198.41.0.4", "rcode": "NOERROR", "errorKind": ""},
+                    {"index": 3, "role": "auth", "server": "1.1.1.53", "rcode": "TIMEOUT", "errorKind": "timeout"},
+                ],
+                "errors": [{"hop": 3, "role": "auth", "server": "1.1.1.53", "type": "timeout"}],
+                "rawSummary": "auth timeout",
+            }
+        }
+        snapshot = self._make_observation(host, records=[], rcode="TIMEOUT", error_kind="timeout", flags=flags)
+        suspicious = self._suspicious_types(snapshot, ["unreach"])
+        self.assertEqual(suspicious, set())
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="unreach")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
+        self.assertEqual(verdict.evidence["rootLayer"]["rootSuccessCount"], 1)
+
+    def test_root_risk_requires_root_trace_evidence(self):
+        host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
+        snapshot = self._make_observation(host, records=[], rcode="TIMEOUT", error_kind="timeout")
+        self.assertEqual(self._suspicious_types(snapshot, ["unreach"]), set())
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="unreach")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE)
+        self.assertEqual(verdict.evidence["insufficientReason"], "missing_root_trace")
+
+    def test_root_risk_requires_multiple_root_servers_failed(self):
+        host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
+        flags = {
+            "resolutionTrace": {
+                "status": "failed",
+                "hops": [{"index": 1, "role": "root", "server": "198.41.0.4", "rcode": "TIMEOUT", "errorKind": "timeout"}],
+                "errors": [{"hop": 1, "role": "root", "server": "198.41.0.4", "type": "timeout"}],
+                "rawSummary": "single root timeout",
+            }
+        }
+        snapshot = self._make_observation(host, records=[], rcode="TIMEOUT", error_kind="timeout", flags=flags)
+        self.assertEqual(self._suspicious_types(snapshot, ["unreach"]), set())
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="unreach")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE)
+        self.assertEqual(verdict.evidence["insufficientReason"], "insufficient_root_servers")
 
     def test_missing_baseline_reports_insufficient_baseline_not_normal(self):
         host = self._make_host([])
@@ -258,7 +342,10 @@ class RuleRegressionTests(TestCase):
 
     def test_timeout_does_not_also_trigger_missing_record(self):
         host = self._make_host([("regression.example.com", "A", "1.2.3.4"), ("regression.example.com", "MX", "10 mail.regression.example.com")])
-        snapshot = self._make_observation(host, records=[], rcode="TIMEOUT", error_kind="timeout")
+        snapshot = self._make_observation(
+            host, records=[], rcode="TIMEOUT", error_kind="timeout",
+            flags={"resolutionTrace": self._root_timeout_trace()},
+        )
         suspicious = self._suspicious_types(snapshot, ["unreach", "missing_record", "record_value_drift"])
         self.assertEqual(suspicious, {"unreach"})
 

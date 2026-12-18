@@ -1,7 +1,7 @@
 # 域名资源所有权风险态势感知系统
 # 风险类型与判定说明（三类总风险 / 七类核心场景）
 
-- 文档版本：`v1.3`
+- 文档版本：`v1.4`
 - 对应规则版本：`2026.12.18-rules-v4`
 - 适用范围：课题一 / 课题二风险类型对齐、接口对接、人工复核与测试设计
 
@@ -69,10 +69,18 @@
 
 关注的是：**解析链最上游的根服务是否还能正常访问和响应**。
 
-- 如果根服务网络不可达，表现为查询超时（`unreach`）；
-- 如果根服务还在但 DNS 服务异常，表现为 SERVFAIL 或连接被拒绝（`no_service`）。
+- 如果根服务网络不可达，归为根服务不可达（`unreach`）；
+- 如果根服务还在但 DNS 服务异常，归为根服务不可用（`no_service`）。
 
-系统用“回复重试确认”来避免瞬时网络抖动误报：第一次失败后，会再用解析器池中的另一台解析器以及本解析器各试一次；只要有一次成功，就不当作异常。
+判断根因时不能只看“目标域名查询失败”，还要同时看解析路径 trace 的 Root 跳：
+
+1. 目标域名主查询失败，并且失败确认重试全部失败；
+2. Root 跳对多个不同根服务器直接探测，全部失败；
+3. Root 跳失败形态符合：全部超时 → `unreach`；全部 SERVFAIL/连接拒绝 → `no_service`。
+
+如果 Root 跳有任一成功，即使目标查询失败，也不归因到根服务层；如果缺少 Root 跳证据，返回 `insufficient_evidence`，不猜。
+
+> 当前是单探针视角下的层级归因；若需进一步排除“单个探针出口无法直连根服务器”的局部网络问题，应再结合多探针节点是否一致失败做最终确认。
 
 ### 3.2 顶级域消失风险（消失）
 
@@ -101,21 +109,22 @@
 
 属于：**孤立/致盲风险**；级别 `high`，置信分层 `high_confidence`。
 
-**怎么判断：**
+**怎么判断（根因归属）：**
 
-1. 先看这台主机在基线里是否本来就有主记录（A/AAAA/NS 等）；
-2. 本次查询如果是超时（`timeout`）；
-3. 并且失败确认重试也全部失败。
+1. 基线里这台主机本来就有主记录（A/AAAA/NS 等）；
+2. 目标主查询失败，并且失败确认重试全部失败；
+3. 解析路径 trace 的 Root 跳对至少 2 台不同根服务器探测，全部失败，且失败形态全部为超时。
 
 **什么情况不报：**
 
-- 基线本来就没有主记录，不报；
-- 第一次超时，但重试有任一次成功，不报（瞬时抖动）；
-- 旧快照没有复核字段时，按兼容逻辑处理。
+- 基线本来就没有主记录；
+- 主查询重试有一次成功（瞬时抖动/已恢复）；
+- Root 跳有任意根服务器成功应答——说明问题发生在 TLD/Auth 或目标侧，不归因根服务；
+- Root 跳失败只覆盖 1 台服务器，证据不足，不直接判根服务原因。
 
 **结果里能看到什么：**
 
-`expected`（基线期望记录）、`errorKind`（timeout）、`rcode`、`failureConfirmation`（重试确认过程）。
+`expected`、`errorKind`、`rcode`、`failureConfirmation`、`primaryQueryFailed`、`rootLayer`（根跳探测摘要，包含 `failureMode`、`rootServerCount`、`rootFailureCount`、`failures` 等）；缺少根跳证据时带 `insufficientReason`。
 
 ---
 
@@ -123,22 +132,24 @@
 
 属于：**孤立/致盲风险**；级别 `high`，置信分层 `high_confidence`。
 
-**怎么判断：**
+**怎么判断（根因归属）：**
 
 1. 基线里本来就有主记录；
-2. 本次查询返回 SERVFAIL 或连接被拒绝（`connection_refused`）；
-3. 如果本次扫描记录了各记录类型的查询结果，则失败查询的记录类型必须和基线要求的记录类型有交集；
-4. 失败确认重试全部失败。
+2. 目标查询错误类型为 SERVFAIL 或连接被拒绝（`connection_refused`）；
+3. 如果本次扫描记录了各记录类型的查询结果，则失败查询的类型必须和基线要求的记录类型有交集；
+4. 失败确认重试全部失败；
+5. 解析路径 trace 的 Root 跳对至少 2 台不同根服务器探测，全部失败，且失败形态全部为 SERVFAIL 或连接被拒绝（含根服务器 REFUSED 时按服务异常处理）。
 
 **什么情况不报：**
 
 - 只有非基线要求的查询类型瞬时 SERVFAIL；
 - 重试有一次成功；
-- 基线没有主记录。
+- 基线没有主记录；
+- Root 跳正常，或根跳失败证据不足。
 
 **结果里能看到什么：**
 
-`expected`、`expectedTypes`（基线要求的记录类型）、`errorKind`、`rcode`、`failureConfirmation`。
+`expected`、`expectedTypes`、`errorKind`、`rcode`、`failureConfirmation`、`primaryQueryFailed`、`rootLayer`；缺少根跳证据时带 `insufficientReason`。
 
 ---
 
@@ -252,13 +263,13 @@
 
 ### 5.1 什么时候会显示“基线不足”
 
-对于依赖基线的风险（`empty_answer`、`record_deletion`、`ns_name_hijack`、`ns_ip_hijack`）：
+对于依赖基线的风险（`unreach`、`no_service`、`empty_answer`、`record_deletion`、`ns_name_hijack`、`ns_ip_hijack`）：
 
 - 生产环境缺少基线记录：`insufficient_baseline`；
 - 当前出口版本与基线出口版本不一致，且基线还是旧出口采集的：`insufficient_baseline`；
 - 上述情况都不会显示成 `normal`。
 
-`unreach`、`no_service` 需要基线里的主记录作为前提；`refused` 不需要基线。
+另外，`unreach`、`no_service` 在主查询已失败但缺少 Root 跳 trace、或 Root 跳只探测到 1 台根服务器时，返回 `insufficient_evidence`，避免把其他层级问题误判成根服务问题。`refused` 不需要基线。
 
 ### 5.2 为什么会有“重试确认”
 
@@ -278,6 +289,8 @@
 - `baselineGlueIps` / `observedGlueIps`：基线 Glue IP、观测 Glue IP；
 - `rcode` / `errorKind`：本次查询返回码和错误类型；
 - `failureConfirmation`：失败重试确认过程和结果；
+- `primaryQueryFailed`：目标主查询是否失败；
+- `rootLayer`：根跳探测证据（是否可用、探测根服务器数、失败数、失败形态、失败服务器列表等）；
 - `expectedTypes` / `expectedFingerprints` / `observedFingerprints`：记录类型和主记录指纹；
 - trace 支持证据（如采集）：解析路径摘要、基线链、观测链、终端 NS 和 IP。
 
@@ -287,8 +300,8 @@
 
 | 场景 | code | 一句话判断 | 主要证据 | 置信分层 |
 |---|---|---|---|---|
-| 根服务器网络不可达 | `unreach` | 基线有主记录，查询超时且重试全失败 | `expected`、`errorKind`、`failureConfirmation` | high_confidence |
-| 根服务器服务不可用 | `no_service` | SERVFAIL/连接被拒，影响基线要求的记录类型，且重试全失败 | `expectedTypes`、`errorKind`、`failureConfirmation` | high_confidence |
+| 根服务器网络不可达 | `unreach` | 主查询失败且重试全失败，多个根服务器 Root 跳全部超时 | `rootLayer`、`primaryQueryFailed`、`failureConfirmation` | high_confidence |
+| 根服务器服务不可用 | `no_service` | SERVFAIL/连接被拒影响基线记录类型，重试全失败，多个根服务器 Root 跳全部服务异常 | `rootLayer`、`expectedTypes`、`failureConfirmation` | high_confidence |
 | 顶级域服务器拒绝服务 | `refused` | 返回 REFUSED 且重试全失败 | `rcode`、`failureConfirmation` | high_confidence |
 | 顶级域服务器空应答 | `empty_answer` | 基线有记录，NOERROR 但 ANSWER 为空 | `expected`、`observed`、`rcode` | review_required |
 | 顶级域服务器删除重保域名 | `record_deletion` | 基线有 required 主记录，当前返回 NXDOMAIN | `expectedFingerprints`、`rcode` | review_required |
