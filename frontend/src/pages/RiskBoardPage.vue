@@ -143,17 +143,11 @@ const environmentOptions = computed(() => meta.value?.filters.environments || []
 const riskTypeLabels: Record<string, string> = {
   unreach: "不可达",
   no_service: "无服务",
-  refused: "拒绝查询",
+  record_deletion: "记录缺失",
   empty_answer: "空应答",
-  record_deletion: "记录整体缺失",
-  missing_record: "主记录类型缺失",
-  record_value_drift: "主记录值变化",
-  resolution_path_anomaly: "解析路径异常",
-  latency_distribution_anomaly: "延迟分布异常",
-  route_path_anomaly: "路由路径异常",
-  ns_ip_hijack: "NS IP 异常",
+  refused: "拒绝查询",
   ns_name_hijack: "NS 名称异常",
-  resolver_divergence: "跨解析器差异"
+  ns_ip_hijack: "NS IP 异常"
 };
 
 const probeLegendItems = [

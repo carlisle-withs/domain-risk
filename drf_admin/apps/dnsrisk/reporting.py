@@ -15,6 +15,7 @@ from dnsrisk.services import (
     OWNERSHIP_METHOD_CATALOG,
     RISK_ORDER,
     RISK_SEVERITY,
+    STABLE_BATCH_RISKS,
     get_highest_confidence_tier,
     get_method_code_by_risk,
     get_risk_confidence_label,
@@ -113,13 +114,17 @@ def _severity_label(value):
     return SEVERITY_LABELS.get(str(value or "").lower(), "未知")
 
 
+def _row_risk_types(row):
+    return [item for item in (row.risk_types or []) if item in STABLE_BATCH_RISKS]
+
+
 def _confidence_label_for_row(row):
-    tier = row.evidence.get("confidenceTier") or get_highest_confidence_tier(row.risk_types)
+    tier = row.evidence.get("confidenceTier") or get_highest_confidence_tier(_row_risk_types(row))
     return CONFIDENCE_LABELS.get(tier, "")
 
 
 def _confidence_tier_for_row(row):
-    return row.evidence.get("confidenceTier") or get_highest_confidence_tier(row.risk_types)
+    return row.evidence.get("confidenceTier") or get_highest_confidence_tier(_row_risk_types(row))
 
 
 def _risk_sort_key(risk_type):
@@ -150,7 +155,7 @@ def _appendix_suspicious_row(row):
     host_fqdn = (row.host.fqdn if row.host_id and row.host else "") or str(row.evidence.get("fqdn") or "")
     return {
         "hostFqdn": host_fqdn,
-        "riskTypes": list(row.risk_types or []),
+        "riskTypes": _row_risk_types(row),
         "severity": row.severity or "",
         "severityLabel": _severity_label(row.severity),
         "confidenceLabel": _confidence_label_for_row(row),
@@ -208,7 +213,7 @@ def _build_scan_job_report_context_from_job(job, sample_limit=DEFAULT_RISK_SAMPL
             confidence_tier = _confidence_tier_for_row(row)
             if confidence_tier:
                 confidence_counter.update([confidence_tier])
-            for risk_type in sorted(set(row.risk_types or []), key=_risk_sort_key):
+            for risk_type in sorted(set(_row_risk_types(row)), key=_risk_sort_key):
                 risk_counter.update([risk_type])
                 if len(risk_samples[risk_type]) < sample_limit:
                     risk_samples[risk_type].append(item)

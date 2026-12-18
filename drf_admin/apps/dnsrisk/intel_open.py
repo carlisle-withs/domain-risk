@@ -21,6 +21,7 @@ from django.utils.dateparse import parse_datetime
 
 from dnsrisk.models import DnsRiskVerdictLatest, DnsTrustDomain, IntelExportJob
 from dnsrisk.services import (
+    STABLE_BATCH_RISKS,
     get_method_code_by_risk,
     get_method_label_by_code,
     get_risk_confidence_label,
@@ -171,7 +172,7 @@ def serialize_filters(filters):
 
 def intel_verdict_queryset(filters=None):
     filters = filters or {}
-    queryset = DnsRiskVerdictLatest.objects.select_related("host", "host__domain").order_by("-update_time", "-id")
+    queryset = DnsRiskVerdictLatest.objects.select_related("host", "host__domain").filter(risk_type__in=STABLE_BATCH_RISKS).order_by("-update_time", "-id")
     environment = str(filters.get("environment") or "").strip().lower()
     if environment and environment != "all":
         queryset = queryset.filter(host__domain__environment=environment)

@@ -13,7 +13,7 @@ from dnsrisk.models import (
     DnsTrustHost,
     DnsTrustRecordBaseline,
 )
-from dnsrisk.services import get_method_code_by_risk, get_method_label_by_code, get_risk_confidence_label, get_risk_confidence_tier
+from dnsrisk.services import STABLE_BATCH_RISKS, get_method_code_by_risk, get_method_label_by_code, get_risk_confidence_label, get_risk_confidence_tier
 
 
 class DnsTrustDomainSerializer(serializers.ModelSerializer):
@@ -351,7 +351,12 @@ class DnsBatchScanJobSerializer(serializers.ModelSerializer):
                 "errorHosts": obj.error_hosts,
                 "progressPercent": self.get_progressPercent(obj),
             }
-        summary = obj.summary
+        summary = dict(obj.summary)
+        risk_counts = summary.get("riskTypeCounts")
+        if isinstance(risk_counts, dict):
+            summary["riskTypeCounts"] = {
+                key: value for key, value in risk_counts.items() if key in STABLE_BATCH_RISKS
+            }
         if not self.context.get("compact_filters"):
             return summary
         return {key: value for key, value in summary.items() if not str(key).startswith("_")}
@@ -466,13 +471,14 @@ class DnsBatchScanResultSerializer(serializers.ModelSerializer):
         )
 
     def get_riskTypes(self, obj):
-        return obj.risk_types
+        return [item for item in (obj.risk_types or []) if item in STABLE_BATCH_RISKS]
 
     def get_evidence(self, obj):
         return obj.evidence
 
     def get_confidenceTier(self, obj):
-        tiers = [get_risk_confidence_tier(item) for item in obj.risk_types if get_risk_confidence_tier(item)]
+        risk_types = self.get_riskTypes(obj)
+        tiers = [get_risk_confidence_tier(item) for item in risk_types if get_risk_confidence_tier(item)]
         if "high_confidence" in tiers:
             return "high_confidence"
         if "review_required" in tiers:
@@ -489,7 +495,7 @@ class DnsBatchScanResultSerializer(serializers.ModelSerializer):
 
     def get_confidenceLabels(self, obj):
         labels = []
-        for risk_type in obj.risk_types:
+        for risk_type in self.get_riskTypes(obj):
             label = get_risk_confidence_label(risk_type)
             if label and label not in labels:
                 labels.append(label)

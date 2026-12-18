@@ -3,6 +3,7 @@ from collections import defaultdict
 
 from django.db.models import Max
 
+from dnsrisk.risk_rules import STABLE_BATCH_RISKS
 from netprobe.constants import DEFAULT_PROTOCOL_OPTIONS
 from netprobe.models import NetProbeDailyMetric, NetProbeExecution, NetProbeRegion, NetProbeTask
 from netprobe.models import ProbeAgent
@@ -383,7 +384,7 @@ def build_region_detail(result, protocol):
                         "summaryMessage": item.summary_message,
                         "evidence": item.evidence,
                     }
-                    for item in snapshot.verdicts.all().order_by("risk_type")
+                    for item in snapshot.verdicts.all().filter(risk_type__in=STABLE_BATCH_RISKS).order_by("risk_type")
                 ],
             } if snapshot else None,
         }

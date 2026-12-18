@@ -1,7 +1,7 @@
 # 域名资源所有权风险态势感知系统
 # 风险类型、感知分类与判定依据说明
 
-- 文档版本：`v1.1`
+- 文档版本：`v1.2`
 - 对应规则版本：`2026.12.18-rules-v4`
 - 适用对象：课题一 / 课题二风险类型对齐、接口对接、人工复核与测试用例设计
 - 说明：本文档描述当前系统实际生效的风险类型、感知结果状态、方法分类、判定逻辑、证据字段、示例和已知边界。规则调整后应同步更新“对应规则版本”。
@@ -113,6 +113,8 @@
 | `route_path_analysis` | 路由路径分析 | 对终端权威 NS/Auth IP 执行 MTR/Traceroute，基于历史正常基线识别路径不可达、跳数和路径指纹异常 | `route_path_anomaly` |
 | `cross_resolver_consensus` | 跨解析器差异对比 | 使用多家公共解析器交叉复核同一域名的应答是否收敛 | `resolver_divergence` |
 
+> 当前对外收口后，界面/API 只展示与 7 类核心风险相关的 2 类方法（`availability_baseline_validation`、`authority_chain_integrity`）；其余 4 类方法保留为内部/靶场能力。
+
 ---
 
 ## 4. 风险类型清单与判定依据
@@ -122,22 +124,30 @@
 
 ### 4.1 三类总风险 → 七类核心场景 → 系统风险类型
 
+**本期范围：** 只关注 **七类核心场景**，归为 **三类总风险**：
+
+- **孤立/致盲风险**（根服务孤立/致盲风险）
+- **消失风险**（顶级域消失风险）
+- **劫持风险**（重要域名劫持风险）
+
 **总-分归类：**
 
-| 总风险大类（3类） | 核心场景（7类，中期评审） | 核心风险 code | 系统扩展风险 code（9类） |
+| 总风险大类（3类） | 简称 | 核心场景（7类，中期评审） | 核心风险 code |
 |---|---|---|---|
-| 根服务器停服 | 根服务器网络不可达；根服务器服务不可用 | `unreach`；`no_service` | — |
-| 顶级域撤销 | 顶级域服务器删除重保域名；顶级域服务器空应答；顶级域服务器拒绝服务 | `record_deletion`；`empty_answer`；`refused` | — |
-| 重要域名劫持 | 重要域服务器篡改 NS 记录名；重要域服务器篡改 NS 地址 | `ns_name_hijack`；`ns_ip_hijack` | `missing_record`、`record_value_drift`、`resolution_path_anomaly`、`latency_distribution_anomaly`、`route_path_anomaly`、`resolver_divergence`、`wildcard_poisoning`、`dns_rebind`、`axfr_exposed` |
+| 根服务孤立/致盲风险 | 孤立/致盲风险 | 根服务器网络不可达；根服务器服务不可用 | `unreach`；`no_service` |
+| 顶级域消失风险 | 消失风险 | 顶级域服务器删除重保域名；顶级域服务器空应答；顶级域服务器拒绝服务 | `record_deletion`；`empty_answer`；`refused` |
+| 重要域名劫持风险 | 劫持风险 | 重要域服务器篡改 NS 记录名；重要域服务器篡改 NS 地址 | `ns_name_hijack`；`ns_ip_hijack` |
 
-**归类说明：**
+**范围说明：**
 
-- 对外统一按 **3 类总风险** 汇总，中期评审展示 **7 类核心场景**，系统底层保留 **16 类风险类型**（7 核心 + 9 扩展）。
-- 9 类扩展中：`missing_record`、`record_value_drift` 是记录基线细分；`resolution_path_anomaly` 是跨层解析链异常（Root/TLD/Auth），主归属在重要域名侧；`latency_distribution_anomaly`、`route_path_anomaly`、`resolver_divergence` 是重要域名的性能/路由/跨解析器增强检测；`wildcard_poisoning`、`dns_rebind`、`axfr_exposed` 为靶场/保留能力，不参与公开批量扫描。
-- 当前系统数据模型尚无独立的“三类总风险”字段或枚举，以上为汇报与文档口径；根/顶级域也主要作为解析路径跳或委派证据出现，生产实际纳管资产以重要域名（apex、NS 主机及子域）为主。
-- 7 类核心场景对应代码中的 `MIDTERM_RISK_CASES`；“根服务器停服 / 顶级域撤销 / 重要域名劫持”为中期评审汇报口径，尚未作为独立分组字段入库。文档中 30 次模拟、准确率、平均发现时间等表格数据来自演示数据（前端 `DISPLAY_RISK_ROWS` 固定值），不是生产实时统计。
+- 当前公开批量扫描、接口、风险看板和扫描页只返回上表 **3 类总风险 / 7 类核心场景 / 7 个风险 code**；其余 9 类风险类型（记录细分、解析路径、延迟/路由、跨解析器及靶场保留能力）规则保留在内部/靶场，不参与公开返回。
+- 7 类核心场景对应代码中的 `MIDTERM_RISK_CASES`；`孤立/致盲风险`、`消失风险`、`劫持风险` 为新的统一对外口径。
+- 当前系统数据模型尚无独立的“三类总风险”字段或枚举；根/顶级域主要作为解析路径跳或委派证据出现，生产实际纳管资产以重要域名（apex、NS 主机及子域）为主。
+- 文档中 30 次模拟、准确率、平均发现时间等表格数据来自演示数据（前端 `DISPLAY_RISK_ROWS` 固定值），不是生产实时统计。
 
 ### 4.2 风险总表
+
+> 当前公开批量扫描只返回第 1~5、11、12 项共 7 个核心风险 code；其余为内部/靶场扩展能力，不对外返回。
 
 | # | 风险类型 code | 中文名 | 严重级别 | 置信分层 | 方法类别 | 研究对象 | 公开批量扫描 |
 |---:|---|---|---|---|---|---|---:|
@@ -146,14 +156,14 @@
 | 3 | `refused` | 拒绝查询 | high | high_confidence | availability_baseline_validation | 顶级域（案例口径）/通用 | 是 |
 | 4 | `empty_answer` | 空应答 | medium | review_required | availability_baseline_validation | 顶级域（案例口径）/通用 | 是 |
 | 5 | `record_deletion` | 记录整体缺失（NXDOMAIN） | medium | review_required | availability_baseline_validation | 顶级域（案例口径）/通用 | 是 |
-| 6 | `missing_record` | 主记录类型缺失 | medium | review_required | availability_baseline_validation | 重要域名/通用 | 是 |
-| 7 | `record_value_drift` | 主记录值变化 | medium | review_required | availability_baseline_validation | 重要域名/通用 | 是 |
-| 8 | `resolution_path_anomaly` | 解析路径异常 | high | review_required | resolution_path_analysis | 根 + 顶级域 + 重要域名 | 是 |
-| 9 | `latency_distribution_anomaly` | 延迟分布异常 | medium | review_required | latency_distribution_analysis | 重要域名 | 是 |
-| 10 | `route_path_anomaly` | 路由路径异常 | medium | review_required | route_path_analysis | 重要域名 | 是 |
+| 6 | `missing_record` | 主记录类型缺失 | medium | review_required | availability_baseline_validation | 重要域名/通用 | 否（不返回） |
+| 7 | `record_value_drift` | 主记录值变化 | medium | review_required | availability_baseline_validation | 重要域名/通用 | 否（不返回） |
+| 8 | `resolution_path_anomaly` | 解析路径异常 | high | review_required | resolution_path_analysis | 根 + 顶级域 + 重要域名 | 否（不返回） |
+| 9 | `latency_distribution_anomaly` | 延迟分布异常 | medium | review_required | latency_distribution_analysis | 重要域名 | 否（不返回） |
+| 10 | `route_path_anomaly` | 路由路径异常 | medium | review_required | route_path_analysis | 重要域名 | 否（不返回） |
 | 11 | `ns_ip_hijack` | NS IP / Glue 异常 | medium | review_required | authority_chain_integrity | 重要域名 | 是 |
 | 12 | `ns_name_hijack` | NS 名称异常 | medium | review_required | authority_chain_integrity | 重要域名 | 是 |
-| 13 | `resolver_divergence` | 跨解析器差异 | medium | review_required | cross_resolver_consensus | 重要域名 | 是 |
+| 13 | `resolver_divergence` | 跨解析器差异 | medium | review_required | cross_resolver_consensus | 重要域名 | 否（不返回） |
 | 14 | `wildcard_poisoning` | 泛解析污染 | high | — | authority_chain_integrity | 重要域名 | 否（靶场/保留） |
 | 15 | `dns_rebind` | DNS Rebind | critical | — | authority_chain_integrity | 重要域名 | 否（靶场/保留） |
 | 16 | `axfr_exposed` | AXFR 暴露 | high | — | authority_chain_integrity | 重要域名 | 否（靶场/保留） |

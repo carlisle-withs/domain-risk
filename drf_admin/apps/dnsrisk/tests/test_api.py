@@ -204,10 +204,10 @@ class DnsRiskApiTestCase(APITestCase):
             status="suspicious",
             severity="medium",
             suspicious_count=2,
-            summary_message="发现 record_deletion, resolver_divergence",
+            summary_message="发现 record_deletion, ns_ip_hijack",
             rcode="NOERROR",
             error_kind="",
-            risk_types_text='["record_deletion","resolver_divergence"]',
+            risk_types_text='["record_deletion","ns_ip_hijack"]',
             evidence_text='{"confidenceTier":"review_required"}',
         )
         DnsBatchScanResult.objects.create(
@@ -242,7 +242,7 @@ class DnsRiskApiTestCase(APITestCase):
             "/api/netprobe/dns-trust/set-analysis",
             {
                 "job_id": job.id,
-                "risk_types": "record_deletion,resolver_divergence",
+                "risk_types": "record_deletion,ns_ip_hijack",
                 "operation": "intersection",
             },
         )

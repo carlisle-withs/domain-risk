@@ -478,7 +478,7 @@ def build_snapshot_summary(payload):
 
 
 @transaction.atomic
-def record_dns_observation(region_result, observation_payload, scan_job=None, allowed_risks=None, host=None):
+def record_dns_observation(region_result, observation_payload, scan_job=None, allowed_risks=STABLE_BATCH_RISKS, host=None):
     if not observation_payload:
         return None
     fqdn = normalize_name(observation_payload.get("fqdn"))
@@ -2243,16 +2243,17 @@ def _build_scan_summary_from_db(job):
     for row in rows:
         if row.status == DnsBatchScanResult.STATUS_SUSPICIOUS:
             suspicious_hosts += 1
-            risk_counter.update(row.risk_types)
+            row_risk_types = [item for item in (row.risk_types or []) if item in STABLE_BATCH_RISKS]
+            risk_counter.update(row_risk_types)
             method_codes = row.evidence.get("methodCodes") or [
                 get_method_code_by_risk(risk_type)
-                for risk_type in row.risk_types
+                for risk_type in row_risk_types
                 if get_method_code_by_risk(risk_type)
             ]
             method_counter.update([item for item in method_codes if item])
             if row.severity:
                 severity_counter.update([row.severity])
-            confidence_tier = row.evidence.get("confidenceTier") or get_highest_confidence_tier(row.risk_types)
+            confidence_tier = row.evidence.get("confidenceTier") or get_highest_confidence_tier(row_risk_types)
             if confidence_tier:
                 confidence_counter.update([confidence_tier])
             if row.domain_id and row.domain:
@@ -3833,8 +3834,8 @@ def get_rule_quality_stats(environment="", days=30):
 
     normalized_days = max(1, int(days or 30))
     since = timezone.now() - timedelta(days=normalized_days)
-    verdict_qs = DnsRiskVerdictLatest.objects.filter(update_time__gte=since)
-    feedback_qs = DnsRiskFeedback.objects.filter(reviewed_at__gte=since)
+    verdict_qs = DnsRiskVerdictLatest.objects.filter(update_time__gte=since, risk_type__in=STABLE_BATCH_RISKS)
+    feedback_qs = DnsRiskFeedback.objects.filter(reviewed_at__gte=since, risk_type__in=STABLE_BATCH_RISKS)
     if environment:
         verdict_qs = verdict_qs.filter(host__domain__environment=environment)
         feedback_qs = feedback_qs.filter(environment=environment)

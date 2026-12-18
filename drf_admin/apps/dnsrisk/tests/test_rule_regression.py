@@ -262,6 +262,51 @@ class RuleRegressionTests(TestCase):
         suspicious = self._suspicious_types(snapshot, ["unreach", "missing_record", "record_value_drift"])
         self.assertEqual(suspicious, {"unreach"})
 
+    def test_public_batch_scope_only_core_seven_risks(self):
+        from dnsrisk.risk_rules import CORE_BATCH_RISKS, CORE_RISK_GROUPS, STABLE_BATCH_RISKS, build_method_catalog
+
+        self.assertEqual(len(CORE_RISK_GROUPS), 3)
+        self.assertEqual(
+            STABLE_BATCH_RISKS,
+            ["unreach", "no_service", "record_deletion", "empty_answer", "refused", "ns_name_hijack", "ns_ip_hijack"],
+        )
+        self.assertEqual(CORE_BATCH_RISKS, STABLE_BATCH_RISKS)
+        self.assertEqual(
+            {item["code"] for item in build_method_catalog()},
+            {"availability_baseline_validation", "authority_chain_integrity"},
+        )
+
+    def test_default_observation_does_not_create_non_core_verdicts(self):
+        from dnsrisk.services import record_dns_observation
+
+        host = self._make_host([
+            ("regression.example.com", "A", "1.2.3.4"),
+            ("regression.example.com", "MX", "10 mail.regression.example.com"),
+        ])
+        record_dns_observation(
+            None,
+            {
+                "fqdn": host.fqdn,
+                "zone_domain": host.domain.domain,
+                "resolver_ip": "223.5.5.5",
+                "compare_with_trust": True,
+                "status": "success",
+                "rcode": "NOERROR",
+                "query_plan": [],
+                "flags": {},
+                "ns_name_list": [],
+                "ns_glue_ip_list": [],
+                "unique_ip_set": ["1.2.3.4"],
+                "records": [self._record(1, host.fqdn, "A", host.fqdn, "A", "1.2.3.4")],
+            },
+            host=host,
+        )
+        verdict_types = set(DnsRiskVerdictLatest.objects.filter(host=host).values_list("risk_type", flat=True))
+        self.assertTrue(verdict_types)
+        self.assertTrue(verdict_types.issubset(set(["unreach", "no_service", "record_deletion", "empty_answer", "refused", "ns_name_hijack", "ns_ip_hijack"])))
+        self.assertNotIn("missing_record", verdict_types)
+        self.assertNotIn("record_value_drift", verdict_types)
+
 
 class RiskFeedbackTests(TestCase):
     def test_feedback_and_rule_quality_metrics(self):

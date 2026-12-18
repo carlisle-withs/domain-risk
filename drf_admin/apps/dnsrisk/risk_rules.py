@@ -92,23 +92,40 @@ REVIEW_REQUIRED_RISKS = {
 }
 
 
-STABLE_BATCH_RISKS = [
-    "unreach",
-    "no_service",
-    "refused",
-    "empty_answer",
-    "record_deletion",
+# 本期对外口径：三类总风险 / 七类核心场景
+CORE_RISK_GROUPS = [
+    {
+        "code": "root_isolation_blinding",
+        "label": "根服务孤立/致盲风险",
+        "shortLabel": "孤立/致盲风险",
+        "riskTypes": ["unreach", "no_service"],
+    },
+    {
+        "code": "tld_disappearance",
+        "label": "顶级域消失风险",
+        "shortLabel": "消失风险",
+        "riskTypes": ["record_deletion", "empty_answer", "refused"],
+    },
+    {
+        "code": "important_domain_hijack",
+        "label": "重要域名劫持风险",
+        "shortLabel": "劫持风险",
+        "riskTypes": ["ns_name_hijack", "ns_ip_hijack"],
+    },
+]
+
+CORE_BATCH_RISKS = [risk for group in CORE_RISK_GROUPS for risk in group["riskTypes"]]
+
+# 公开批量扫描/对外返回只保留 7 类核心风险
+STABLE_BATCH_RISKS = list(CORE_BATCH_RISKS)
+
+UNSUPPORTED_PUBLIC_RISKS = [
     "missing_record",
     "record_value_drift",
     "resolution_path_anomaly",
     "latency_distribution_anomaly",
     "route_path_anomaly",
-    "ns_ip_hijack",
-    "ns_name_hijack",
     "resolver_divergence",
-]
-
-UNSUPPORTED_PUBLIC_RISKS = [
     "wildcard_poisoning",
     "axfr_exposed",
     "dns_rebind",
@@ -196,7 +213,16 @@ def get_highest_confidence_tier(risk_types):
 
 
 def build_method_catalog():
-    return [dict(item) for item in OWNERSHIP_METHOD_CATALOG]
+    allowed = set(STABLE_BATCH_RISKS)
+    catalog = []
+    for item in OWNERSHIP_METHOD_CATALOG:
+        risk_types = [risk_type for risk_type in item["riskTypes"] if risk_type in allowed]
+        if not risk_types:
+            continue
+        entry = dict(item)
+        entry["riskTypes"] = risk_types
+        catalog.append(entry)
+    return catalog
 
 
 def get_method_code_by_risk(risk_type):

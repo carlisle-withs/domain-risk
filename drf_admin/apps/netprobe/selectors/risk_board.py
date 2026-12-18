@@ -13,7 +13,7 @@ from django.core.cache import cache
 from django.utils import timezone
 
 from dnsrisk.models import DnsBatchScanJob, DnsBatchScanResult, DnsObservationSnapshot
-from dnsrisk.services import get_method_code_by_risk, get_method_label_by_code
+from dnsrisk.services import STABLE_BATCH_RISKS, get_method_code_by_risk, get_method_label_by_code
 from netprobe.models import NetProbeBatchExecution, NetProbeBatchResult, NetProbeExecution, NetProbeExecutionRegion, NetProbeNode, NetProbeRegion
 from netprobe.selectors.reporting import build_meta_payload
 
@@ -53,36 +53,8 @@ MTR_LATENCY_THRESHOLD = 500
 MTR_LOSS_THRESHOLD = 20
 TRACEROUTE_LATENCY_THRESHOLD = 800
 TRACEROUTE_HOP_THRESHOLD = 20
-DNS_SUPPORTED_RISKS = {
-    "unreach",
-    "no_service",
-    "refused",
-    "empty_answer",
-    "record_deletion",
-    "missing_record",
-    "record_value_drift",
-    "resolution_path_anomaly",
-    "latency_distribution_anomaly",
-    "route_path_anomaly",
-    "ns_ip_hijack",
-    "ns_name_hijack",
-    "resolver_divergence",
-}
-DNS_RISK_ORDER = [
-    "unreach",
-    "no_service",
-    "refused",
-    "empty_answer",
-    "record_deletion",
-    "missing_record",
-    "record_value_drift",
-    "resolution_path_anomaly",
-    "latency_distribution_anomaly",
-    "route_path_anomaly",
-    "ns_ip_hijack",
-    "ns_name_hijack",
-    "resolver_divergence",
-]
+DNS_SUPPORTED_RISKS = set(STABLE_BATCH_RISKS)
+DNS_RISK_ORDER = list(STABLE_BATCH_RISKS)
 DNS_RISK_META = {
     "unreach": {
         "label": "DNS 服务不可达",

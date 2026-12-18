@@ -37,6 +37,7 @@ from dnsrisk.serializers import (
     DnsTrustRecordBaselineSerializer,
 )
 from dnsrisk.services import (
+    STABLE_BATCH_RISKS,
     bulk_review_host_candidates,
     get_rule_quality_stats,
     submit_risk_feedback,
@@ -205,7 +206,7 @@ class HostVerdictsAPIView(BaseDnsTrustAPIView):
         host = DnsTrustHost.objects.filter(pk=pk).first()
         if not host:
             raise ValidationError("可信主机不存在")
-        queryset = host.verdicts.select_related("snapshot").order_by("risk_type")
+        queryset = host.verdicts.select_related("snapshot").filter(risk_type__in=STABLE_BATCH_RISKS).order_by("risk_type")
         return Response({"hostId": host.id, "results": DnsRiskVerdictSerializer(queryset, many=True).data})
 
 

@@ -8,7 +8,7 @@ from django.db.utils import ConnectionDoesNotExist, OperationalError, Programmin
 from django.utils import timezone
 
 from dnsrisk.models import DnsBatchScanResult, DnsTrustDomain
-from dnsrisk.services import RISK_ORDER, RISK_SEVERITY, get_method_code_by_risk, get_method_label_by_code, get_risk_confidence_label
+from dnsrisk.services import RISK_ORDER, RISK_SEVERITY, STABLE_BATCH_RISKS, get_method_code_by_risk, get_method_label_by_code, get_risk_confidence_label
 
 
 WINDOW_HOURS = {"1h": 1, "24h": 24, "7d": 24 * 7}
@@ -147,7 +147,7 @@ def _domain_label(row):
 
 def _row_payload(row, key):
     evidence = row.evidence
-    risk_types = list(row.risk_types or [])
+    risk_types = [item for item in (row.risk_types or []) if item in STABLE_BATCH_RISKS]
     method_codes = list(evidence.get("methodCodes") or [])
     if not method_codes:
         method_codes = [get_method_code_by_risk(item) for item in risk_types if get_method_code_by_risk(item)]
@@ -464,6 +464,8 @@ def build_dns_set_analysis(
             payload = _row_payload(row, key)
             _merge_element_row(element_rows, key, payload)
             for risk_type in row.risk_types or []:
+                if risk_type not in STABLE_BATCH_RISKS:
+                    continue
                 set_to_keys["active:%s" % risk_type].add(key)
                 element_risks[key].add(risk_type)
 

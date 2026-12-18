@@ -66,7 +66,7 @@ const RISK_CATALOG: RiskCatalogItem[] = [
     code: "unreach",
     label: "不可达",
     severity: "high",
-    description: "主机对外没有返回可用 DNS 应答，通常意味着服务中断或链路不可达。",
+    description: "根服务孤立/致盲场景：目标 DNS 服务查询超时或网络不可达。",
     method: "服务与记录基线校验",
     signal: "SERVFAIL、超时或网络不可达",
     color: "#d95c4f"
@@ -75,109 +75,55 @@ const RISK_CATALOG: RiskCatalogItem[] = [
     code: "no_service",
     label: "无服务",
     severity: "high",
-    description: "目标端口可达但没有 DNS 服务正常响应，常见于服务关闭或监听异常。",
+    description: "根服务孤立/致盲场景：目标服务存在但 DNS 查询返回 SERVFAIL 或拒绝连接。",
     method: "服务与记录基线校验",
-    signal: "53 端口拒绝连接或 connection refused",
+    signal: "SERVFAIL 或 connection refused",
     color: "#f08c2b"
-  },
-  {
-    code: "refused",
-    label: "REFUSED",
-    severity: "high",
-    description: "权威服务器存在但拒绝响应查询，通常意味着授权链或访问策略异常。",
-    method: "服务与记录基线校验",
-    signal: "RCODE = REFUSED",
-    color: "#e0aa1d"
-  },
-  {
-    code: "empty_answer",
-    label: "空应答",
-    severity: "medium",
-    description: "域名仍可解析，但关键记录在应答区缺失，需要复核基线与权威配置。",
-    method: "服务与记录基线校验",
-    signal: "NOERROR 且 ANSWER=0",
-    color: "#6a86d8"
   },
   {
     code: "record_deletion",
     label: "记录缺失",
     severity: "medium",
-    description: "可信库中的关键记录不存在，可能是误删、漂移或被异常篡改。",
+    description: "顶级域消失场景：基线要求的主记录整体消失，当前返回 NXDOMAIN。",
     method: "服务与记录基线校验",
-    signal: "NXDOMAIN、NODATA 或关键 RR 缺失",
+    signal: "NXDOMAIN 且基线主记录存在",
     color: "#b86a2e"
   },
   {
-    code: "missing_record",
-    label: "主记录类型缺失",
+    code: "empty_answer",
+    label: "空应答",
     severity: "medium",
-    description: "基线要求存在的主记录类型在当前应答中完全缺失，例如 A 仍在但 MX 消失。",
+    description: "顶级域消失场景：返回 NOERROR 但 ANSWER 为空，基线要求的主记录不可见。",
     method: "服务与记录基线校验",
-    signal: "基线 required 主记录类型在 ANSWER 中缺失",
-    color: "#b86a2e"
+    signal: "NOERROR 且 ANSWER=0",
+    color: "#6a86d8"
   },
   {
-    code: "record_value_drift",
-    label: "主记录值变化",
-    severity: "medium",
-    description: "主记录类型仍存在，但记录值相对已批准基线发生变化。",
-    method: "服务与记录基线校验",
-    signal: "A/AAAA/CNAME/MX 等主记录值集合与基线不同",
-    color: "#b86a2e"
-  },
-  {
-    code: "ns_ip_hijack",
-    label: "NS IP 异常",
+    code: "refused",
+    label: "REFUSED",
     severity: "high",
-    description: "权威 NS 的 A 记录或 Glue 指向异常地址，可能存在解析路径被劫持的风险。",
-    method: "权威链完整性校验",
-    signal: "NS 对应 IP 偏离可信基线",
-    color: "#c14953"
-  },
-  {
-    code: "resolution_path_anomaly",
-    label: "解析路径异常",
-    severity: "high",
-    description: "Root/TLD/Auth 逐跳解析路径失败，或终端 NS/Glue/Auth IP 与可信基线完全失配。",
-    method: "解析路径分析",
-    signal: "解析链路逐跳追踪与可信基线不一致",
-    color: "#b65c7a"
-  },
-  {
-    code: "latency_distribution_anomaly",
-    label: "延迟分布异常",
-    severity: "medium",
-    description: "终端权威 NS/Auth IP 的 DNS 查询延迟分布相对历史正常基线显著恶化。",
-    method: "延迟分布分析",
-    signal: "权威链延迟 p95/avg 偏离历史基线",
-    color: "#8b6ec8"
-  },
-  {
-    code: "route_path_anomaly",
-    label: "路由路径异常",
-    severity: "medium",
-    description: "到终端权威 NS/Auth IP 的路由可达性、跳数或路径指纹相对历史正常基线异常变化。",
-    method: "路由路径分析",
-    signal: "权威链路由路径偏离历史基线",
-    color: "#5f7d8a"
+    description: "顶级域消失场景：目标服务器拒绝响应查询，通常为授权策略或权威配置异常。",
+    method: "服务与记录基线校验",
+    signal: "RCODE = REFUSED",
+    color: "#e0aa1d"
   },
   {
     code: "ns_name_hijack",
     label: "NS 名称异常",
-    severity: "high",
-    description: "权威 NS 主机名发生漂移或替换，说明权威链配置与可信库不一致。",
+    severity: "medium",
+    description: "重要域名劫持场景：观测 NS 名称集合相对基线发生实质性替换。",
     method: "权威链完整性校验",
     signal: "NS 主机名与可信基线不一致",
     color: "#3e8f87"
   },
   {
-    code: "resolver_divergence",
-    label: "跨解析器差异",
+    code: "ns_ip_hijack",
+    label: "NS IP 异常",
     severity: "medium",
-    description: "不同公共解析器对同一主机返回结果不一致，通常用于发现区域性污染或运营分叉。",
-    method: "跨解析器差异对比",
-    signal: "多解析器结果集不收敛",
-    color: "#4a6fdc"
+    description: "重要域名劫持场景：NS 的 A 记录或 Glue IP 与可信基线完全失配。",
+    method: "权威链完整性校验",
+    signal: "NS 对应 IP 偏离可信基线",
+    color: "#c14953"
   }
 ];
 
@@ -193,17 +139,11 @@ const METHOD_LABELS: Record<string, string> = {
 const RISK_METHOD_CODES: Record<string, string> = {
   unreach: "availability_baseline_validation",
   no_service: "availability_baseline_validation",
-  refused: "availability_baseline_validation",
-  empty_answer: "availability_baseline_validation",
   record_deletion: "availability_baseline_validation",
-  missing_record: "availability_baseline_validation",
-  record_value_drift: "availability_baseline_validation",
-  resolution_path_anomaly: "resolution_path_analysis",
-  latency_distribution_anomaly: "latency_distribution_analysis",
-  route_path_anomaly: "route_path_analysis",
-  ns_ip_hijack: "authority_chain_integrity",
+  empty_answer: "availability_baseline_validation",
+  refused: "availability_baseline_validation",
   ns_name_hijack: "authority_chain_integrity",
-  resolver_divergence: "cross_resolver_consensus"
+  ns_ip_hijack: "authority_chain_integrity"
 };
 const DRILLDOWN_KIND_LABELS: Record<DrilldownKind, string> = {
   riskType: "风险类型",
@@ -1336,8 +1276,8 @@ onUnmounted(() => {
     <section class="hero">
       <h1>公网 DNS 批量检测</h1>
       <p class="subtitle">面向已审批可信主机的域名所有权风险检测控制台</p>
-      <p class="desc">当前版本输出 13 类风险：不可达、无服务、REFUSED、空应答、记录整体缺失、主记录类型缺失、主记录值变化、解析路径异常、延迟分布异常、路由路径异常、NS IP 劫持、NS 名称劫持、跨解析器差异。</p>
-      <p class="desc">系统同时内置 6 类检测方法：服务与记录基线校验、权威链完整性校验、解析路径分析、延迟分布分析、路由路径分析、跨解析器差异对比，并支持 60 秒级连续监测调度。</p>
+      <p class="desc">当前版本聚焦三类总风险、七类核心场景：孤立/致盲风险（不可达、无服务）、消失风险（记录缺失、空应答、拒绝查询）、劫持风险（NS 名称异常、NS IP 异常）。</p>
+      <p class="desc">核心检测方法：服务与记录基线校验、权威链完整性校验，并支持 60 秒级连续监测调度。</p>
     </section>
 
     <section class="content-wrap dns-trust-scan-page">
