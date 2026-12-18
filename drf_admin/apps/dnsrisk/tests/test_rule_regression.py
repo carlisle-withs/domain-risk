@@ -107,6 +107,29 @@ class RuleRegressionTests(TestCase):
             "rawSummary": "root servfail",
         }
 
+    def _tld_trace(self, mode):
+        if mode == "nxdomain":
+            hops = [
+                {"index": 2, "role": "tld", "server": "192.5.6.30", "rcode": "NXDOMAIN", "errorKind": "dns_error"},
+                {"index": 2, "role": "tld", "server": "192.5.6.31", "rcode": "NXDOMAIN", "errorKind": "dns_error"},
+            ]
+        elif mode == "refused":
+            hops = [
+                {"index": 2, "role": "tld", "server": "192.5.6.30", "rcode": "REFUSED", "errorKind": "refused"},
+                {"index": 2, "role": "tld", "server": "192.5.6.31", "rcode": "REFUSED", "errorKind": "refused"},
+            ]
+        elif mode == "empty_referral":
+            hops = [
+                {"index": 2, "role": "tld", "server": "192.5.6.30", "rcode": "NOERROR", "errorKind": "", "ns": [], "glueIps": []},
+            ]
+        elif mode == "delegation_ok":
+            hops = [
+                {"index": 2, "role": "tld", "server": "192.5.6.30", "rcode": "NOERROR", "errorKind": "", "ns": ["ns1.regression.example.com"], "glueIps": ["1.1.1.53"]},
+            ]
+        else:
+            raise ValueError(mode)
+        return {"status": "failed" if mode in {"nxdomain", "refused"} else "partial", "hops": hops, "errors": [], "rawSummary": "tld %s" % mode}
+
     def _suspicious_types(self, snapshot, allowed):
         from dnsrisk.risk_rules import evaluate_snapshot
 
@@ -136,7 +159,10 @@ class RuleRegressionTests(TestCase):
 
     def test_record_deletion_scenario_alerts(self):
         host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
-        snapshot = self._make_observation(host, records=[] , rcode="NXDOMAIN")
+        snapshot = self._make_observation(
+            host, records=[], rcode="NXDOMAIN",
+            flags={"resolutionTrace": self._tld_trace("nxdomain")},
+        )
         suspicious = self._suspicious_types(snapshot, ["record_deletion"])
         self.assertEqual(suspicious, {"record_deletion"})
 
@@ -168,8 +194,38 @@ class RuleRegressionTests(TestCase):
 
     def test_refused_scenario_alerts(self):
         host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
-        snapshot = self._make_observation(host, records=[], rcode="REFUSED")
+        snapshot = self._make_observation(
+            host, records=[], rcode="REFUSED",
+            flags={"resolutionTrace": self._tld_trace("refused")},
+        )
         self.assertEqual(self._suspicious_types(snapshot, ["refused"]), {"refused"})
+
+    def test_empty_answer_scenario_alerts(self):
+        host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
+        snapshot = self._make_observation(
+            host, records=[], rcode="NOERROR",
+            flags={"resolutionTrace": self._tld_trace("empty_referral")},
+        )
+        self.assertEqual(self._suspicious_types(snapshot, ["empty_answer"]), {"empty_answer"})
+
+    def test_record_deletion_not_attributed_to_tld_when_delegation_ok(self):
+        host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
+        snapshot = self._make_observation(
+            host, records=[], rcode="NXDOMAIN",
+            flags={"resolutionTrace": self._tld_trace("delegation_ok")},
+        )
+        self.assertEqual(self._suspicious_types(snapshot, ["record_deletion"]), set())
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="record_deletion")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
+        self.assertEqual(verdict.evidence["tldLayer"]["mode"], "delegation_ok")
+
+    def test_tld_risk_requires_tld_trace_evidence(self):
+        host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
+        snapshot = self._make_observation(host, records=[], rcode="NXDOMAIN")
+        self.assertEqual(self._suspicious_types(snapshot, ["record_deletion"]), set())
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="record_deletion")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE)
+        self.assertEqual(verdict.evidence["insufficientReason"], "missing_tld_trace")
 
     def test_no_service_scenario_alerts_only_for_baseline_required_type(self):
         host = self._make_host([("regression.example.com", "A", "1.2.3.4")])

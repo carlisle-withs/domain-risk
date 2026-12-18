@@ -1,7 +1,7 @@
 # 域名资源所有权风险态势感知系统
 # 风险类型与判定说明（三类总风险 / 七类核心场景）
 
-- 文档版本：`v1.4`
+- 文档版本：`v1.5`
 - 对应规则版本：`2026.12.18-rules-v4`
 - 适用范围：课题一 / 课题二风险类型对齐、接口对接、人工复核与测试设计
 
@@ -86,11 +86,17 @@
 
 关注的是：**顶级域这一层是否把重要域名的委派/记录弄丢了，或者拒绝、空口应答**。
 
-- 域名整体返回 NXDOMAIN，且基线里本来有关键记录：`record_deletion`；
-- 返回 NOERROR 但 ANSWER 为空，而基线要求有记录：`empty_answer`；
-- 查询直接被 REFUSED：`refused`。
+- 顶级域返回 NXDOMAIN，域名委派消失：`record_deletion`；
+- 顶级域返回 NOERROR 但没有委派信息，主查询 ANSWER 为空：`empty_answer`；
+- 顶级域直接返回 REFUSED：`refused`。
 
-这三类都是“该有的东西没给出来”的表现，只是失败方式不同。
+判断顶级域原因时，不能只看递归解析器最终查询失败，还要看解析路径 trace 的 **TLD 跳**：
+
+- 如果 TLD 跳仍然返回正常委派（有 NS/Glue referral），说明顶级域还在，问题在权威或下游，不归因顶级域消失；
+- 如果 TLD 跳返回 NXDOMAIN、无委派空应答或 REFUSED，才归因顶级域层；
+- 如果缺少 TLD 跳证据，返回 `insufficient_evidence`，不猜。
+
+> 当前是单探针视角下的层级归因；若需进一步排除单个探针出口到 TLD 的局部网络问题，应结合多探针节点是否一致失败做最终确认。
 
 ### 3.3 重要域名劫持风险（劫持）
 
@@ -157,18 +163,21 @@
 
 属于：**消失风险**；级别 `high`，置信分层 `high_confidence`。
 
-**怎么判断：**
+**怎么判断（顶级域归因）：**
 
-1. 本次查询的 RCODE 直接是 `REFUSED`；
-2. 失败确认重试全部失败。
+1. 主查询 RCODE 直接是 `REFUSED`；
+2. 失败确认重试全部失败；
+3. 解析路径 trace 的 TLD 跳对至少 2 台不同 TLD 服务器探测，返回 `REFUSED`。
 
 **什么情况不报：**
 
-- 第一次 REFUSED，但重试恢复为正常应答。
+- 第一次 REFUSED，但重试恢复为正常应答；
+- TLD 跳返回正常委派，REFUSED 来自权威服务器或更下游；
+- 缺少 TLD 跳证据或失败服务器不足 2 台。
 
 **结果里能看到什么：**
 
-`rcode`、`failureConfirmation`。
+`rcode`、`failureConfirmation`、`tldLayer`（TLD 跳探测摘要，包含 `mode`、`referralPresent`、`tldServerCount`、`failures` 等）；缺少证据时带 `insufficientReason`。
 
 ---
 
@@ -176,20 +185,22 @@
 
 属于：**消失风险**；级别 `medium`，置信分层 `review_required`。
 
-**怎么判断：**
+**怎么判断（顶级域归因）：**
 
 1. 基线里该主机有要求存在的主记录；
-2. 本次返回 `NOERROR`，但其 ANSWER 段完全没有记录。
+2. 主查询返回 `NOERROR`，但其 ANSWER 段完全没有记录；
+3. 解析路径 trace 的 TLD 跳返回 `NOERROR`，且没有 NS/Glue 委派信息（`mode=empty_referral`）。
 
 **什么情况不报：**
 
 - 基线本来就没有主记录；
-- 返回 NXDOMAIN（归 `record_deletion` 或记录级缺失处理）；
-- 返回了其他错误码或查询失败。
+- 返回 NXDOMAIN（归 `record_deletion`）；
+- TLD 跳返回正常委派，空应答来自权威区；
+- 缺少 TLD 跳证据。
 
 **结果里能看到什么：**
 
-`expected`（基线应有记录）、`observed`（本次观测为空）、`rcode`（NOERROR）。
+`expected`（基线应有记录）、`observed`（本次观测为空）、`rcode`、`tldLayer`；缺少证据时带 `insufficientReason`。
 
 ---
 
@@ -197,20 +208,22 @@
 
 属于：**消失风险**；级别 `medium`，置信分层 `review_required`。
 
-**怎么判断：**
+**怎么判断（顶级域归因）：**
 
 1. 基线里存在 `required` 主记录指纹（例如 A/AAAA 记一个“存在”标记，NS/CNAME 记目标名称等）；
-2. 本次查询直接返回 `NXDOMAIN`。
+2. 主查询直接返回 `NXDOMAIN`；
+3. 解析路径 trace 的 TLD 跳对至少 2 台不同 TLD 服务器探测，全部返回 `NXDOMAIN`。
 
 **什么情况不报：**
 
 - `NOERROR + 空应答` 归 `empty_answer`，不归这里；
+- TLD 委派仍然正常，NXDOMAIN 来自权威区（不归因顶级域撤销）；
 - 基线里没有 required 主记录；
-- 非 NXDOMAIN 的普通记录值变化。
+- 缺少 TLD 跳证据或失败 TLD 服务器不足 2 台。
 
 **结果里能看到什么：**
 
-`expected`、`observed`、`expectedFingerprints`、`observedFingerprints`、`rcode`。
+`expected`、`observed`、`expectedFingerprints`、`observedFingerprints`、`rcode`、`tldLayer`；缺少证据时带 `insufficientReason`。
 
 ---
 
@@ -269,7 +282,11 @@
 - 当前出口版本与基线出口版本不一致，且基线还是旧出口采集的：`insufficient_baseline`；
 - 上述情况都不会显示成 `normal`。
 
-另外，`unreach`、`no_service` 在主查询已失败但缺少 Root 跳 trace、或 Root 跳只探测到 1 台根服务器时，返回 `insufficient_evidence`，避免把其他层级问题误判成根服务问题。`refused` 不需要基线。
+另外：
+
+- `unreach`、`no_service` 在主查询已失败但缺少 Root 跳 trace、或 Root 跳只探测到 1 台根服务器时，返回 `insufficient_evidence`，避免把其他层级问题误判成根服务问题；
+- `refused`、`empty_answer`、`record_deletion` 在主查询条件命中但缺少 TLD 跳 trace、或 TLD 跳失败服务器不足 2 台时，返回 `insufficient_evidence`，避免把权威侧问题误判成顶级域问题；
+- `refused` 不需要基线。
 
 ### 5.2 为什么会有“重试确认”
 
@@ -291,6 +308,7 @@
 - `failureConfirmation`：失败重试确认过程和结果；
 - `primaryQueryFailed`：目标主查询是否失败；
 - `rootLayer`：根跳探测证据（是否可用、探测根服务器数、失败数、失败形态、失败服务器列表等）；
+- `tldLayer`：TLD 跳探测证据（是否可用、`mode`、是否有委派 `referralPresent`、探测 TLD 服务器数、失败列表等）；
 - `expectedTypes` / `expectedFingerprints` / `observedFingerprints`：记录类型和主记录指纹；
 - trace 支持证据（如采集）：解析路径摘要、基线链、观测链、终端 NS 和 IP。
 
@@ -302,9 +320,9 @@
 |---|---|---|---|---|
 | 根服务器网络不可达 | `unreach` | 主查询失败且重试全失败，多个根服务器 Root 跳全部超时 | `rootLayer`、`primaryQueryFailed`、`failureConfirmation` | high_confidence |
 | 根服务器服务不可用 | `no_service` | SERVFAIL/连接被拒影响基线记录类型，重试全失败，多个根服务器 Root 跳全部服务异常 | `rootLayer`、`expectedTypes`、`failureConfirmation` | high_confidence |
-| 顶级域服务器拒绝服务 | `refused` | 返回 REFUSED 且重试全失败 | `rcode`、`failureConfirmation` | high_confidence |
-| 顶级域服务器空应答 | `empty_answer` | 基线有记录，NOERROR 但 ANSWER 为空 | `expected`、`observed`、`rcode` | review_required |
-| 顶级域服务器删除重保域名 | `record_deletion` | 基线有 required 主记录，当前返回 NXDOMAIN | `expectedFingerprints`、`rcode` | review_required |
+| 顶级域服务器拒绝服务 | `refused` | 主查询 REFUSED 且重试全失败，多个 TLD 服务器 TLD 跳全部 REFUSED | `tldLayer`、`rcode`、`failureConfirmation` | high_confidence |
+| 顶级域服务器空应答 | `empty_answer` | 基线有记录且主查询 NOERROR 空应答，TLD 跳无委派返回 | `tldLayer`、`expected`、`observed`、`rcode` | review_required |
+| 顶级域服务器删除重保域名 | `record_deletion` | 基线有 required 主记录，主查询 NXDOMAIN，多个 TLD 服务器 TLD 跳全部 NXDOMAIN | `tldLayer`、`expectedFingerprints`、`rcode` | review_required |
 | 重要域服务器篡改 NS 记录名 | `ns_name_hijack` | 观测 NS 名称与基线实质性不一致（排除同服务商/子集） | `baselineNs`、`observedNs` | review_required |
 | 重要域服务器篡改 NS 地址 | `ns_ip_hijack` | NS Glue/IP 或 NS 主机 A 记录与基线完全失配 | `baselineGlueIps`、`observedGlueIps`、`expected`、`observed` | review_required |
 

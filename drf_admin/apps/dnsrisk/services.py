@@ -3037,7 +3037,20 @@ def run_synthetic_ownership_benchmark():
                     "rcode": "REFUSED",
                     "error_kind": "",
                     "query_plan": [],
-                    "flags": {},
+                    "flags": {
+                        "resolutionTrace": {
+                            "status": "failed",
+                            "hops": [
+                                {"index": 2, "role": "tld", "server": "192.5.6.30", "rcode": "REFUSED", "errorKind": "refused"},
+                                {"index": 2, "role": "tld", "server": "192.5.6.31", "rcode": "REFUSED", "errorKind": "refused"},
+                            ],
+                            "errors": [
+                                {"hop": 2, "role": "tld", "server": "192.5.6.30", "type": "refused"},
+                                {"hop": 2, "role": "tld", "server": "192.5.6.31", "type": "refused"},
+                            ],
+                            "rawSummary": "tld hop refused",
+                        }
+                    },
                     "ns_name_list": [],
                     "ns_glue_ip_list": [],
                     "unique_ip_set": [],
@@ -3059,7 +3072,16 @@ def run_synthetic_ownership_benchmark():
                     "rcode": "NOERROR",
                     "error_kind": "",
                     "query_plan": [],
-                    "flags": {},
+                    "flags": {
+                        "resolutionTrace": {
+                            "status": "partial",
+                            "hops": [
+                                {"index": 2, "role": "tld", "server": "192.5.6.30", "rcode": "NOERROR", "errorKind": "", "ns": [], "glueIps": []},
+                            ],
+                            "errors": [],
+                            "rawSummary": "tld hop empty referral",
+                        }
+                    },
                     "ns_name_list": [],
                     "ns_glue_ip_list": [],
                     "unique_ip_set": [],
@@ -3081,7 +3103,20 @@ def run_synthetic_ownership_benchmark():
                     "rcode": "NXDOMAIN",
                     "error_kind": "",
                     "query_plan": [],
-                    "flags": {},
+                    "flags": {
+                        "resolutionTrace": {
+                            "status": "failed",
+                            "hops": [
+                                {"index": 2, "role": "tld", "server": "192.5.6.30", "rcode": "NXDOMAIN", "errorKind": "dns_error"},
+                                {"index": 2, "role": "tld", "server": "192.5.6.31", "rcode": "NXDOMAIN", "errorKind": "dns_error"},
+                            ],
+                            "errors": [
+                                {"hop": 2, "role": "tld", "server": "192.5.6.30", "type": "dns_error"},
+                                {"hop": 2, "role": "tld", "server": "192.5.6.31", "type": "dns_error"},
+                            ],
+                            "rawSummary": "tld hop nxdomain",
+                        }
+                    },
                     "ns_name_list": [],
                     "ns_glue_ip_list": [],
                     "unique_ip_set": [],

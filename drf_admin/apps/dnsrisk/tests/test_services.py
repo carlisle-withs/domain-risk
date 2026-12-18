@@ -77,6 +77,19 @@ class DnsRiskServicesTestCase(TestCase):
             status="failed",
             rcode="NXDOMAIN",
             error_kind="",
+            flags_text=json.dumps(
+                {
+                    "resolutionTrace": {
+                        "status": "failed",
+                        "hops": [
+                            {"index": 2, "role": "tld", "server": "192.5.6.30", "rcode": "NXDOMAIN", "errorKind": "dns_error"},
+                            {"index": 2, "role": "tld", "server": "192.5.6.31", "rcode": "NXDOMAIN", "errorKind": "dns_error"},
+                        ],
+                        "errors": [],
+                        "rawSummary": "tld nxdomain",
+                    }
+                }
+            ),
         )
         evaluate_snapshot(snapshot)
         verdict = DnsRiskVerdictLatest.objects.get(host=self.host, risk_type="record_deletion")
@@ -1378,7 +1391,17 @@ class DnsRiskServicesTestCase(TestCase):
                         "error_kind": "",
                         "query_plan": options["query_plan"],
                         "raw_output": "",
-                        "flags": {},
+                        "flags": {
+                            "resolutionTrace": {
+                                "status": "failed",
+                                "hops": [
+                                    {"index": 2, "role": "tld", "server": "192.5.6.30", "rcode": "NXDOMAIN", "errorKind": "dns_error"},
+                                    {"index": 2, "role": "tld", "server": "192.5.6.31", "rcode": "NXDOMAIN", "errorKind": "dns_error"},
+                                ],
+                                "errors": [],
+                                "rawSummary": "tld nxdomain",
+                            }
+                        },
                         "ns_name_list": [],
                         "ns_glue_ip_list": [],
                         "unique_ip_set": [],
@@ -1446,7 +1469,17 @@ class DnsRiskServicesTestCase(TestCase):
                         "error_kind": "",
                         "query_plan": options["query_plan"],
                         "raw_output": "",
-                        "flags": {},
+                        "flags": {
+                            "resolutionTrace": {
+                                "status": "failed",
+                                "hops": [
+                                    {"index": 2, "role": "tld", "server": "192.5.6.30", "rcode": "NXDOMAIN", "errorKind": "dns_error"},
+                                    {"index": 2, "role": "tld", "server": "192.5.6.31", "rcode": "NXDOMAIN", "errorKind": "dns_error"},
+                                ],
+                                "errors": [],
+                                "rawSummary": "tld nxdomain",
+                            }
+                        },
                         "ns_name_list": [],
                         "ns_glue_ip_list": [],
                         "unique_ip_set": [],

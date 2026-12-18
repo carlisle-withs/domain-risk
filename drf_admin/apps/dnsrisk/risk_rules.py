@@ -730,6 +730,113 @@ def _build_root_layer_evidence(snapshot):
     return evidence, root_unreachable, root_no_service
 
 
+
+def _tld_hop_mode(hop):
+    rcode = str(hop.get("rcode") or "").strip().upper()
+    error_kind = str(hop.get("errorKind") or "").strip().lower()
+    if _trace_hop_failed(hop):
+        if rcode == "NXDOMAIN":
+            return "nxdomain"
+        if rcode == "REFUSED" or error_kind == "refused":
+            return "refused"
+        return _trace_hop_failure_kind(hop) or "error"
+    has_referral = bool(hop.get("ns") or hop.get("answerNs") or hop.get("glueIps"))
+    return "delegation_ok" if has_referral else "empty_referral"
+
+
+def _build_tld_layer_evidence(snapshot):
+    """从 TLD 跳 trace 判断异常是否发生在顶级域层。"""
+    trace = (snapshot.flags or {}).get("resolutionTrace") if snapshot else None
+    evidence = {
+        "available": False,
+        "evaluable": False,
+        "reason": "missing_tld_trace",
+        "tldHopCount": 0,
+        "tldServerCount": 0,
+        "tldSuccessCount": 0,
+        "tldFailureCount": 0,
+        "mode": "",
+        "referralPresent": False,
+        "delegationNs": [],
+        "glueIps": [],
+        "failures": [],
+    }
+    if not isinstance(trace, dict):
+        return evidence
+    tld_hops = [hop for hop in _trace_hops(trace) if str(hop.get("role") or "") == "tld"]
+    if not tld_hops:
+        evidence["reason"] = "missing_tld_hop"
+        return evidence
+
+    successes = []
+    failures = []
+    delegation_ns = set()
+    glue_ips = set()
+    for hop in tld_hops:
+        server = str(hop.get("server") or "")
+        mode = _tld_hop_mode(hop)
+        if _trace_hop_failed(hop):
+            failures.append(
+                {
+                    "server": server,
+                    "mode": mode,
+                    "rcode": str(hop.get("rcode") or ""),
+                    "errorKind": str(hop.get("errorKind") or ""),
+                }
+            )
+        else:
+            successes.append({"server": server, "mode": mode})
+            for name in hop.get("ns") or hop.get("answerNs") or []:
+                normalized = normalize_name(name)
+                if normalized:
+                    delegation_ns.add(normalized)
+            for ip in hop.get("glueIps") or []:
+                current = str(ip or "").strip()
+                if current:
+                    glue_ips.add(current)
+
+    tld_servers = sorted({str(hop.get("server") or "") for hop in tld_hops if str(hop.get("server") or "")})
+    evidence.update(
+        {
+            "available": True,
+            "tldHopCount": len(tld_hops),
+            "tldServerCount": len(tld_servers),
+            "tldSuccessCount": len(successes),
+            "tldFailureCount": len(failures),
+            "delegationNs": sorted(delegation_ns),
+            "glueIps": sorted(glue_ips),
+            "failures": failures,
+        }
+    )
+    if successes:
+        success_modes = {item["mode"] for item in successes}
+        evidence["evaluable"] = True
+        evidence["reason"] = ""
+        if "delegation_ok" in success_modes:
+            evidence["mode"] = "delegation_ok"
+            evidence["referralPresent"] = True
+        else:
+            evidence["mode"] = "empty_referral"
+        return evidence
+
+    failure_modes = {item["mode"] for item in failures if item["mode"]}
+    if failure_modes == {"nxdomain"}:
+        mode = "nxdomain"
+    elif failure_modes == {"refused"}:
+        mode = "refused"
+    elif len(failure_modes) == 1:
+        mode = next(iter(failure_modes))
+    else:
+        mode = "mixed"
+    evidence["mode"] = mode
+    if len(tld_servers) < 2:
+        evidence["reason"] = "insufficient_tld_servers"
+        return evidence
+    evidence["evaluable"] = True
+    evidence["reason"] = ""
+    return evidence
+
+
 def _failure_confirmation_allows_alert(confirmation):
     if not isinstance(confirmation, dict):
         # 旧快照/手工构造快照没有复核字段：保持兼容行为
@@ -1401,6 +1508,9 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
     baseline_insufficient = bool(is_prod_environment and (baseline_stale or baseline_missing))
     root_layer_evidence, root_unreachable, root_no_service = _build_root_layer_evidence(snapshot)
     root_evidence_evaluable = bool(root_layer_evidence.get("evaluable"))
+    tld_layer_evidence = _build_tld_layer_evidence(snapshot)
+    tld_evidence_evaluable = bool(tld_layer_evidence.get("evaluable"))
+    tld_mode = str(tld_layer_evidence.get("mode") or "")
     primary_root_failure_confirmed = bool(
         primary_expected and primary_query_failed and failure_confirmation_confirmed
     )
@@ -1516,39 +1626,108 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         no_service_evidence,
     )
     refused_candidate = bool(snapshot.rcode == "REFUSED")
-    refused_hit = bool(refused_candidate and failure_confirmation_confirmed)
+    refused_hit = bool(refused_candidate and failure_confirmation_confirmed and tld_mode == "refused")
     refused_recovered = bool(refused_candidate and not failure_confirmation_confirmed)
+    refused_insufficient = bool(
+        refused_candidate and failure_confirmation_confirmed and not tld_evidence_evaluable
+    )
+    refused_status = (
+        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if refused_hit else (
+            DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE if refused_insufficient else DnsRiskVerdictLatest.STATUS_NORMAL
+        )
+    )
+    refused_summary = (
+        "需复核并已确认：顶级域服务器拒绝服务，TLD 跳返回 REFUSED 且主查询确认失败"
+        if refused_hit else (
+            "初次返回 REFUSED，复核重试已恢复，不判拒绝异常"
+            if refused_recovered else (
+                "缺少 TLD 跳探测证据，无法判断是否为顶级域原因"
+                if refused_insufficient else "未发现顶级域拒绝查询异常"
+            )
+        )
+    )
+    refused_evidence = {
+        "rcode": snapshot.rcode,
+        "failureConfirmation": failure_confirmation,
+        "tldLayer": tld_layer_evidence,
+    }
+    if refused_insufficient:
+        refused_evidence["insufficientReason"] = tld_layer_evidence.get("reason") or "insufficient_tld_evidence"
     _evaluate_risk(
         snapshot,
         allowed_risks,
         "refused",
-        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if refused_hit else DnsRiskVerdictLatest.STATUS_NORMAL,
-        "需复核并已确认：目标返回 REFUSED" if refused_hit else (
-            "初次返回 REFUSED，复核重试已恢复，不判拒绝异常" if refused_recovered else "未发现拒绝查询异常"
-        ),
-        {"rcode": snapshot.rcode, "failureConfirmation": failure_confirmation},
+        refused_status,
+        refused_summary,
+        refused_evidence,
     )
+    empty_answer_candidate = bool(primary_expected and snapshot.rcode == "NOERROR" and not primary_observed)
+    empty_answer_hit = bool(empty_answer_candidate and tld_mode == "empty_referral")
+    empty_answer_insufficient = bool(
+        empty_answer_candidate and not baseline_insufficient and not tld_evidence_evaluable
+    )
+    empty_answer_status = (
+        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if empty_answer_hit else (
+            DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE if empty_answer_insufficient else DnsRiskVerdictLatest.STATUS_NORMAL
+        )
+    )
+    empty_answer_summary = (
+        "需复核异常：顶级域空应答，TLD 跳无委派返回且主查询 ANSWER 为空"
+        if empty_answer_hit else (
+            "缺少 TLD 跳探测证据，无法判断是否为顶级域原因"
+            if empty_answer_insufficient else "未发现顶级域空应答异常"
+        )
+    )
+    empty_answer_evidence = {
+        "expected": sorted(primary_expected),
+        "observed": sorted(primary_observed),
+        "rcode": snapshot.rcode,
+        "tldLayer": tld_layer_evidence,
+    }
+    if empty_answer_insufficient:
+        empty_answer_evidence["insufficientReason"] = tld_layer_evidence.get("reason") or "insufficient_tld_evidence"
     _evaluate_risk(
         snapshot,
         allowed_risks,
         "empty_answer",
-        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if primary_expected and snapshot.rcode == "NOERROR" and not primary_observed else DnsRiskVerdictLatest.STATUS_NORMAL,
-        "需复核异常：基线要求存在记录，但本次为空，应结合业务变更复核" if primary_expected and snapshot.rcode == "NOERROR" and not primary_observed else "未发现需要复核的空应答异常",
-        {"expected": sorted(primary_expected), "observed": sorted(primary_observed), "rcode": snapshot.rcode},
+        empty_answer_status,
+        empty_answer_summary,
+        empty_answer_evidence,
     )
+    record_deletion_candidate = bool(record_deletion_hit)
+    record_deletion_tld_hit = bool(record_deletion_candidate and tld_mode == "nxdomain")
+    record_deletion_insufficient = bool(
+        record_deletion_candidate and not baseline_insufficient and not tld_evidence_evaluable
+    )
+    record_deletion_status = (
+        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if record_deletion_tld_hit else (
+            DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE if record_deletion_insufficient else DnsRiskVerdictLatest.STATUS_NORMAL
+        )
+    )
+    record_deletion_summary = (
+        "需复核异常：顶级域撤销，TLD 跳返回 NXDOMAIN 且基线 required 主记录整体缺失"
+        if record_deletion_tld_hit else (
+            "缺少 TLD 跳探测证据，无法判断是否为顶级域原因"
+            if record_deletion_insufficient else "未发现顶级域撤销异常"
+        )
+    )
+    record_deletion_evidence = {
+        "expected": sorted(primary_expected),
+        "observed": sorted(primary_observed),
+        "expectedFingerprints": [list(item) for item in sorted(expected_fingerprints)],
+        "observedFingerprints": [list(item) for item in sorted(observed_fingerprints)],
+        "rcode": snapshot.rcode,
+        "tldLayer": tld_layer_evidence,
+    }
+    if record_deletion_insufficient:
+        record_deletion_evidence["insufficientReason"] = tld_layer_evidence.get("reason") or "insufficient_tld_evidence"
     _evaluate_risk(
         snapshot,
         allowed_risks,
         "record_deletion",
-        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if record_deletion_hit else DnsRiskVerdictLatest.STATUS_NORMAL,
-        "需复核异常：结构性基线记录缺失，需结合基线完整性与变更记录复核" if record_deletion_hit else "未发现需要复核的记录缺失异常",
-        {
-            "expected": sorted(primary_expected),
-            "observed": sorted(primary_observed),
-            "expectedFingerprints": [list(item) for item in sorted(expected_fingerprints)],
-            "observedFingerprints": [list(item) for item in sorted(observed_fingerprints)],
-            "rcode": snapshot.rcode,
-        },
+        record_deletion_status,
+        record_deletion_summary,
+        record_deletion_evidence,
     )
     _evaluate_risk(
         snapshot,
