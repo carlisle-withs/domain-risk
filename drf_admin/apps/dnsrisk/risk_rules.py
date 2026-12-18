@@ -14,6 +14,7 @@ dnsrisk.services 仍然按原名再导出这里的全部符号，
 import json
 import statistics
 import sys
+from datetime import timedelta
 from collections import OrderedDict, defaultdict
 
 import tldextract
@@ -650,12 +651,45 @@ def _trace_hop_failure_kind(hop):
 
 
 def _build_root_layer_evidence(snapshot):
-    """从 Root 跳 trace 判断根服务层是否可用，以及是否可归因到根服务。
+    """优先使用独立根服务探测，其次回退到解析路径 trace 的 Root 跳。"""
+    flags = (snapshot.flags or {}) if snapshot else {}
+    root_probe = flags.get("rootServiceProbe") if isinstance(flags, dict) else None
+    if isinstance(root_probe, dict) and root_probe.get("available"):
+        outcomes = [item for item in (root_probe.get("outcomes") or []) if isinstance(item, dict)]
+        failures = [
+            {
+                "server": item.get("server") or "",
+                "failureKind": item.get("errorKind") or "",
+                "rcode": item.get("rcode") or "",
+                "errorKind": item.get("errorKind") or "",
+            }
+            for item in outcomes
+            if not item.get("success")
+        ]
+        success_servers = [item.get("server") or "" for item in outcomes if item.get("success")]
+        failure_mode = str(root_probe.get("failureMode") or "")
+        evaluable = bool(root_probe.get("evaluable"))
+        evidence = {
+            "available": True,
+            "evaluable": evaluable,
+            "source": "rootServiceProbe",
+            "reason": str(root_probe.get("reason") or ("insufficient_root_servers" if not evaluable else "")),
+            "rootHopCount": len(outcomes),
+            "rootServerCount": int(root_probe.get("serverCount") or len({item.get("server") for item in outcomes if item.get("server")})),
+            "rootSuccessCount": int(root_probe.get("successCount") or len(success_servers)),
+            "rootFailureCount": int(root_probe.get("failureCount") or len(failures)),
+            "allRootServersFailed": bool(root_probe.get("allFailed")),
+            "failureMode": failure_mode,
+            "successServers": success_servers,
+            "failures": failures,
+        }
+        if not evaluable:
+            return evidence, False, False
+        if not evidence["allRootServersFailed"] or evidence["rootSuccessCount"] > 0:
+            return evidence, False, False
+        return evidence, failure_mode == "timeout", failure_mode == "service_error"
 
-    只有多个不同根服务器都失败且失败形态一致时，才认为根服务层有充分证据；
-    根跳有任一成功，或主查询成功但 trace 根跳失败，都不归因到根服务层。
-    """
-    trace = (snapshot.flags or {}).get("resolutionTrace") if snapshot else None
+    trace = flags.get("resolutionTrace") if isinstance(flags, dict) else None
     evidence = {
         "available": False,
         "evaluable": False,
@@ -668,6 +702,7 @@ def _build_root_layer_evidence(snapshot):
         "failureMode": "",
         "successServers": [],
         "failures": [],
+        "source": "resolutionTrace",
     }
     if not isinstance(trace, dict):
         return evidence, False, False
@@ -836,6 +871,107 @@ def _build_tld_layer_evidence(snapshot):
     evidence["reason"] = ""
     return evidence
 
+
+
+def _result_confirmation_state(snapshot, mode):
+    """多解析器复核 TLD 层结果：agree / conflict / unknown。"""
+    data = ((snapshot.flags or {}) if snapshot else {}).get("resultConfirmation")
+    evidence = {"available": False, "mode": mode, "state": "unknown", "outcomes": []}
+    if not isinstance(data, dict) or not data.get("attempted"):
+        return evidence
+    outcomes = [item for item in (data.get("outcomes") or []) if isinstance(item, dict)]
+    if not outcomes:
+        return evidence
+    evidence["available"] = True
+    evidence["outcomes"] = outcomes
+    states = []
+    for item in outcomes:
+        rcode = str(item.get("rcode") or "").upper()
+        success = bool(item.get("success"))
+        answer_count = int(item.get("answer_count") or 0)
+        if mode == "nxdomain":
+            if rcode == "NXDOMAIN":
+                states.append("agree")
+            elif success or (rcode == "NOERROR" and answer_count > 0) or (rcode == "NOERROR" and answer_count == 0):
+                states.append("conflict")
+            else:
+                states.append("unknown")
+        elif mode == "empty_referral":
+            if rcode == "NOERROR" and answer_count == 0 and not success:
+                states.append("agree")
+            elif success or answer_count > 0 or rcode == "NXDOMAIN":
+                states.append("conflict")
+            else:
+                states.append("unknown")
+        elif mode == "refused":
+            if rcode == "REFUSED":
+                states.append("agree")
+            elif success or answer_count > 0 or rcode in {"NXDOMAIN", "NOERROR"}:
+                states.append("conflict")
+            else:
+                states.append("unknown")
+    if "conflict" in states:
+        evidence["state"] = "conflict"
+    elif "agree" in states:
+        evidence["state"] = "agree"
+    return evidence
+
+
+def _historical_ns_variation(host, snapshot, zone_domain):
+    """读取近 30 天同一主机的正常扫描结果，作为允许的 NS/Glue 历史变化。"""
+    evidence = {"available": False, "snapshotCount": 0, "nsNames": [], "glueIps": [], "nodes": []}
+    try:
+        queryset = (
+            DnsBatchScanResult.objects.filter(
+                host=host,
+                status=DnsBatchScanResult.STATUS_NORMAL,
+                snapshot__isnull=False,
+                create_time__gte=timezone.now() - timedelta(days=30),
+            )
+            .exclude(snapshot_id=getattr(snapshot, "id", None))
+            .select_related("snapshot")
+            .order_by("-create_time")[:5]
+        )
+        rows = list(queryset)
+        if not rows:
+            return evidence
+        ns_names = set()
+        glue_ips = set()
+        nodes = set()
+        for row in rows:
+            current_snapshot = row.snapshot
+            if not current_snapshot:
+                continue
+            if current_snapshot.node_code:
+                nodes.add(current_snapshot.node_code)
+            elif current_snapshot.region_code:
+                nodes.add(current_snapshot.region_code)
+            records = list(current_snapshot.records.all())
+            names = {
+                normalize_name(value)
+                for value in values_from_records(records, rrtype="NS", rrname=zone_domain)
+                if normalize_name(value)
+            }
+            ns_names |= names
+            for record in records:
+                if record.rrtype.upper() not in {"A", "AAAA"}:
+                    continue
+                if normalize_name(record.rrname) in names:
+                    current = str(record.rrvalue or "").strip()
+                    if current:
+                        glue_ips.add(current)
+        evidence.update(
+            {
+                "available": bool(ns_names or glue_ips),
+                "snapshotCount": len(rows),
+                "nsNames": sorted(ns_names),
+                "glueIps": sorted(glue_ips),
+                "nodes": sorted(nodes),
+            }
+        )
+    except Exception:
+        return evidence
+    return evidence
 
 
 def _build_ns_layer_evidence(
@@ -1354,6 +1490,32 @@ def create_or_update_verdict(host, snapshot, risk_type, status, summary_message,
 def _evaluate_risk(snapshot, allowed_risks, risk_type, status, summary_message, evidence):
     if allowed_risks is not None and risk_type not in allowed_risks:
         return
+    if isinstance(evidence, dict):
+        evidence = dict(evidence)
+        flags = snapshot.flags or {}
+        dnssec = flags.get("dnssecValidation") if isinstance(flags, dict) else None
+        if isinstance(dnssec, dict) and dnssec:
+            evidence.setdefault("dnssecValidation", dnssec)
+        sources = []
+        root_layer = evidence.get("rootLayer")
+        if isinstance(root_layer, dict) and root_layer.get("available"):
+            sources.append("root_service_probe" if root_layer.get("source") == "rootServiceProbe" else "root_trace")
+        tld_layer = evidence.get("tldLayer")
+        if isinstance(tld_layer, dict) and tld_layer.get("available"):
+            sources.append("tld_trace")
+        ns_layer = evidence.get("nsLayer")
+        if isinstance(ns_layer, dict) and ns_layer.get("available"):
+            sources.append("ns_trace")
+        if isinstance(evidence.get("failureConfirmation"), dict):
+            sources.append("failure_confirmation")
+        if isinstance(evidence.get("resolverConfirmation"), dict) and evidence["resolverConfirmation"].get("available"):
+            sources.append("resolver_confirmation")
+        if isinstance(evidence.get("historicalVariation"), dict) and evidence["historicalVariation"].get("available"):
+            sources.append("historical_variation")
+        if evidence.get("dnssecValidation"):
+            sources.append("dnssec")
+        if sources:
+            evidence["supportingSources"] = sorted(set(sources))
     create_or_update_verdict(snapshot.host, snapshot, risk_type, status, summary_message, evidence)
 
 
@@ -1532,7 +1694,7 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
     tld_delegation_glue = set(ns_layer_evidence["tldDelegationGlueIps"])
     authority_answer_ips = set(ns_layer_evidence["authorityAnswerIps"])
 
-    snapshot_ns_candidate = bool(
+    preliminary_snapshot_ns_candidate = bool(
         expected_ns_names
         and observed_ns_names
         and _ns_sets_materially_differ(
@@ -1541,7 +1703,7 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
             zone_domain,
         )
     )
-    trace_ns_diff = any(
+    preliminary_trace_ns_diff = any(
         _ns_sets_materially_differ(
             sorted(_normalize_dns_value_set(expected_ns_names)),
             sorted(_normalize_dns_value_set(ns_set)),
@@ -1549,6 +1711,52 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         )
         for ns_set in trace_ns_sets
     ) if expected_ns_names else False
+    authoritative_observed_ips = tld_delegation_glue or trace_terminal_ips
+    preliminary_zone_ip_hit = bool(
+        expected_ns_ips
+        and authoritative_observed_ips
+        and _material_ns_ip_mismatch(expected_ns_ips, authoritative_observed_ips)
+    )
+    snapshot_zone_ip_candidate = bool(_material_ns_ip_mismatch(baseline_ns_glue, observed_ns_glue))
+    ns_host_candidate = bool(
+        _is_ns_host(host)
+        and primary_expected
+        and primary_observed
+        and _material_ns_ip_mismatch(primary_expected, primary_observed)
+    )
+    needs_history = bool(
+        preliminary_snapshot_ns_candidate
+        or preliminary_trace_ns_diff
+        or preliminary_zone_ip_hit
+        or snapshot_zone_ip_candidate
+        or ns_host_candidate
+    )
+    historical_variation = (
+        _historical_ns_variation(host, snapshot, zone_domain)
+        if needs_history else {"available": False, "snapshotCount": 0, "nsNames": [], "glueIps": [], "nodes": []}
+    )
+    historical_ns_names = set(historical_variation.get("nsNames") or [])
+    historical_glue_ips = set(historical_variation.get("glueIps") or [])
+    comparison_ns_names = expected_ns_names | historical_ns_names
+    comparison_ns_ips = expected_ns_ips | historical_glue_ips
+
+    snapshot_ns_candidate = bool(
+        comparison_ns_names
+        and observed_ns_names
+        and _ns_sets_materially_differ(
+            sorted(_normalize_dns_value_set(comparison_ns_names)),
+            sorted(_normalize_dns_value_set(observed_ns_names)),
+            zone_domain,
+        )
+    )
+    trace_ns_diff = any(
+        _ns_sets_materially_differ(
+            sorted(_normalize_dns_value_set(comparison_ns_names)),
+            sorted(_normalize_dns_value_set(ns_set)),
+            zone_domain,
+        )
+        for ns_set in trace_ns_sets
+    ) if comparison_ns_names else False
     ns_name_hijack_hit = bool(trace_ns_diff)
     ns_name_hijack_insufficient = bool(
         not ns_name_hijack_hit
@@ -1569,33 +1777,24 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         )
     )
     ns_name_evidence = {
-        "baselineNs": sorted(expected_ns_names),
+        "baselineNs": sorted(comparison_ns_names),
         "observedNs": sorted(observed_ns_names),
         "nsLayer": ns_layer_evidence,
+        "historicalVariation": historical_variation,
     }
     if ns_name_hijack_insufficient:
         ns_name_evidence["insufficientReason"] = ns_layer_evidence.get("reason") or "missing_ns_trace"
 
-    snapshot_zone_ip_candidate = bool(
-        _material_ns_ip_mismatch(baseline_ns_glue, observed_ns_glue)
-    )
-    authoritative_observed_ips = tld_delegation_glue or trace_terminal_ips
     zone_ip_hit = bool(
-        expected_ns_ips
+        comparison_ns_ips
         and authoritative_observed_ips
-        and _material_ns_ip_mismatch(expected_ns_ips, authoritative_observed_ips)
+        and _material_ns_ip_mismatch(comparison_ns_ips, authoritative_observed_ips)
     )
     zone_ip_insufficient = bool(
         not zone_ip_hit
         and snapshot_zone_ip_candidate
         and not baseline_insufficient
         and not authoritative_observed_ips
-    )
-    ns_host_candidate = bool(
-        _is_ns_host(host)
-        and primary_expected
-        and primary_observed
-        and _material_ns_ip_mismatch(primary_expected, primary_observed)
     )
     ns_host_hit = False
     ns_host_insufficient = False
@@ -1623,11 +1822,12 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         )
     )
     ns_ip_evidence = {
-        "baselineGlueIps": sorted(expected_ns_ips),
+        "baselineGlueIps": sorted(comparison_ns_ips),
         "observedGlueIps": sorted(observed_ns_glue),
         "expected": sorted(primary_expected),
         "observed": sorted(primary_observed),
         "nsLayer": ns_layer_evidence,
+        "historicalVariation": historical_variation,
     }
     if ns_ip_hijack_insufficient:
         ns_ip_evidence["insufficientReason"] = (
@@ -1658,7 +1858,12 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
     primary_root_failure_confirmed = bool(
         primary_expected and primary_query_failed and failure_confirmation_confirmed
     )
-    unreach_hit = bool(primary_root_failure_confirmed and root_unreachable)
+    root_probe_source = root_layer_evidence.get("source") == "rootServiceProbe"
+    unreach_hit = bool(
+        primary_expected
+        and root_unreachable
+        and (root_probe_source or primary_root_failure_confirmed)
+    )
     unreach_recovered = bool(
         primary_expected
         and primary_query_failed
@@ -1678,7 +1883,7 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         )
     )
     unreach_summary = (
-        "根服务网络不可达：根跳多服务器探测失败且已确认，目标查询同时失败"
+        "根服务网络不可达：根跳多服务器探测失败"
         if unreach_hit else (
             "初次查询失败，复核重试已恢复，不判根服务不可达"
             if unreach_recovered else (
@@ -1722,7 +1927,14 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
                 service_failure_matches_baseline = bool(failed_types & expected_primary_types)
             else:
                 service_failure_matches_baseline = bool(failed_types)
-    no_service_hit = bool(primary_root_failure_confirmed and root_no_service and service_failure_matches_baseline)
+    no_service_hit = bool(
+        primary_expected
+        and root_no_service
+        and (
+            root_probe_source
+            or (primary_root_failure_confirmed and service_failure_matches_baseline)
+        )
+    )
     no_service_recovered = bool(
         primary_expected
         and snapshot.error_kind in service_failure_kinds
@@ -1741,7 +1953,7 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         )
     )
     no_service_summary = (
-        "根服务不可用：根跳多服务器返回 SERVFAIL/连接被拒且已确认，目标查询同时失败"
+        "根服务不可用：根跳多服务器返回 SERVFAIL/连接被拒"
         if no_service_hit else (
             "初次 SERVFAIL/连接失败，复核重试已恢复，不判根服务不可用"
             if no_service_recovered else (
@@ -1770,10 +1982,14 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         no_service_evidence,
     )
     refused_candidate = bool(snapshot.rcode == "REFUSED")
-    refused_hit = bool(refused_candidate and failure_confirmation_confirmed and tld_mode == "refused")
+    refused_confirmation = _result_confirmation_state(snapshot, "refused")
+    refused_base_hit = bool(refused_candidate and failure_confirmation_confirmed and tld_mode == "refused")
+    refused_conflict = bool(refused_base_hit and refused_confirmation.get("state") == "conflict")
+    refused_hit = bool(refused_base_hit and not refused_conflict)
     refused_recovered = bool(refused_candidate and not failure_confirmation_confirmed)
     refused_insufficient = bool(
-        refused_candidate and failure_confirmation_confirmed and not tld_evidence_evaluable
+        (refused_candidate and failure_confirmation_confirmed and not tld_evidence_evaluable)
+        or refused_conflict
     )
     refused_status = (
         DnsRiskVerdictLatest.STATUS_SUSPICIOUS if refused_hit else (
@@ -1783,10 +1999,13 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
     refused_summary = (
         "需复核并已确认：顶级域服务器拒绝服务，TLD 跳返回 REFUSED 且主查询确认失败"
         if refused_hit else (
-            "初次返回 REFUSED，复核重试已恢复，不判拒绝异常"
-            if refused_recovered else (
-                "缺少 TLD 跳探测证据，无法判断是否为顶级域原因"
-                if refused_insufficient else "未发现顶级域拒绝查询异常"
+            "多解析器对 REFUSED 结果不一致，暂无法确认顶级域拒绝服务"
+            if refused_conflict else (
+                "初次返回 REFUSED，复核重试已恢复，不判拒绝异常"
+                if refused_recovered else (
+                    "缺少 TLD 跳探测证据，无法判断是否为顶级域原因"
+                    if refused_insufficient else "未发现顶级域拒绝查询异常"
+                )
             )
         )
     )
@@ -1794,9 +2013,14 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         "rcode": snapshot.rcode,
         "failureConfirmation": failure_confirmation,
         "tldLayer": tld_layer_evidence,
+        "resolverConfirmation": refused_confirmation,
     }
     if refused_insufficient:
-        refused_evidence["insufficientReason"] = tld_layer_evidence.get("reason") or "insufficient_tld_evidence"
+        refused_evidence["insufficientReason"] = (
+            "resolver_view_conflict"
+            if refused_conflict
+            else (tld_layer_evidence.get("reason") or "insufficient_tld_evidence")
+        )
     _evaluate_risk(
         snapshot,
         allowed_risks,
@@ -1806,9 +2030,13 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         refused_evidence,
     )
     empty_answer_candidate = bool(primary_expected and snapshot.rcode == "NOERROR" and not primary_observed)
-    empty_answer_hit = bool(empty_answer_candidate and tld_mode == "empty_referral")
+    empty_answer_confirmation = _result_confirmation_state(snapshot, "empty_referral")
+    empty_answer_base_hit = bool(empty_answer_candidate and tld_mode == "empty_referral")
+    empty_answer_conflict = bool(empty_answer_base_hit and empty_answer_confirmation.get("state") == "conflict")
+    empty_answer_hit = bool(empty_answer_base_hit and not empty_answer_conflict)
     empty_answer_insufficient = bool(
-        empty_answer_candidate and not baseline_insufficient and not tld_evidence_evaluable
+        (empty_answer_candidate and not baseline_insufficient and not tld_evidence_evaluable)
+        or (empty_answer_conflict and not baseline_insufficient)
     )
     empty_answer_status = (
         DnsRiskVerdictLatest.STATUS_SUSPICIOUS if empty_answer_hit else (
@@ -1818,8 +2046,11 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
     empty_answer_summary = (
         "需复核异常：顶级域空应答，TLD 跳无委派返回且主查询 ANSWER 为空"
         if empty_answer_hit else (
-            "缺少 TLD 跳探测证据，无法判断是否为顶级域原因"
-            if empty_answer_insufficient else "未发现顶级域空应答异常"
+            "多解析器对空应答结果不一致，暂无法确认顶级域空应答"
+            if empty_answer_conflict else (
+                "缺少 TLD 跳探测证据，无法判断是否为顶级域原因"
+                if empty_answer_insufficient else "未发现顶级域空应答异常"
+            )
         )
     )
     empty_answer_evidence = {
@@ -1827,9 +2058,14 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         "observed": sorted(primary_observed),
         "rcode": snapshot.rcode,
         "tldLayer": tld_layer_evidence,
+        "resolverConfirmation": empty_answer_confirmation,
     }
     if empty_answer_insufficient:
-        empty_answer_evidence["insufficientReason"] = tld_layer_evidence.get("reason") or "insufficient_tld_evidence"
+        empty_answer_evidence["insufficientReason"] = (
+            "resolver_view_conflict"
+            if empty_answer_conflict
+            else (tld_layer_evidence.get("reason") or "insufficient_tld_evidence")
+        )
     _evaluate_risk(
         snapshot,
         allowed_risks,
@@ -1839,9 +2075,15 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         empty_answer_evidence,
     )
     record_deletion_candidate = bool(record_deletion_hit)
-    record_deletion_tld_hit = bool(record_deletion_candidate and tld_mode == "nxdomain")
+    record_deletion_confirmation = _result_confirmation_state(snapshot, "nxdomain")
+    record_deletion_base_hit = bool(record_deletion_candidate and tld_mode == "nxdomain")
+    record_deletion_conflict = bool(
+        record_deletion_base_hit and record_deletion_confirmation.get("state") == "conflict"
+    )
+    record_deletion_tld_hit = bool(record_deletion_base_hit and not record_deletion_conflict)
     record_deletion_insufficient = bool(
-        record_deletion_candidate and not baseline_insufficient and not tld_evidence_evaluable
+        (record_deletion_candidate and not baseline_insufficient and not tld_evidence_evaluable)
+        or (record_deletion_conflict and not baseline_insufficient)
     )
     record_deletion_status = (
         DnsRiskVerdictLatest.STATUS_SUSPICIOUS if record_deletion_tld_hit else (
@@ -1851,8 +2093,11 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
     record_deletion_summary = (
         "需复核异常：顶级域撤销，TLD 跳返回 NXDOMAIN 且基线 required 主记录整体缺失"
         if record_deletion_tld_hit else (
-            "缺少 TLD 跳探测证据，无法判断是否为顶级域原因"
-            if record_deletion_insufficient else "未发现顶级域撤销异常"
+            "多解析器对 NXDOMAIN 结果不一致，暂无法确认顶级域撤销"
+            if record_deletion_conflict else (
+                "缺少 TLD 跳探测证据，无法判断是否为顶级域原因"
+                if record_deletion_insufficient else "未发现顶级域撤销异常"
+            )
         )
     )
     record_deletion_evidence = {
@@ -1862,9 +2107,14 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         "observedFingerprints": [list(item) for item in sorted(observed_fingerprints)],
         "rcode": snapshot.rcode,
         "tldLayer": tld_layer_evidence,
+        "resolverConfirmation": record_deletion_confirmation,
     }
     if record_deletion_insufficient:
-        record_deletion_evidence["insufficientReason"] = tld_layer_evidence.get("reason") or "insufficient_tld_evidence"
+        record_deletion_evidence["insufficientReason"] = (
+            "resolver_view_conflict"
+            if record_deletion_conflict
+            else (tld_layer_evidence.get("reason") or "insufficient_tld_evidence")
+        )
     _evaluate_risk(
         snapshot,
         allowed_risks,

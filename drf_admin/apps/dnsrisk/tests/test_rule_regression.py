@@ -475,6 +475,143 @@ class RuleRegressionTests(TestCase):
         self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE)
         self.assertEqual(verdict.evidence["insufficientReason"], "insufficient_root_servers")
 
+    def test_root_service_probe_detects_root_failure_even_if_primary_succeeds(self):
+        host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
+        flags = {
+            "rootServiceProbe": {
+                "available": True,
+                "evaluable": True,
+                "serverCount": 2,
+                "successCount": 0,
+                "failureCount": 2,
+                "allFailed": True,
+                "failureMode": "timeout",
+                "outcomes": [
+                    {"server": "198.41.0.4", "success": False, "rcode": "TIMEOUT", "errorKind": "timeout"},
+                    {"server": "199.9.14.201", "success": False, "rcode": "TIMEOUT", "errorKind": "timeout"},
+                ],
+            }
+        }
+        snapshot = self._make_observation(
+            host,
+            records=[self._record(1, host.fqdn, "A", host.fqdn, "A", "1.2.3.4")],
+            flags=flags,
+        )
+        suspicious = self._suspicious_types(snapshot, ["unreach"])
+        self.assertEqual(suspicious, {"unreach"})
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="unreach")
+        self.assertEqual(verdict.evidence["rootLayer"]["source"], "rootServiceProbe")
+        self.assertIn("root_service_probe", verdict.evidence["supportingSources"])
+
+    def test_root_service_probe_success_prevents_root_attribution(self):
+        host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
+        flags = {
+            "rootServiceProbe": {
+                "available": True,
+                "evaluable": True,
+                "serverCount": 2,
+                "successCount": 1,
+                "failureCount": 1,
+                "allFailed": False,
+                "failureMode": "",
+                "outcomes": [
+                    {"server": "198.41.0.4", "success": True, "rcode": "NOERROR", "errorKind": ""},
+                    {"server": "199.9.14.201", "success": False, "rcode": "TIMEOUT", "errorKind": "timeout"},
+                ],
+            }
+        }
+        snapshot = self._make_observation(
+            host,
+            records=[self._record(1, host.fqdn, "A", host.fqdn, "A", "1.2.3.4")],
+            flags=flags,
+        )
+        self.assertEqual(self._suspicious_types(snapshot, ["unreach"]), set())
+
+    def test_tld_risk_conflict_across_resolvers_is_insufficient_evidence(self):
+        host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
+        flags = {
+            "resolutionTrace": self._tld_trace("nxdomain"),
+            "resultConfirmation": {
+                "attempted": True,
+                "outcomes": [
+                    {"resolver": "8.8.8.8", "success": True, "rcode": "NOERROR", "answer_count": 1},
+                ],
+            },
+        }
+        snapshot = self._make_observation(host, records=[], rcode="NXDOMAIN", flags=flags)
+        self.assertEqual(self._suspicious_types(snapshot, ["record_deletion"]), set())
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="record_deletion")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE)
+        self.assertEqual(verdict.evidence["insufficientReason"], "resolver_view_conflict")
+        self.assertEqual(verdict.evidence["resolverConfirmation"]["state"], "conflict")
+
+    def test_historical_normal_variation_tolerates_ns_and_glue_rotation(self):
+        from dnsrisk.models import DnsBatchScanJob, DnsBatchScanResult, DnsObservationRecord, DnsObservationSnapshot
+
+        host = self._make_host([
+            ("regression.example.com", "NS", "ns1.regression.example.com."),
+            ("ns1.regression.example.com", "A", "1.1.1.1"),
+        ])
+        prior_snapshot = DnsObservationSnapshot.objects.create(
+            host=host,
+            fqdn="regression.example.com",
+            zone_domain="regression.example.com",
+            status="success",
+            rcode="NOERROR",
+        )
+        for rrtype, rrname, rrvalue, section in (
+            ("NS", "regression.example.com", "ns2.regression.example.com.", "authority"),
+            ("A", "ns2.regression.example.com", "2.2.2.2", "additional"),
+        ):
+            DnsObservationRecord.objects.create(
+                snapshot=prior_snapshot,
+                step_index=1,
+                repeat_index=1,
+                query_name=rrname,
+                query_type=rrtype,
+                section=section,
+                rrname=rrname,
+                rrtype=rrtype,
+                rrvalue=rrvalue,
+                ttl=300,
+            )
+        job = DnsBatchScanJob.objects.create(environment="prod", status="completed")
+        DnsBatchScanResult.objects.create(job=job, domain=host.domain, host=host, snapshot=prior_snapshot, status="normal")
+        flags = {
+            "resolutionTrace": {
+                "status": "complete",
+                "terminalNs": ["ns2.regression.example.com"],
+                "terminalIps": ["2.2.2.2"],
+                "hops": [],
+                "errors": [],
+                "rawSummary": "historical normal variation",
+            }
+        }
+        snapshot = self._make_observation(
+            host,
+            records=[
+                self._record(1, host.domain.domain, "NS", host.domain.domain, "NS", "ns2.regression.example.com."),
+                self._record(2, "ns2.regression.example.com", "A", "ns2.regression.example.com", "A", "2.2.2.2", section="additional"),
+            ],
+            flags=flags,
+        )
+        suspicious = self._suspicious_types(snapshot, ["ns_name_hijack", "ns_ip_hijack"])
+        self.assertEqual(suspicious, set())
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="ns_name_hijack")
+        self.assertTrue(verdict.evidence["historicalVariation"]["available"])
+
+    def test_common_evidence_includes_dnssec_and_supporting_sources(self):
+        host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
+        flags = {
+            "resolutionTrace": self._root_timeout_trace(),
+            "dnssecValidation": {"status": "invalid", "reasons": ["ds_dnskey_mismatch"]},
+        }
+        snapshot = self._make_observation(host, records=[], rcode="TIMEOUT", error_kind="timeout", flags=flags)
+        self.assertEqual(self._suspicious_types(snapshot, ["unreach"]), {"unreach"})
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="unreach")
+        self.assertEqual(verdict.evidence["dnssecValidation"]["status"], "invalid")
+        self.assertIn("dnssec", verdict.evidence["supportingSources"])
+
     def test_missing_baseline_reports_insufficient_baseline_not_normal(self):
         host = self._make_host([])
         snapshot = self._make_observation(

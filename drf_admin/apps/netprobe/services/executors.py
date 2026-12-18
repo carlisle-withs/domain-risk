@@ -721,6 +721,85 @@ def trace_resolution_path(query_name, record_type="A", timeout=3, root_servers=N
     return trace
 
 
+def collect_root_service_probe(query_name=".", timeout=3, root_servers=None, transport="udp", max_servers=5):
+    """独立探测多个根服务器对根区 . NS 的响应，避免只依赖目标域名链路或递归缓存。"""
+    roots = normalize_trace_root_servers(root_servers) or _trace_root_servers(query_name or ".")
+    roots = roots[:max_servers]
+    outcomes = []
+    for server in roots:
+        try:
+            step = run_single_dns_query(
+                query_name=".",
+                record_type="NS",
+                resolver_ip=server,
+                timeout=timeout,
+                transport=transport if str(transport or "").lower() in {"udp", "tcp"} else "udp",
+                server_mode="resolver",
+                edns=True,
+                dnssec=False,
+                recursion_desired=False,
+            )
+        except Exception as exc:
+            step = {
+                "rcode": "DNSERROR",
+                "latency_ms": None,
+                "answer": [],
+                "error_kind": "dns_error",
+                "error_message": str(exc),
+                "success": False,
+            }
+        rcode = str(step.get("rcode") or "").upper()
+        error_kind = str(step.get("error_kind") or "").strip().lower()
+        answer = step.get("answer") or []
+        success = bool(rcode == "NOERROR" and answer)
+        outcomes.append(
+            {
+                "server": server,
+                "success": success,
+                "rcode": rcode,
+                "errorKind": error_kind,
+                "latencyMs": step.get("latency_ms"),
+                "answerCount": len(answer),
+                "errorMessage": str(step.get("error_message") or "")[:200],
+            }
+        )
+    successes = [item for item in outcomes if item["success"]]
+    failures = [item for item in outcomes if not item["success"]]
+    failure_kinds = set()
+    for item in failures:
+        kind = item.get("errorKind") or ""
+        rcode = str(item.get("rcode") or "").upper()
+        if kind in {"timeout", "timeouterror"} or rcode == "TIMEOUT":
+            failure_kinds.add("timeout")
+        elif kind in {"servfail", "connection_refused", "refused"} or rcode in {"SERVFAIL", "REFUSED"}:
+            failure_kinds.add("service_error")
+        else:
+            failure_kinds.add("other")
+    if successes:
+        failure_mode = ""
+    elif failure_kinds == {"timeout"}:
+        failure_mode = "timeout"
+    elif failure_kinds and failure_kinds.issubset({"service_error"}):
+        failure_mode = "service_error"
+    else:
+        failure_mode = "unknown"
+    distinct_servers = {item["server"] for item in outcomes if item.get("server")}
+    evaluable = bool(outcomes) and (bool(successes) or len(distinct_servers) >= 2)
+    return {
+        "available": True,
+        "evaluable": evaluable,
+        "source": "rootServiceProbe",
+        "reason": "" if evaluable else "insufficient_root_servers",
+        "serverCount": len(distinct_servers),
+        "successCount": len(successes),
+        "failureCount": len(failures),
+        "allFailed": bool(outcomes) and not successes,
+        "failureMode": failure_mode,
+        "outcomes": outcomes,
+        "rawSummary": "root service probe: success=%s failure=%s mode=%s" % (len(successes), len(failures), failure_mode or "reachable"),
+    }
+
+
 def execute_http_probe(target, options, region=None, node=None):
     method = str(options.get("method", "GET")).upper()
     timeout = float(options.get("timeout", 10))
@@ -873,6 +952,7 @@ def execute_dns_probe(target, options, region=None, node=None):
     axfr_record_count = 0
     axfr_zone_hash = ""
     resolution_trace = None
+    root_service_probe = None
     delegation_baseline_payload = None
     dnssec_validation = None
     authority_method_evidence = []
@@ -981,6 +1061,14 @@ def execute_dns_probe(target, options, region=None, node=None):
         )
         if resolution_trace.get("rawSummary"):
             raw_output_parts.append(";; RESOLUTION TRACE\n%s" % resolution_trace["rawSummary"])
+        root_service_probe = collect_root_service_probe(
+            host_target,
+            timeout=cleaned["timeout"],
+            root_servers=cleaned.get("trace_root_servers") or None,
+            transport=cleaned.get("trace_transport") or "udp",
+        )
+        if root_service_probe.get("rawSummary"):
+            raw_output_parts.append(";; ROOT SERVICE PROBE\n%s" % root_service_probe["rawSummary"])
         if cleaned.get("capture_delegation_baseline"):
             delegation_ns = set()
             delegation_glue = set()
@@ -1157,11 +1245,58 @@ def execute_dns_probe(target, options, region=None, node=None):
                 "allFailed": all(not item.get("success") for item in confirmation_outcomes),
                 "outcomes": confirmation_outcomes,
             }
+    result_confirmation_payload = None
+    if primary_rcode in {"NXDOMAIN", "REFUSED"} or (primary_rcode == "NOERROR" and not primary["answer"]):
+        alt_candidates = []
+        for item in cleaned.get("confirmation_resolvers") or []:
+            candidate = str(item or "").strip()
+            if candidate and candidate != resolver_ip and candidate not in alt_candidates:
+                alt_candidates.append(candidate)
+        result_outcomes = []
+        for server in alt_candidates[:2]:
+            try:
+                confirm_result = run_single_dns_query(
+                    query_name=host_target,
+                    record_type=cleaned["record_type"] if cleaned["record_type"] != "AXFR" else "A",
+                    resolver_ip=server,
+                    timeout=cleaned["timeout"],
+                    transport=cleaned["transport"],
+                    server_mode=cleaned["server_mode"],
+                    edns=cleaned["edns"],
+                    dnssec=cleaned["dnssec"],
+                )
+            except Exception as exc:
+                confirm_result = {
+                    "success": False,
+                    "rcode": "DNSERROR",
+                    "answer": [],
+                    "error_kind": "dns_error",
+                    "error_message": str(exc),
+                }
+            result_outcomes.append(
+                {
+                    "resolver": server,
+                    "success": bool(confirm_result.get("success")),
+                    "rcode": str(confirm_result.get("rcode") or ""),
+                    "answer_count": len(confirm_result.get("answer") or []),
+                    "error_kind": str(confirm_result.get("error_kind") or ""),
+                    "error_message": str(confirm_result.get("error_message") or "")[:200],
+                }
+            )
+        if result_outcomes:
+            result_confirmation_payload = {
+                "attempted": True,
+                "outcomes": result_outcomes,
+            }
     flags = dict(primary.get("flags") or {})
     if step_outcomes:
         flags["stepOutcomes"] = step_outcomes
     if resolution_trace:
         flags["resolutionTrace"] = resolution_trace
+    if root_service_probe:
+        flags["rootServiceProbe"] = root_service_probe
+    if result_confirmation_payload:
+        flags["resultConfirmation"] = result_confirmation_payload
     if delegation_baseline_payload:
         flags["delegationBaseline"] = delegation_baseline_payload
     if dnssec_validation:

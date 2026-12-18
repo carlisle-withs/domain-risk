@@ -23,6 +23,7 @@
 - 每个被监控主机有已审批基线（记录正常情况下应该有哪些主记录、NS、Glue 等）；
 - 判定时对比“基线”和“本次探测结果”，并结合解析路径 trace 归因到具体层级；
 - 超时/SERVFAIL/连接被拒/REFUSED 首次出现时不立即告警，探针会用解析器池中另一台解析器及本解析器各重试一次；任意一次成功则不告警，全部失败才确认异常；
+- 多视角/变化容忍：根服务优先使用独立 Root 探测；TLD 删除/空应答/拒绝用多解析器复核；NS/Glue 变化允许近 30 天正常扫描中出现过的历史变化值；
 - 输出状态：`normal`、`suspicious`、`insufficient_baseline`、`insufficient_evidence`、`error`；高置信风险为 `unreach`、`no_service`、`refused`，其余 4 类为 `review_required`。
 
 ### 1. 根服务孤立/致盲风险（孤立/致盲）
@@ -31,16 +32,14 @@
 
 - `unreach` 根服务器网络不可达：
   1. 基线里该主机要求有主记录；
-  2. 目标主查询失败，且失败确认重试全部失败；
-  3. trace 的 Root 跳探测至少 2 台不同根服务器，全部失败；
-  4. Root 跳失败形态全部为超时。
+  2. **优先**使用独立 Root 服务探测：对至少 2 台不同根服务器查询根区 ` . NS `，全部超时失败，则直接判根服务不可达（即使递归缓存让目标主查询成功也能检出）；
+  3. 未采集独立 Root 探测时回退到 trace 的 Root 跳：要求目标主查询失败且失败确认重试全部失败，同时至少 2 台不同根服务器全部超时失败。
 - `no_service` 根服务器服务不可用：
   1. 基线里该主机要求有主记录；
-  2. 目标主查询错误为 SERVFAIL 或连接被拒绝，且若记录了 stepOutcomes，失败类型要与基线要求的记录类型有交集；
-  3. 失败确认重试全部失败；
-  4. Root 跳至少 2 台不同根服务器全部失败，且失败形态全部是 SERVFAIL/连接被拒绝（根服务器 REFUSED 也按服务异常处理）。
+  2. **优先**使用独立 Root 服务探测：至少 2 台不同根服务器全部返回 SERVFAIL/连接被拒绝（根服务器 REFUSED 按服务异常处理）；
+  3. 回退到 trace 的 Root 跳时：目标主查询错误为 SERVFAIL/连接被拒绝，若记录了 stepOutcomes，失败类型要与基线要求的记录类型有交集，且失败确认重试全部失败。
 
-不归因根服务的情况：Root 跳有任一成功；主查询成功但 trace 失败；缺少 Root 跳证据或失败根服务器不足 2 台（此时若主查询失败，返回 `insufficient_evidence`）；基线缺失/过期返回 `insufficient_baseline`。
+不归因根服务的情况：根服务探测或 Root 跳有任一成功；缺少根跳证据或失败根服务器不足 2 台（此时若主查询失败，返回 `insufficient_evidence`）；基线缺失/过期返回 `insufficient_baseline`。
 
 ### 2. 顶级域消失风险（消失）
 
@@ -49,17 +48,20 @@
 - `record_deletion` 顶级域服务器删除重保域名：
   1. 基线存在 `required` 主记录指纹；
   2. 目标主查询返回 NXDOMAIN；
-  3. TLD 跳对至少 2 台不同 TLD 服务器探测，全部返回 NXDOMAIN。
+  3. TLD 跳对至少 2 台不同 TLD 服务器探测，全部返回 NXDOMAIN；
+  4. 若采集了多解析器复核结果，其他解析器不得给出正常应答（否则 `resolver_view_conflict` → `insufficient_evidence`）。
 - `empty_answer` 顶级域服务器空应答：
   1. 基线要求有主记录；
   2. 目标主查询返回 NOERROR，但 ANSWER 为空；
-  3. TLD 跳返回 NOERROR，且没有 NS/Glue 委派信息（`mode=empty_referral`）。
+  3. TLD 跳返回 NOERROR，且没有 NS/Glue 委派信息（`mode=empty_referral`）；
+  4. 多解析器复核不得出现正常应答。
 - `refused` 顶级域服务器拒绝服务：
   1. 目标主查询 RCODE 为 REFUSED；
   2. 失败确认重试全部失败；
-  3. TLD 跳至少 2 台不同 TLD 服务器全部返回 REFUSED。
+  3. TLD 跳至少 2 台不同 TLD 服务器全部返回 REFUSED；
+  4. 多解析器复核不得出现正常应答。
 
-不归因顶级域的情况：TLD 跳仍返回正常委派（有 NS/Glue，`mode=delegation_ok`）；缺少 TLD 跳证据或失败 TLD 服务器不足 2 台（返回 `insufficient_evidence`）；基线缺失/过期返回 `insufficient_baseline`。
+不归因顶级域的情况：TLD 跳仍返回正常委派（有 NS/Glue，`mode=delegation_ok`）；多解析器复核与主结果冲突；缺少 TLD 跳证据或失败 TLD 服务器不足 2 台（返回 `insufficient_evidence`）；基线缺失/过期返回 `insufficient_baseline`。
 
 ### 3. 重要域名劫持风险（劫持）
 
@@ -68,21 +70,23 @@
 - `ns_name_hijack` 重要域服务器篡改 NS 记录名：
   1. 基线有 NS 名称集合（递归基线 NS ∪ 已批准上级委派基线 NS）；
   2. trace 的终端权威 NS 或 TLD 委派 NS 中，至少有一组与基线实质性不一致；
-  3. 容忍规则：两边有交集不报；域名自己的注册域出现在 NS 主机域中视为域名自有 NS 改名要报；同服务商别名（如 DNSPod `dnspod.net`/`dnsv2.com`、阿里 DNS `alidns.com`/`alibabadns.com`）不报；注册域有交集不报；否则报。
+  3. 容忍规则：两边有交集不报；域名自己的注册域出现在 NS 主机域中视为域名自有 NS 改名要报；同服务商别名（如 DNSPod `dnspod.net`/`dnsv2.com`、阿里 DNS `alidns.com`/`alibabadns.com`）不报；注册域有交集不报；否则报；
+  4. 历史变化容忍：如果 trace 观测值已出现在近 30 天同一主机的正常扫描结果中，视为已知变化，不判劫持。
 - `ns_ip_hijack` 重要域服务器篡改 NS 地址：
-  1. 主域 NS Glue 场景：基线 NS Glue IP（递归基线 Glue ∪ 已批准委派基线 Glue）与 trace 观测权威 Glue IP（优先 TLD 委派 Glue，其次 trace 终端权威 IP）都非空且完全不相交；
+  1. 主域 NS Glue 场景：基线 NS Glue IP（递归基线 Glue ∪ 已批准委派基线 Glue ∪ 近 30 天正常历史 Glue）与 trace 观测权威 Glue IP（优先 TLD 委派 Glue，其次 trace 终端权威 IP）都非空且完全不相交；
   2. NS 主机场景：当前主机是 NS 主机，基线主记录 IP 与 trace 权威应答 IP 完全不相交。
 
-不归因劫持的情况：递归返回出现 NS/IP 差异，但 trace 权威链路与基线一致；缺少 trace 权威 NS/IP 证据时返回 `insufficient_evidence`（NS 主机场景在递归候选差异但无权威应答 IP 时同样返回 `insufficient_evidence`）；基线缺失/过期返回 `insufficient_baseline`。
+不归因劫持的情况：递归返回出现 NS/IP 差异，但 trace 权威链路与基线一致；命中历史正常变化值；缺少 trace 权威 NS/IP 证据时返回 `insufficient_evidence`（NS 主机场景在递归候选差异但无权威应答 IP 时同样返回 `insufficient_evidence`）；基线缺失/过期返回 `insufficient_baseline`。
 
 ### 关键证据字段
 
-- `rootLayer`：根跳探测摘要（是否可判定、探测根服务器数、成功/失败数、失败形态、失败服务器列表等）；
+- `rootLayer`：根跳探测摘要（来源 `rootServiceProbe` 或 `resolutionTrace`、探测根服务器数、成功/失败数、失败形态、失败列表等）；
 - `tldLayer`：TLD 跳探测摘要（`mode`、`referralPresent`、探测 TLD 服务器数、失败列表等）；
 - `nsLayer`：权威链路 NS/Glue 证据（trace 终端 NS/IP、TLD 委派 NS/Glue、权威应答 IP、基线与委派基线等）；
-- `failureConfirmation`：失败重试确认过程；`insufficientReason`：证据不足原因。
+- `historicalVariation`：近 30 天正常扫描中出现的 NS/Glue 历史变化值；
+- `failureConfirmation`：失败重试确认过程；`resolverConfirmation`：多解析器结果复核；`dnssecValidation`：DNSSEC 验证结果；`supportingSources`：本次结论用到的证据来源列表；`insufficientReason`：证据不足原因。
 
-> 当前归因基于单探针视角和解析路径 trace；若需区分全局故障与单探针出口局部限制，需进一步结合多探针节点一致性确认。
+> 当前已完成多根服务器探测、多解析器复核和历史变化容忍；跨探针节点的实时共识（区分全局故障与单节点出口限制）仍需要多节点同时探测能力进一步补齐。
 
 ## 架构与执行链路
 

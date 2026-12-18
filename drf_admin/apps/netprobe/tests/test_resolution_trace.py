@@ -2,7 +2,7 @@ from unittest import mock
 
 from django.test import SimpleTestCase
 
-from netprobe.services.executors import ipv6_route_available, trace_resolution_path
+from netprobe.services.executors import collect_root_service_probe, ipv6_route_available, trace_resolution_path
 
 NOERROR_FLAGS = {"aa": False, "ra": False, "ad": False, "cd": False, "rd": False, "edns": True}
 AUTH_FLAGS = dict(NOERROR_FLAGS, aa=True)
@@ -166,3 +166,25 @@ class TraceResolutionPathTestCase(SimpleTestCase):
 
         socket_factory.assert_called_once()
         self.assertTrue(fake_socket.close.called)
+
+class RootServiceProbeTestCase(SimpleTestCase):
+    def test_multi_root_timeout_is_evaluable_root_failure(self):
+        with mock.patch("netprobe.services.executors.run_single_dns_query", return_value=_timeout()):
+            result = collect_root_service_probe("example.com", root_servers=[ROOT_TIMEOUT_IP, ROOT_OK_IP])
+        self.assertTrue(result["available"])
+        self.assertTrue(result["evaluable"])
+        self.assertTrue(result["allFailed"])
+        self.assertEqual(result["failureMode"], "timeout")
+        self.assertEqual(result["serverCount"], 2)
+
+    def test_one_root_success_means_root_reachable(self):
+        def fake_query(**kwargs):
+            if kwargs["resolver_ip"] == ROOT_TIMEOUT_IP:
+                return _timeout()
+            return _step("NOERROR", answer=[". 300 IN NS a.root-servers.net."])
+
+        with mock.patch("netprobe.services.executors.run_single_dns_query", side_effect=fake_query):
+            result = collect_root_service_probe("example.com", root_servers=[ROOT_TIMEOUT_IP, ROOT_OK_IP])
+        self.assertTrue(result["evaluable"])
+        self.assertFalse(result["allFailed"])
+        self.assertEqual(result["successCount"], 1)
