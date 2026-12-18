@@ -837,6 +837,49 @@ def _build_tld_layer_evidence(snapshot):
     return evidence
 
 
+
+def _build_ns_layer_evidence(
+    snapshot,
+    resolution_path_evidence,
+    tld_layer_evidence,
+    baseline_ns_names,
+    baseline_glue_ips,
+    delegation_baseline_ns,
+    delegation_baseline_glue,
+):
+    """汇总权威链路的 NS/Glue 观测，用于重要域名劫持的层级归因。"""
+    trace = (snapshot.flags or {}).get("resolutionTrace") if snapshot else None
+    evidence = {
+        "available": isinstance(trace, dict),
+        "reason": "" if isinstance(trace, dict) else "missing_ns_trace",
+        "traceTerminalNs": [],
+        "traceTerminalIps": [],
+        "tldDelegationNs": [],
+        "tldDelegationGlueIps": [],
+        "authorityAnswerIps": [],
+        "baselineNs": sorted(_normalize_dns_value_set(baseline_ns_names)),
+        "baselineGlueIps": sorted(_normalize_ip_value_set(baseline_glue_ips)),
+        "delegationBaselineNs": sorted(_normalize_dns_value_set(delegation_baseline_ns)),
+        "delegationBaselineGlueIps": sorted(_normalize_ip_value_set(delegation_baseline_glue)),
+    }
+    if not isinstance(trace, dict):
+        return evidence
+    fact_sources = resolution_path_evidence.get("factSources") if isinstance(resolution_path_evidence, dict) else {}
+    authority_fact = fact_sources.get("authority") if isinstance(fact_sources, dict) else {}
+    evidence.update(
+        {
+            "traceTerminalNs": sorted(_normalize_dns_value_set(_trace_terminal_ns(trace))),
+            "traceTerminalIps": sorted(_normalize_ip_value_set(trace.get("terminalIps") or [])),
+            "tldDelegationNs": sorted(_normalize_dns_value_set(tld_layer_evidence.get("delegationNs") or [])),
+            "tldDelegationGlueIps": sorted(_normalize_ip_value_set(tld_layer_evidence.get("glueIps") or [])),
+            "authorityAnswerIps": sorted(
+                _normalize_ip_value_set((authority_fact or {}).get("answerIps") or [])
+            ),
+        }
+    )
+    return evidence
+
+
 def _failure_confirmation_allows_alert(confirmation):
     if not isinstance(confirmation, dict):
         # 旧快照/手工构造快照没有复核字段：保持兼容行为
@@ -1453,6 +1496,13 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
     latency_distribution_hit, latency_distribution_evidence, latency_distribution_summary = _evaluate_latency_distribution_evidence(snapshot)
     route_path_hit, route_path_evidence, route_path_summary = _evaluate_route_path_evidence(snapshot)
 
+    baseline_insufficient = bool(is_prod_environment and (baseline_stale or baseline_missing))
+    root_layer_evidence, root_unreachable, root_no_service = _build_root_layer_evidence(snapshot)
+    root_evidence_evaluable = bool(root_layer_evidence.get("evaluable"))
+    tld_layer_evidence = _build_tld_layer_evidence(snapshot)
+    tld_evidence_evaluable = bool(tld_layer_evidence.get("evaluable"))
+    tld_mode = str(tld_layer_evidence.get("mode") or "")
+
     unique_ip_set = set(snapshot.unique_ip_set)
     ip_classes = {classify_ip_class(item) for item in unique_ip_set if item}
     # TTL 边界只取该 fqdn 主记录（answer 段、rrname==fqdn）的基线，与被比较的 primary_ttls 口径一致；
@@ -1464,25 +1514,125 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
     ]
     ttl_min = min([item.ttl_min for item in primary_baseline_records if item.ttl_min is not None] or [0])
     ttl_max = max([item.ttl_max for item in primary_baseline_records if item.ttl_max is not None] or [0])
-    ns_ip_hijack_hit = _material_ns_ip_mismatch(baseline_ns_glue, observed_ns_glue) or (
-        _is_ns_host(host) and _material_ns_ip_mismatch(primary_expected, primary_observed)
+    expected_ns_names = set(baseline_ns_names) | set(delegation_ns_names)
+    expected_ns_ips = set(baseline_ns_glue) | set(delegation_ns_glue)
+    ns_layer_evidence = _build_ns_layer_evidence(
+        snapshot,
+        resolution_path_evidence,
+        tld_layer_evidence,
+        expected_ns_names,
+        expected_ns_ips,
+        delegation_ns_names,
+        delegation_ns_glue,
     )
-    ns_name_hijack_hit = bool(
-        baseline_ns_names
+    trace_terminal_ns = set(ns_layer_evidence["traceTerminalNs"])
+    tld_delegation_ns = set(ns_layer_evidence["tldDelegationNs"])
+    trace_ns_sets = [item for item in (trace_terminal_ns, tld_delegation_ns) if item]
+    trace_terminal_ips = set(ns_layer_evidence["traceTerminalIps"])
+    tld_delegation_glue = set(ns_layer_evidence["tldDelegationGlueIps"])
+    authority_answer_ips = set(ns_layer_evidence["authorityAnswerIps"])
+
+    snapshot_ns_candidate = bool(
+        expected_ns_names
         and observed_ns_names
         and _ns_sets_materially_differ(
-            sorted(_normalize_dns_value_set(baseline_ns_names)),
+            sorted(_normalize_dns_value_set(expected_ns_names)),
             sorted(_normalize_dns_value_set(observed_ns_names)),
             zone_domain,
         )
     )
+    trace_ns_diff = any(
+        _ns_sets_materially_differ(
+            sorted(_normalize_dns_value_set(expected_ns_names)),
+            sorted(_normalize_dns_value_set(ns_set)),
+            zone_domain,
+        )
+        for ns_set in trace_ns_sets
+    ) if expected_ns_names else False
+    ns_name_hijack_hit = bool(trace_ns_diff)
+    ns_name_hijack_insufficient = bool(
+        not ns_name_hijack_hit
+        and snapshot_ns_candidate
+        and not baseline_insufficient
+        and not trace_ns_sets
+    )
+    ns_name_status = (
+        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if ns_name_hijack_hit else (
+            DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE if ns_name_hijack_insufficient else DnsRiskVerdictLatest.STATUS_NORMAL
+        )
+    )
+    ns_name_summary = (
+        "需复核异常：权威链路 NS 名称与可信基线存在实质性差异"
+        if ns_name_hijack_hit else (
+            "缺少 NS 跳探测证据，无法判断是否为重要域名劫持"
+            if ns_name_hijack_insufficient else "未发现重要域名 NS 名称劫持"
+        )
+    )
+    ns_name_evidence = {
+        "baselineNs": sorted(expected_ns_names),
+        "observedNs": sorted(observed_ns_names),
+        "nsLayer": ns_layer_evidence,
+    }
+    if ns_name_hijack_insufficient:
+        ns_name_evidence["insufficientReason"] = ns_layer_evidence.get("reason") or "missing_ns_trace"
+
+    snapshot_zone_ip_candidate = bool(
+        _material_ns_ip_mismatch(baseline_ns_glue, observed_ns_glue)
+    )
+    authoritative_observed_ips = tld_delegation_glue or trace_terminal_ips
+    zone_ip_hit = bool(
+        expected_ns_ips
+        and authoritative_observed_ips
+        and _material_ns_ip_mismatch(expected_ns_ips, authoritative_observed_ips)
+    )
+    zone_ip_insufficient = bool(
+        not zone_ip_hit
+        and snapshot_zone_ip_candidate
+        and not baseline_insufficient
+        and not authoritative_observed_ips
+    )
+    ns_host_candidate = bool(
+        _is_ns_host(host)
+        and primary_expected
+        and primary_observed
+        and _material_ns_ip_mismatch(primary_expected, primary_observed)
+    )
+    ns_host_hit = False
+    ns_host_insufficient = False
+    if _is_ns_host(host) and primary_expected:
+        if authority_answer_ips:
+            ns_host_hit = bool(_material_ns_ip_mismatch(primary_expected, authority_answer_ips))
+        elif ns_host_candidate and not baseline_insufficient:
+            ns_host_insufficient = True
+    ns_ip_hijack_hit = bool(zone_ip_hit or ns_host_hit)
+    ns_ip_hijack_insufficient = bool(
+        not ns_ip_hijack_hit
+        and not baseline_insufficient
+        and (zone_ip_insufficient or ns_host_insufficient)
+    )
+    ns_ip_status = (
+        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if ns_ip_hijack_hit else (
+            DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE if ns_ip_hijack_insufficient else DnsRiskVerdictLatest.STATUS_NORMAL
+        )
+    )
+    ns_ip_summary = (
+        "需复核异常：权威链路 NS IP/Glue 与可信集合完全失配"
+        if ns_ip_hijack_hit else (
+            "缺少权威链路 IP 证据，无法判断是否为重要域名劫持"
+            if ns_ip_hijack_insufficient else "未发现重要域名 NS IP 劫持"
+        )
+    )
     ns_ip_evidence = {
-        "baselineGlueIps": sorted(baseline_ns_glue),
+        "baselineGlueIps": sorted(expected_ns_ips),
         "observedGlueIps": sorted(observed_ns_glue),
         "expected": sorted(primary_expected),
         "observed": sorted(primary_observed),
+        "nsLayer": ns_layer_evidence,
     }
-    ns_name_evidence = {"baselineNs": sorted(baseline_ns_names), "observedNs": sorted(observed_ns_names)}
+    if ns_ip_hijack_insufficient:
+        ns_ip_evidence["insufficientReason"] = (
+            ns_layer_evidence.get("reason") or "missing_ns_ip_evidence"
+        )
     if resolution_path_evidence.get("resolutionTraceSummary"):
         trace_support = {
             key: resolution_path_evidence.get(key)
@@ -1505,12 +1655,6 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
     failure_confirmation = (snapshot.flags or {}).get("failureConfirmation")
     failure_confirmation_confirmed = _failure_confirmation_allows_alert(failure_confirmation)
     primary_query_failed = _snapshot_primary_failed(snapshot)
-    baseline_insufficient = bool(is_prod_environment and (baseline_stale or baseline_missing))
-    root_layer_evidence, root_unreachable, root_no_service = _build_root_layer_evidence(snapshot)
-    root_evidence_evaluable = bool(root_layer_evidence.get("evaluable"))
-    tld_layer_evidence = _build_tld_layer_evidence(snapshot)
-    tld_evidence_evaluable = bool(tld_layer_evidence.get("evaluable"))
-    tld_mode = str(tld_layer_evidence.get("mode") or "")
     primary_root_failure_confirmed = bool(
         primary_expected and primary_query_failed and failure_confirmation_confirmed
     )
@@ -1773,16 +1917,16 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         snapshot,
         allowed_risks,
         "ns_ip_hijack",
-        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if ns_ip_hijack_hit else DnsRiskVerdictLatest.STATUS_NORMAL,
-        "需复核异常：NS 主机 IP 与可信集合完全失配，需复核是否为预期变更" if ns_ip_hijack_hit else "未发现需要复核的 NS IP 偏差",
+        ns_ip_status,
+        ns_ip_summary,
         ns_ip_evidence,
     )
     _evaluate_risk(
         snapshot,
         allowed_risks,
         "ns_name_hijack",
-        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if ns_name_hijack_hit else DnsRiskVerdictLatest.STATUS_NORMAL,
-        "需复核异常：权威 NS 名称与可信基线存在实质性差异，需复核是否为预期变更" if ns_name_hijack_hit else "未发现需要复核的 NS 名称偏差",
+        ns_name_status,
+        ns_name_summary,
         ns_name_evidence,
     )
     _evaluate_risk(

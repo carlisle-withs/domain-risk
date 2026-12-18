@@ -3138,7 +3138,16 @@ def run_synthetic_ownership_benchmark():
                     "rcode": "NOERROR",
                     "error_kind": "",
                     "query_plan": [],
-                    "flags": {},
+                    "flags": {
+                        "resolutionTrace": {
+                            "status": "complete",
+                            "terminalNs": ["ns2.%s" % bundle["domain"].domain],
+                            "terminalIps": [],
+                            "hops": [],
+                            "errors": [],
+                            "rawSummary": "ns_name_hijack benchmark",
+                        }
+                    },
                     "ns_name_list": ["ns2.%s" % bundle["domain"].domain],
                     "ns_glue_ip_list": [],
                     "unique_ip_set": ["2.2.2.2"],
@@ -3163,7 +3172,16 @@ def run_synthetic_ownership_benchmark():
                     "rcode": "NOERROR",
                     "error_kind": "",
                     "query_plan": [],
-                    "flags": {},
+                    "flags": {
+                        "resolutionTrace": {
+                            "status": "complete",
+                            "terminalNs": ["ns1.%s" % bundle["domain"].domain],
+                            "terminalIps": ["9.9.9.53"],
+                            "hops": [],
+                            "errors": [],
+                            "rawSummary": "ns_ip_hijack benchmark",
+                        }
+                    },
                     "ns_name_list": ["ns1.%s" % bundle["domain"].domain],
                     "ns_glue_ip_list": ["9.9.9.53"],
                     "unique_ip_set": ["2.2.2.2"],

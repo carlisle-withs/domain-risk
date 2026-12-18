@@ -1,7 +1,7 @@
 # 域名资源所有权风险态势感知系统
 # 风险类型与判定说明（三类总风险 / 七类核心场景）
 
-- 文档版本：`v1.5`
+- 文档版本：`v1.6`
 - 对应规则版本：`2026.12.18-rules-v4`
 - 适用范围：课题一 / 课题二风险类型对齐、接口对接、人工复核与测试设计
 
@@ -105,7 +105,14 @@
 - NS 名称集合相对基线发生实质性替换：`ns_name_hijack`；
 - NS 对应的 Glue/A 记录 IP 与基线完全失配：`ns_ip_hijack`。
 
-系统会容忍一些合法变化（例如同一 NS 服务商的不同域名别名、同一集合内的子集），只有“实质性变化”才告警。
+判断重要域名劫持时，要以权威链路证据为准，而不是只看递归解析器的一次返回：
+
+- 优先看解析路径 trace 中的终端 NS/权威应答 NS，以及 TLD 跳的委派 NS/Glue；
+- 如果 trace 显示 NS 名称和地址仍与基线一致，即使递归返回里出现异常值，也不归因重要域名劫持（可能是缓存/CDN 等噪声）；
+- 如果缺少 trace 权威链路证据，返回 `insufficient_evidence`，不猜；
+- 系统会容忍一些合法变化（例如同一 NS 服务商的不同域名别名、同一集合内的子集），只有“实质性变化”才告警。
+
+> 当前是单探针视角下的层级归因；若需进一步排除单个探针出口到权威服务的局部网络或 Anycast 差异，应结合多探针节点和上级委派基线做最终确认。
 
 ---
 
@@ -231,10 +238,11 @@
 
 属于：**劫持风险**；级别 `medium`，置信分层 `review_required`。
 
-**怎么判断：**
+**怎么判断（权威链路归因）：**
 
-1. 基线里有 NS 名称集合，本次观测也有 NS 名称集合；
-2. 两队 NS 名称存在“实质性差异”。
+1. 基线里有 NS 名称集合（递归基线 NS 或已批准上级委派基线）；
+2. 解析路径 trace 的终端 NS 或 TLD 委派 NS 中，至少有一组和基线存在“实质性差异”；
+3. 比较时仍然执行容忍规则。
 
 **容忍规则（避免把合法变化当劫持）：**
 
@@ -244,9 +252,15 @@
 - 两边注册域有交集：不报；
 - 注册域完全不相交且不属于同一服务商：报。
 
+**什么情况不报/证据不足：**
+
+- 递归返回里 NS 变了，但 trace 权威链路 NS 与基线一致：不报；
+- 缺少 trace 的权威 NS 证据，但递归返回出现差异：`insufficient_evidence`；
+- 基线缺失/过期：`insufficient_baseline`。
+
 **结果里能看到什么：**
 
-`baselineNs`、`observedNs`；如果采集了权威解析路径 trace，还会附带 trace 支持证据（`resolutionTraceSummary`、`baselineChain`、`observedChain`、`traceMismatchReasons`、`terminalNs`、`terminalIps` 等）。
+`baselineNs`、`observedNs`、`nsLayer`（包含 `traceTerminalNs`、`tldDelegationNs`、`baselineNs`、`delegationBaselineNs` 等）；还附带 trace 支持证据（`resolutionTraceSummary`、`baselineChain`、`observedChain`、`traceMismatchReasons`、`terminalNs`、`terminalIps` 等）。
 
 ---
 
@@ -254,21 +268,21 @@
 
 属于：**劫持风险**；级别 `medium`，置信分层 `review_required`。
 
-**怎么判断：**
+**怎么判断（权威链路归因）：**
 
-满足任一种情况即触发：
+1. **主域 NS Glue 场景**：基线 NS Glue IP（递归基线 Glue ∪ 已批准上级委派基线 Glue）与 trace 观测到的权威 Glue IP（优先 TLD 委派 Glue，其次 trace 终端权威 IP）都非空且完全不相交；
+2. **NS 主机场景**：当前主机本身是 NS 主机，基线主记录 IP 与 trace 权威应答中的 IP 完全不相交。
 
-1. 该主域的基线 NS Glue IP 集合与本次观测的 NS Glue IP 集合都非空，且两者完全不相交；
-2. 当前主机本身就是一台 NS 主机，且其基线主记录 IP 与本次观测 IP 完全不相交。
+**什么情况不报/证据不足：**
 
-**什么情况不报：**
-
-- 基线或观测任一侧没有 IP 集合；
-- 两个集合有重合（只扩容/只换掉部分地址不算完全失配）。
+- 基线或权威观测任一侧没有 IP 集合；
+- 两个集合有重合（只扩容/只换掉部分地址不算完全失配）；
+- 递归返回的 IP 变了，但 trace 权威链路 IP 仍与基线一致：不报；
+- 缺少 trace 权威 IP 证据（例如递归返回 IP 差异但 trace 没有权威应答 IP）：`insufficient_evidence`。
 
 **结果里能看到什么：**
 
-`baselineGlueIps`、`observedGlueIps`、`expected`、`observed`，以及可选的 trace 支持证据。
+`baselineGlueIps`、`observedGlueIps`、`expected`、`observed`、`nsLayer`（包含 `traceTerminalIps`、`tldDelegationGlueIps`、`authorityAnswerIps`、`baselineGlueIps`、`delegationBaselineGlueIps` 等），以及 trace 支持证据。
 
 ---
 
@@ -286,6 +300,7 @@
 
 - `unreach`、`no_service` 在主查询已失败但缺少 Root 跳 trace、或 Root 跳只探测到 1 台根服务器时，返回 `insufficient_evidence`，避免把其他层级问题误判成根服务问题；
 - `refused`、`empty_answer`、`record_deletion` 在主查询条件命中但缺少 TLD 跳 trace、或 TLD 跳失败服务器不足 2 台时，返回 `insufficient_evidence`，避免把权威侧问题误判成顶级域问题；
+- `ns_name_hijack`、`ns_ip_hijack` 在递归观测出现差异但缺少 trace 权威链路 NS/IP 证据时，返回 `insufficient_evidence`，避免把解析器缓存或 CDN 噪声误判成重要域名劫持；
 - `refused` 不需要基线。
 
 ### 5.2 为什么会有“重试确认”
@@ -309,6 +324,7 @@
 - `primaryQueryFailed`：目标主查询是否失败；
 - `rootLayer`：根跳探测证据（是否可用、探测根服务器数、失败数、失败形态、失败服务器列表等）；
 - `tldLayer`：TLD 跳探测证据（是否可用、`mode`、是否有委派 `referralPresent`、探测 TLD 服务器数、失败列表等）；
+- `nsLayer`：权威链路 NS/Glue 证据（trace 终端 NS、TLD 委派 NS/Glue、权威应答 IP、基线 NS/Glue、委派基线等）；
 - `expectedTypes` / `expectedFingerprints` / `observedFingerprints`：记录类型和主记录指纹；
 - trace 支持证据（如采集）：解析路径摘要、基线链、观测链、终端 NS 和 IP。
 
@@ -323,8 +339,8 @@
 | 顶级域服务器拒绝服务 | `refused` | 主查询 REFUSED 且重试全失败，多个 TLD 服务器 TLD 跳全部 REFUSED | `tldLayer`、`rcode`、`failureConfirmation` | high_confidence |
 | 顶级域服务器空应答 | `empty_answer` | 基线有记录且主查询 NOERROR 空应答，TLD 跳无委派返回 | `tldLayer`、`expected`、`observed`、`rcode` | review_required |
 | 顶级域服务器删除重保域名 | `record_deletion` | 基线有 required 主记录，主查询 NXDOMAIN，多个 TLD 服务器 TLD 跳全部 NXDOMAIN | `tldLayer`、`expectedFingerprints`、`rcode` | review_required |
-| 重要域服务器篡改 NS 记录名 | `ns_name_hijack` | 观测 NS 名称与基线实质性不一致（排除同服务商/子集） | `baselineNs`、`observedNs` | review_required |
-| 重要域服务器篡改 NS 地址 | `ns_ip_hijack` | NS Glue/IP 或 NS 主机 A 记录与基线完全失配 | `baselineGlueIps`、`observedGlueIps`、`expected`、`observed` | review_required |
+| 重要域服务器篡改 NS 记录名 | `ns_name_hijack` | trace 终端/TLD 委派 NS 名称与基线实质性不一致（排除同服务商/子集） | `nsLayer`、`baselineNs`、`observedNs` | review_required |
+| 重要域服务器篡改 NS 地址 | `ns_ip_hijack` | trace 权威 Glue/IP 或权威应答 IP 与基线完全失配 | `nsLayer`、`baselineGlueIps`、`observedGlueIps`、`expected`、`observed` | review_required |
 
 ---
 

@@ -168,16 +168,114 @@ class RuleRegressionTests(TestCase):
 
     def test_ns_name_hijack_scenario_alerts(self):
         host = self._make_host([("regression.example.com", "NS", "ns1.regression.example.com.")])
+        flags = {
+            "resolutionTrace": {
+                "status": "complete",
+                "terminalNs": ["ns1.evil.example"],
+                "terminalIps": [],
+                "hops": [],
+                "errors": [],
+                "rawSummary": "status=complete",
+            }
+        }
         snapshot = self._make_observation(
             host,
             records=[
                 self._record(1, host.domain.domain, "NS", host.domain.domain, "NS", "ns1.evil.example."),
             ],
+            flags=flags,
         )
         suspicious = self._suspicious_types(snapshot, ["ns_name_hijack"])
         self.assertEqual(suspicious, {"ns_name_hijack"})
 
+    def test_ns_name_hijack_not_attributed_when_trace_matches_baseline(self):
+        host = self._make_host([("regression.example.com", "NS", "ns1.regression.example.com.")])
+        flags = {
+            "resolutionTrace": {
+                "status": "complete",
+                "terminalNs": ["ns1.regression.example.com"],
+                "terminalIps": [],
+                "hops": [],
+                "errors": [],
+                "rawSummary": "status=complete",
+            }
+        }
+        snapshot = self._make_observation(
+            host,
+            records=[self._record(1, host.domain.domain, "NS", host.domain.domain, "NS", "ns1.evil.example.")],
+            flags=flags,
+        )
+        self.assertEqual(self._suspicious_types(snapshot, ["ns_name_hijack"]), set())
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="ns_name_hijack")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
+        self.assertEqual(verdict.evidence["nsLayer"]["traceTerminalNs"], ["ns1.regression.example.com"])
+
+    def test_ns_name_hijack_requires_trace_evidence(self):
+        host = self._make_host([("regression.example.com", "NS", "ns1.regression.example.com.")])
+        snapshot = self._make_observation(
+            host,
+            records=[self._record(1, host.domain.domain, "NS", host.domain.domain, "NS", "ns1.evil.example.")],
+        )
+        self.assertEqual(self._suspicious_types(snapshot, ["ns_name_hijack"]), set())
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="ns_name_hijack")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE)
+        self.assertEqual(verdict.evidence["insufficientReason"], "missing_ns_trace")
+
     def test_ns_ip_hijack_scenario_alerts(self):
+        host = self._make_host([
+            ("regression.example.com", "NS", "ns1.regression.example.com."),
+            ("ns1.regression.example.com", "A", "1.1.1.1"),
+        ])
+        flags = {
+            "resolutionTrace": {
+                "status": "complete",
+                "terminalNs": ["ns1.regression.example.com"],
+                "terminalIps": ["2.2.2.2"],
+                "hops": [],
+                "errors": [],
+                "rawSummary": "status=complete",
+            }
+        }
+        snapshot = self._make_observation(
+            host,
+            records=[
+                self._record(1, host.domain.domain, "NS", host.domain.domain, "NS", "ns1.regression.example.com."),
+                self._record(2, "ns1.regression.example.com", "A", "ns1.regression.example.com", "A", "2.2.2.2", section="additional"),
+            ],
+            flags=flags,
+        )
+        suspicious = self._suspicious_types(snapshot, ["ns_ip_hijack"])
+        self.assertEqual(suspicious, {"ns_ip_hijack"})
+
+    def test_ns_ip_hijack_not_attributed_when_trace_matches_baseline(self):
+        host = self._make_host([
+            ("regression.example.com", "NS", "ns1.regression.example.com."),
+            ("ns1.regression.example.com", "A", "1.1.1.1"),
+        ])
+        flags = {
+            "resolutionTrace": {
+                "status": "complete",
+                "terminalNs": ["ns1.regression.example.com"],
+                "terminalIps": ["1.1.1.1"],
+                "hops": [],
+                "errors": [],
+                "rawSummary": "status=complete",
+            }
+        }
+        snapshot = self._make_observation(
+            host,
+            records=[
+                self._record(1, host.domain.domain, "NS", host.domain.domain, "NS", "ns1.regression.example.com."),
+                self._record(2, "ns1.regression.example.com", "A", "ns1.regression.example.com", "A", "2.2.2.2", section="additional"),
+            ],
+            flags=flags,
+        )
+        self.assertEqual(self._suspicious_types(snapshot, ["ns_ip_hijack"]), set())
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="ns_ip_hijack")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
+        self.assertEqual(verdict.evidence["nsLayer"]["traceTerminalIps"], ["1.1.1.1"])
+
+    def test_ns_ip_hijack_requires_trace_evidence(self):
         host = self._make_host([
             ("regression.example.com", "NS", "ns1.regression.example.com."),
             ("ns1.regression.example.com", "A", "1.1.1.1"),
@@ -189,8 +287,9 @@ class RuleRegressionTests(TestCase):
                 self._record(2, "ns1.regression.example.com", "A", "ns1.regression.example.com", "A", "2.2.2.2", section="additional"),
             ],
         )
-        suspicious = self._suspicious_types(snapshot, ["ns_ip_hijack"])
-        self.assertEqual(suspicious, {"ns_ip_hijack"})
+        self.assertEqual(self._suspicious_types(snapshot, ["ns_ip_hijack"]), set())
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="ns_ip_hijack")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE)
 
     def test_refused_scenario_alerts(self):
         host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
