@@ -709,3 +709,37 @@ class EgressVersionAndDelegationTests(TestCase):
         self.assertFalse(result["success"])
         self.assertEqual(result["rcode"], "AXFRERROR")
         self.assertIn("NS NoAnswer", result["error_message"])
+
+
+class FailureConfirmationExecutorTests(TestCase):
+    def test_timeout_is_confirmed_by_alternate_resolver_and_same_resolver_retry(self):
+        from unittest import mock
+        from netprobe.services.executors import execute_dns_probe
+
+        def fake_query(**kwargs):
+            server = kwargs["resolver_ip"]
+            if server == "223.5.5.5":
+                return {"rcode": "TIMEOUT", "answer": [], "authority": [], "additional": [], "latency_ms": None, "error_kind": "timeout", "error_message": "timeout", "flags": {}, "raw_output": "timeout", "success": False, "server_mode": "resolver", "resolved_ips": [], "cname_chain": []}
+            return {"rcode": "NOERROR", "answer": ["qq.com. 60 IN A 1.2.3.4"], "authority": [], "additional": [], "latency_ms": 20, "error_kind": "", "error_message": "", "flags": {}, "raw_output": "ok", "success": True, "server_mode": "resolver", "resolved_ips": ["1.2.3.4"], "cname_chain": []}
+
+        options = {
+            "resolver": "223.5.5.5",
+            "record_type": "A",
+            "timeout": 1,
+            "transport": "tcp",
+            "server_mode": "resolver",
+            "compare_with_trust": False,
+            "trace_resolution_path": False,
+            "authority_method_analysis": False,
+            "route_path_analysis": False,
+            "collect_dnssec_validation": False,
+            "confirmation_resolvers": ["8.8.8.8", "223.5.5.5"],
+            "query_plan": [{"query_name": "qq.com", "record_type": "A", "transport": "tcp", "server_mode": "resolver"}],
+        }
+        with mock.patch("netprobe.services.executors.run_single_dns_query", side_effect=fake_query):
+            result = execute_dns_probe("qq.com", options)
+        obs = result["detail"]["observation_payload"]
+        confirmation = obs["flags"]["failureConfirmation"]
+        self.assertTrue(confirmation["attempted"])
+        self.assertFalse(confirmation["allFailed"])
+        self.assertEqual([item["resolver"] for item in confirmation["outcomes"]], ["8.8.8.8", "223.5.5.5"])
