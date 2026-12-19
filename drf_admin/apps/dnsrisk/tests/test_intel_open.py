@@ -186,3 +186,53 @@ class IntelScanTaskTestCase(APITestCase):
 
         self.assertEqual(response.status_code, 400)
         delay.assert_not_called()
+
+    def test_create_task_groups_mixed_apex_and_subdomains(self):
+        response, delay = self._create(
+            {"domains": ["example.com", "www.example.com", "api.example.com"]}
+        )
+
+        self.assertEqual(response.status_code, 202)
+        rows = sorted(
+            IntelScanTaskDomain.objects.filter(task__id=response.data["task"]["id"]).values_list(
+                "domain", "fqdn"
+            )
+        )
+        self.assertEqual(
+            rows,
+            [
+                ("example.com", "api.example.com"),
+                ("example.com", "example.com"),
+                ("example.com", "www.example.com"),
+            ],
+        )
+        self.assertEqual(response.data["task"]["totalDomains"], 1)
+        self.assertEqual(response.data["task"]["totalTargets"], 3)
+        delay.assert_called_once()
+
+    def test_create_task_infers_zone_for_subdomain_only_input(self):
+        response, _ = self._create({"domains": ["www.xyz.gov.cn"]})
+
+        self.assertEqual(response.status_code, 202)
+        rows = list(
+            IntelScanTaskDomain.objects.filter(task__id=response.data["task"]["id"]).values_list(
+                "domain", "fqdn"
+            )
+        )
+        self.assertEqual(rows, [("xyz.gov.cn", "www.xyz.gov.cn")])
+        self.assertEqual(response.data["task"]["totalDomains"], 1)
+
+    def test_create_task_deduplicates_mixed_input_with_prefixes(self):
+        response, _ = self._create(
+            {"domains": ["example.com", "www.example.com"], "prefixes": ["www"]}
+        )
+
+        self.assertEqual(response.status_code, 202)
+        fqdns = sorted(
+            IntelScanTaskDomain.objects.filter(task__id=response.data["task"]["id"]).values_list(
+                "fqdn", flat=True
+            )
+        )
+        self.assertEqual(fqdns, ["example.com", "www.example.com", "www.www.example.com"])
+        self.assertEqual(fqdns.count("www.example.com"), 1)
+        self.assertEqual(response.data["task"]["totalDomains"], 1)

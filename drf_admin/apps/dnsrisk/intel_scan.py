@@ -10,6 +10,7 @@
 执行方式: 复用现有 dnsrisk 批量扫描引擎(create_scan_job + run_scan_job_sync)。
 提交的域名以「临时资产」形式短暂写入 lab 环境, 检测完成后立即删除,
 结果(状态/风险类型/证据)落在本模块的 IntelScanTaskDomain 表, 与资产库无关。
+提交列表允许混写主域与子域; 系统会按可注册主域自动归组, 子域仍作为独立 FQDN 检测对象。
 """
 import re
 import threading
@@ -21,6 +22,7 @@ from django.utils import timezone
 
 from dnsrisk.intel_open import _iso
 from dnsrisk.models import IntelScanTask, IntelScanTaskDomain
+from dnsrisk.risk_rules import infer_zone_domain
 
 _INTEL_SCAN_LOCK = threading.Lock()
 INTEL_SCAN_DOMAIN_CHUNK = 25
@@ -71,25 +73,39 @@ def create_intel_scan_task(user, data):
         concurrency = 10
     concurrency = min(max(concurrency, 1), 50)
     submitter = user if (user is not None and getattr(user, "is_authenticated", False)) else None
+    # 输入列表可能混写主域和子域：按可注册主域归组，子域仍保留为独立 FQDN 检测对象。
+    target_rows = []
+    seen_fqdns = set()
+    domain_groups = []
+    seen_groups = set()
+    for submitted_domain in domains:
+        zone_domain = infer_zone_domain(submitted_domain) or submitted_domain
+        if zone_domain not in seen_groups:
+            seen_groups.add(zone_domain)
+            domain_groups.append(zone_domain)
+        # 提交域名本身必测，前缀主机是额外增加的检测对象；重复 FQDN 只保留一次。
+        for fqdn in [submitted_domain] + ["%s.%s" % (prefix, submitted_domain) for prefix in prefixes]:
+            if fqdn in seen_fqdns:
+                continue
+            seen_fqdns.add(fqdn)
+            target_rows.append((zone_domain, fqdn))
     with transaction.atomic():
         task = IntelScanTask.objects.create(
             submitter=submitter,
             resolver=resolver,
             timeout_seconds=timeout,
             concurrency=concurrency,
-            total_domains=len(domains),
-            summary_message="待执行: %s 个域名" % len(domains),
+            total_domains=len(domain_groups),
+            summary_message="待执行: %s 个域名" % len(domain_groups),
         )
         rows = [
             IntelScanTaskDomain(
                 task=task,
-                domain=domain,
-                fqdn="%s.%s" % (prefix, domain) if prefix else domain,
+                domain=zone_domain,
+                fqdn=fqdn,
                 status=IntelScanTaskDomain.STATUS_PENDING,
             )
-            for domain in domains
-            # 主域必测，前缀主机是额外增加的检测对象
-            for prefix in [""] + prefixes
+            for zone_domain, fqdn in target_rows
         ]
         IntelScanTaskDomain.objects.bulk_create(rows)
     from dnsrisk.tasks import run_intel_scan_task
