@@ -1,373 +1,297 @@
 # 域名资源所有权风险态势感知系统
-# 风险类型与判定说明（三类总风险 / 七类核心场景）
+# 风险判定说明（三类总风险 / 七类核心场景）
 
-- 文档版本：`v1.7`
+- 文档版本：`v2.0`
 - 对应规则版本：`2026.12.18-rules-v4`
-- 适用范围：课题一 / 课题二风险类型对齐、接口对接、人工复核与测试设计
+- 说明：本文按当前 `main` 代码口径整理；若与实现不一致，以 `drf_admin/apps/dnsrisk/risk_rules.py` 为准。
 
 ---
 
-## 1. 系统当前输出什么
+## 1. 输出范围
 
-系统当前只对外输出 **三类总风险、七类核心场景**：
+系统对外只输出 **三类总风险、七类核心场景**：
 
-| 三类总风险 | 简称 | 七类核心场景 | 风险类型 code |
-|---|---|---|---|
-| 根服务孤立/致盲风险 | 孤立/致盲风险 | 根服务器网络不可达 | `unreach` |
-| 根服务孤立/致盲风险 | 孤立/致盲风险 | 根服务器服务不可用 | `no_service` |
-| 顶级域消失风险 | 消失风险 | 顶级域服务器删除重保域名 | `record_deletion` |
-| 顶级域消失风险 | 消失风险 | 顶级域服务器空应答 | `empty_answer` |
-| 顶级域消失风险 | 消失风险 | 顶级域服务器拒绝服务 | `refused` |
-| 重要域名劫持风险 | 劫持风险 | 重要域服务器篡改 NS 记录名 | `ns_name_hijack` |
-| 重要域名劫持风险 | 劫持风险 | 重要域服务器篡改 NS 地址 | `ns_ip_hijack` |
+| 三类总风险 | 简称 | 七类核心场景 | code | 严重级别 | 置信分层 |
+|---|---|---|---|---|---|
+| 根服务孤立/致盲风险 | 孤立/致盲风险 | 根服务器网络不可达 | `unreach` | high | high_confidence |
+| 根服务孤立/致盲风险 | 孤立/致盲风险 | 根服务器服务不可用 | `no_service` | high | high_confidence |
+| 顶级域消失风险 | 消失风险 | 顶级域服务器删除重保域名 | `record_deletion` | medium | review_required |
+| 顶级域消失风险 | 消失风险 | 顶级域服务器空应答 | `empty_answer` | medium | review_required |
+| 顶级域消失风险 | 消失风险 | 顶级域服务器拒绝服务 | `refused` | high | high_confidence |
+| 重要域名劫持风险 | 劫持风险 | 重要域服务器篡改 NS 记录名 | `ns_name_hijack` | medium | review_required |
+| 重要域名劫持风险 | 劫持风险 | 重要域服务器篡改 NS 地址 | `ns_ip_hijack` | medium | review_required |
 
-> 说明：根和顶级域在案例中按场景归类；系统底层对“被监控主机”执行相同的 DNS 比对规则。当前生产环境主要纳管的是重要域名（主域 apex、NS 主机及子域）。
+> 公开批量扫描、接口、风险看板、情报导出、集合分析只使用上述 7 类（`STABLE_BATCH_RISKS`）。`missing_record`、`record_value_drift`、`resolution_path_anomaly`、`latency_distribution_anomaly`、`route_path_anomaly`、`resolver_divergence`、`wildcard_poisoning`、`axfr_exposed`、`dns_rebind` 属于内部/靶场扩展能力，不参与公开输出。
 
 ---
 
-## 2. 判定的基本思路
+## 2. 判定流程
 
-可以把系统理解成“先拍底片，再按固定规则比对”：
+### 2.1 三层结构
 
-1. **事实层：这次探测看到了什么**
-   - 记录探测出口、解析器、查询时间、RCODE、应答记录、权威 NS/Glue、解析路径 trace、DNSSEC 等。
-   - 这一层只记录事实，不直接下结论。
+1. **事实层**：探针执行 DNS 查询并落库观测快照，采集：
+   - 主查询 RCODE、error_kind、ANSWER/AUTHORITY/ADDITIONAL 记录；
+   - 解析路径 trace 的 Root / TLD / Auth 跳；
+   - 独立 Root 服务探测 `rootServiceProbe`；
+   - 失败确认 `failureConfirmation`、多解析器结果确认 `resultConfirmation`；
+   - NS / Glue / 权威应答 IP、DNSSEC 结果等。
+2. **基线层**：
+   - 递归基线：该主机 `answer` 段的 A/AAAA/NS/SOA 等记录；
+   - 上级委派基线：主域 apex 的委派 NS 和 Glue IP；
+   - 基线带出口版本 `egress_version`；生产环境中缺少基线或基线出口版本过期时，依赖基线的风险返回 `insufficient_baseline`，旧出口基线不参与比较。
+3. **结论层**：`evaluate_snapshot` 将快照与基线比对，写入 `DnsRiskVerdictLatest`（每台主机每类风险只保留最新一条），批量扫描结果再按当前快照的 verdict 聚合。
 
-2. **基线层：正常情况下应该是什么**
-   - 递归基线：在干净出口采集的 A/AAAA/NS/SOA 等记录，经审批后生效。
-   - 上级委派基线：从 Root/TLD 方向采集的委派 NS 和 Glue IP。
-   - 基线必须带有采集出口版本、审批批次、审批人、审批时间和说明。
-   - 出口变了以后，旧出口的基线不再参与比较，避免网络环境变化造成误报。
+只有同时满足以下条件才执行判定：
 
-3. **结论层：这次和“应该的样子”比，发生了什么**
-   - 输出风险类型、是否异常、严重级别、置信分层、证据和人工复核状态。
+- `snapshot.compare_with_trust` 为真；
+- 快照关联到可信主机且 `baseline_status == trusted`；
+- 未检测到 fake-IP（fake-IP 快照跳过判定，见 §2.3）。
 
-### 2.1 输出状态和置信分层
+### 2.2 状态定义
 
-扫描结果/风险结论状态：
+`DnsRiskVerdictLatest` 与 `DnsBatchScanResult` 共用以下状态：
 
 | 状态 | 含义 |
 |---|---|
-| `normal` | 本次未命中该风险 |
-| `suspicious` | 命中风险，需要关注或人工复核 |
-| `insufficient_baseline` | 缺少当前出口的有效基线，无法判断，不当作正常 |
-| `insufficient_evidence` | 关键证据未采集或采集失败，无法判断，不当作正常 |
-| `error` | 探测失败、环境 fake-IP 或任务错误 |
+| `normal` | 未命中该风险 |
+| `suspicious` | 命中风险，需关注或人工复核 |
+| `insufficient_baseline` | 缺少当前出口的有效基线，无法判断，不等同于正常 |
+| `insufficient_evidence` | 关键证据缺失、采集失败或结果冲突，无法判断，不等同于正常 |
+| `error` | 探测失败、fake-IP、任务错误等 |
 
-置信分层：
+说明：
 
-- `high_confidence`：证据比较直接，误报空间小。当前 7 类中为 `unreach`、`no_service`、`refused`。
-- `review_required`：规则命中但可能需要结合业务变更确认。当前 7 类中为 `record_deletion`、`empty_answer`、`ns_name_hijack`、`ns_ip_hijack`。
+- `insufficient_baseline` 只对**生产环境**中缺少基线或基线过期的生产主机生效；把已有的 `normal` 结论改为 `insufficient_baseline`。
+- 依赖基线的核心风险：`unreach`、`no_service`、`empty_answer`、`record_deletion`、`ns_name_hijack`、`ns_ip_hijack`；`refused` 不依赖基线。
+- 批量结果状态优先级：`suspicious` > fake-IP `error` > `insufficient_baseline` > `insufficient_evidence` > `normal` > 探测无快照时的 `error`。
 
-人工复核状态：`unreviewed`（未复核）、`confirmed`（确认属实）、`false_positive`（误报）。
+### 2.3 特殊跳过规则
 
----
-
-## 3. 三类总风险怎么理解
-
-### 3.1 根服务孤立/致盲风险（孤立/致盲）
-
-关注的是：**解析链最上游的根服务是否还能正常访问和响应**。
-
-- 如果根服务网络不可达，归为根服务不可达（`unreach`）；
-- 如果根服务还在但 DNS 服务异常，归为根服务不可用（`no_service`）。
-
-判断根因优先看独立 Root 服务探测，其次看解析路径 trace 的 Root 跳：
-
-1. 独立 Root 服务探测对至少 2 台不同根服务器查询根区 `. NS`，全部失败；
-2. 失败形态：全部超时 → `unreach`；全部 SERVFAIL/连接拒绝/REFUSED → `no_service`；
-3. 独立探测缺失时，回退到 trace Root 跳 + 目标主查询失败 + 失败确认重试全部失败。
-
-如果 Root 探测任一成功，不归因根服务；缺少证据或失败根服务器不足 2 台返回 `insufficient_evidence`。独立 Root 探测可在递归缓存让目标查询成功时仍发现根服务不可达。
-
-> 当前是单探针视角下的层级归因；若需进一步排除“单个探针出口无法直连根服务器”的局部网络问题，应再结合多探针节点是否一致失败做最终确认。
-
-### 3.2 顶级域消失风险（消失）
-
-关注的是：**顶级域这一层是否把重要域名的委派/记录弄丢了，或者拒绝、空口应答**。
-
-- 顶级域返回 NXDOMAIN，域名委派消失：`record_deletion`；
-- 顶级域返回 NOERROR 但没有委派信息，主查询 ANSWER 为空：`empty_answer`；
-- 顶级域直接返回 REFUSED：`refused`。
-
-判断顶级域原因时，不能只看递归解析器最终查询失败，还要看解析路径 trace 的 **TLD 跳** 和多解析器复核：
-
-- 如果 TLD 跳仍然返回正常委派（有 NS/Glue referral），说明顶级域还在，问题在权威或下游，不归因顶级域消失；
-- 如果 TLD 跳返回 NXDOMAIN、无委派空应答或 REFUSED，才归因顶级域层；
-- 探针会对主查询出现 NXDOMAIN/空应答/REFUSED 的情况用解析器池中其他解析器复核，若其他解析器给出正常应答，返回 `insufficient_evidence`（`resolver_view_conflict`）；
-- 如果缺少 TLD 跳证据，返回 `insufficient_evidence`，不猜。
-
-> 当前是单探针视角下的层级归因；若需进一步排除单个探针出口到 TLD 的局部网络问题，应结合多探针节点是否一致失败做最终确认。
-
-### 3.3 重要域名劫持风险（劫持）
-
-关注的是：**重要域名的权威 NS 是否被替换了名称或地址**。
-
-- NS 名称集合相对基线发生实质性替换：`ns_name_hijack`；
-- NS 对应的 Glue/A 记录 IP 与基线完全失配：`ns_ip_hijack`。
-
-判断重要域名劫持时，要以权威链路证据为准，而不是只看递归解析器的一次返回：
-
-- 优先看解析路径 trace 中的终端 NS/权威应答 NS，以及 TLD 跳的委派 NS/Glue；
-- 如果 trace 显示 NS 名称和地址仍与基线一致，即使递归返回里出现异常值，也不归因重要域名劫持（可能是缓存/CDN 等噪声）；
-- 如果 trace 观测到的 NS/Glue 已出现在近 30 天同一主机的正常扫描历史中，视为已知变化，不判劫持；
-- 如果缺少 trace 权威链路证据，返回 `insufficient_evidence`，不猜；
-- 系统会容忍一些合法变化（例如同一 NS 服务商的不同域名别名、同一集合内的子集），只有“实质性变化”才告警。
-
-> 当前是单探针视角下的层级归因；若需进一步排除单个探针出口到权威服务的局部网络或 Anycast 差异，应结合多探针节点和上级委派基线做最终确认。
+- **fake-IP**：观测记录中出现保留段 fake-IP（如 `198.18.0.0/15`、`2001:2::/48`）时，快照写入 `error_kind=environment_fake_ip`，跳过风险判定，扫描结果记为 `error`。
+- **草稿主机/未启用比对**：不执行风险判定。
 
 ---
 
-## 4. 七类核心风险逐类说明
+## 3. 公共判断机制
+
+### 3.1 Root 层归因（`unreach` / `no_service`）
+
+`rootLayer` 优先使用独立 Root 服务探测；缺失时回退到解析路径 trace 的 Root 跳。
+
+- **独立 Root 探测**：
+  - 对根区 `. NS` 查询最多 5 台不同根服务器；
+  - `evaluable`：至少 1 台成功，或至少 2 台不同根服务器；
+  - `failureMode`：所有失败均为超时 → `timeout`；所有失败均为 SERVFAIL / 连接拒绝 / REFUSED → `service_error`；混合或其他 → `unknown`；
+  - 存在任意成功根服务器时，不归因根服务。
+- **trace Root 跳回退**：
+  - 要求 Root 跳有多台（≥2 台不同服务器）且全部失败；
+  - 失败类型中出现 `timeout` → `timeout`；全部为 SERVFAIL / 连接拒绝 / REFUSED → `service_error`；
+  - 任一根服务器成功则不归因根服务。
+- 独立 Root 探测可绕过递归缓存，因此**即使目标主查询成功，只要独立 Root 探测全部失败，仍可判 `unreach` / `no_service`**。
+- 回退到 trace Root 跳时，还必须满足：基线存在主记录、主查询失败、失败确认全部失败。
+
+### 3.2 失败确认（`failureConfirmation`）
+
+- 触发条件：主查询失败，且失败形态为 timeout、SERVFAIL、连接拒绝或 REFUSED。
+- 复核对象：从 `confirmation_resolvers` 中取第一台不同于主解析器的备用解析器，再加主解析器，最多共 2 台。
+- 结论：
+  - 任意一台复核成功 → `allFailed=false`，视为已恢复，不告警；
+  - 全部复核失败 → `allFailed=true`，才允许命中失败类风险；
+  - 快照没有 `failureConfirmation` 字段或 `attempted=false` 时，按兼容规则视为允许告警。
+- 仅 `unreach`、`no_service`、`refused` 的命中条件检查该确认结果。
+
+### 3.3 TLD 层归因（`refused` / `empty_answer` / `record_deletion`）
+
+`tldLayer` 来自解析路径 trace 的 TLD 跳：
+
+| mode | 条件 |
+|---|---|
+| `delegation_ok` | 有成功 TLD 跳，且返回 NS/Glue referral |
+| `empty_referral` | 有成功 TLD 跳，但无 NS/Glue referral |
+| `nxdomain` | 无成功 TLD 跳，且所有失败 TLD 跳均为 NXDOMAIN |
+| `refused` | 无成功 TLD 跳，且所有失败 TLD 跳均为 REFUSED |
+| `mixed` / 其他 | 多种失败形态混合或其他错误 |
+
+- 失败型 mode（`nxdomain` / `refused`）要求至少 2 台不同 TLD 服务器才 `evaluable`；
+- 有成功 TLD 跳（`delegation_ok` / `empty_referral`）时可评估，不强制 2 台；
+- 无 TLD 跳或证据不足时 `evaluable=false`，对应风险返回 `insufficient_evidence`。
+
+### 3.4 多解析器结果确认（`resultConfirmation`）
+
+- 触发：主查询出现 `NXDOMAIN`、`REFUSED` 或 `NOERROR` 且 ANSWER 为空。
+- 使用 `confirmation_resolvers` 中最多 2 台不同于主解析器的解析器复核。
+- 状态：
+  - `agree`：复核结果与主查询同形态；
+  - `conflict`：复核出现正常应答、应答非空或形态相反（如主查询空应答但复核返回 NXDOMAIN/有答案）；
+  - `unknown`：未复核或结果无法归类。
+- TLD 消失类风险在 `conflict` 时返回 `insufficient_evidence`，不判异常。
+
+### 3.5 NS 名称“实质性差异”规则
+
+用于 `ns_name_hijack`：比较基线 NS 集合与 trace 观测 NS 集合时，按以下顺序判断：
+
+1. 两边有交集 → 不构成实质差异；
+2. 域名自身注册域出现在基线或观测 NS 主机域中 → 构成差异（视为域名所有者自己的 NS 改名）；
+3. 两边属于同一 NS 服务商家族（同一注册域，或已知别名组：`dnspod.net/dnspod.com/dnsv2.com/dnsv4.com/dnsv6.com`、`alidns.com/alidns.cn/alibabadns.com/hichina.com`）→ 不构成差异；
+4. 两边注册域完全不相交 → 构成差异；否则不构成差异。
+
+### 3.6 历史变化容忍（`historicalVariation`）
+
+- 仅在同一主机近期出现 NS/Glue 候选差异时查询；
+- 取该主机近 30 天内最近最多 5 条 `normal` 批量扫描结果（排除当前快照）；
+- 提取这些快照中该 zone 的 NS 名称及对应 Glue IP，合并进比较集合：
+  - 名称比较集合 = 递归基线 NS ∪ 委派基线 NS ∪ 历史 NS；
+  - 主域 Glue IP 比较集合 = 递归基线 Glue ∪ 委派基线 Glue ∪ 历史 Glue；
+- 该历史 Glue 豁免只用于主域 NS/Glue 场景，**不用于 NS 主机的 primary IP 场景**。
+
+### 3.7 DNSSEC 的当前作用
+
+- 扫描会采集 `dnssecValidation` 并附在证据中；
+- `status=invalid` 只用于内部扩展风险 `resolution_path_anomaly`；
+- **DNSSEC 不会直接触发或豁免公开的七类核心风险**。
+
+---
+
+## 4. 七类核心风险判定规则
 
 ### 4.1 `unreach` 根服务器网络不可达
 
-属于：**孤立/致盲风险**；级别 `high`，置信分层 `high_confidence`。
-
-**怎么判断（根因归属）：**
-
-1. 基线里这台主机本来就有主记录（A/AAAA/NS 等）；
-2. 独立 Root 服务探测至少 2 台不同根服务器全部超时失败；
-3. 若独立探测缺失，则要求目标主查询失败、失败确认重试全部失败且 trace Root 跳多服务器全部超时。
-
-**什么情况不报：**
-
-- 基线本来就没有主记录；
-- 主查询重试有一次成功（瞬时抖动/已恢复）；
-- Root 跳有任意根服务器成功应答——说明问题发生在 TLD/Auth 或目标侧，不归因根服务；
-- Root 跳失败只覆盖 1 台服务器，证据不足，不直接判根服务原因。
-
-**结果里能看到什么：**
-
-`expected`、`errorKind`、`rcode`、`failureConfirmation`、`primaryQueryFailed`、`rootLayer`（根跳探测摘要，包含 `failureMode`、`rootServerCount`、`rootFailureCount`、`failures` 等）；缺少根跳证据时带 `insufficientReason`。
-
----
+- 分组/级别/置信：孤立/致盲风险，high，high_confidence。
+- **命中条件**：
+  1. 基线中该 fqdn 的 `answer` 段存在主记录；
+  2. Root 层 `root_unreachable=true`：
+     - 独立 Root 探测源：多台根服务器全部失败且 `failureMode=timeout`；或
+     - trace Root 回退：根跳全部失败、≥2 台不同根服务器、`failureMode=timeout`，且主查询失败、失败确认全部失败。
+- **不命中/恢复**：
+  - 基线无主记录；
+  - 任一根服务器成功应答；
+  - 主查询失败但失败确认有一次成功（已恢复）；
+  - 失败根服务器不足 2 台（证据不足，不是根服务原因）。
+- **证据不足**：主查询失败且失败确认全部失败，但缺少可评估的 Root 证据 → `insufficient_evidence`；生产环境缺少基线/基线过期 → `insufficient_baseline`。
+- **证据字段**：`expected`、`errorKind`、`rcode`、`failureConfirmation`、`primaryQueryFailed`、`rootLayer`。
 
 ### 4.2 `no_service` 根服务器服务不可用
 
-属于：**孤立/致盲风险**；级别 `high`，置信分层 `high_confidence`。
-
-**怎么判断（根因归属）：**
-
-1. 基线里本来就有主记录；
-2. 独立 Root 服务探测至少 2 台不同根服务器全部返回 SERVFAIL/连接拒绝（含 REFUSED）；
-3. 若独立探测缺失，则要求目标查询错误类型为 SERVFAIL 或连接被拒绝、失败查询类型与基线要求的记录类型有交集、失败确认重试全部失败，且 trace Root 跳多服务器全部为服务异常。
-
-**什么情况不报：**
-
-- 只有非基线要求的查询类型瞬时 SERVFAIL；
-- 重试有一次成功；
-- 基线没有主记录；
-- Root 跳正常，或根跳失败证据不足。
-
-**结果里能看到什么：**
-
-`expected`、`expectedTypes`、`errorKind`、`rcode`、`failureConfirmation`、`primaryQueryFailed`、`rootLayer`；缺少根跳证据时带 `insufficientReason`。
-
----
+- 分组/级别/置信：孤立/致盲风险，high，high_confidence。
+- **命中条件**：
+  1. 基线中该 fqdn 的 `answer` 段存在主记录；
+  2. Root 层 `root_no_service=true`：
+     - 独立 Root 探测源：多台根服务器全部失败且 `failureMode=service_error`（SERVFAIL / 连接拒绝 / REFUSED）；或
+     - trace Root 回退：根跳全部失败、≥2 台不同根服务器、`failureMode=service_error`，主查询失败、失败确认全部失败，且满足记录类型条件：
+       - `snapshot.error_kind ∈ {servfail, connection_refused}`；
+       - 若存在 `stepOutcomes`，失败查询类型与基线要求的记录类型（`expectedTypes`）有交集；不存在 `stepOutcomes` 时仅按 `error_kind` 判断。
+- **不命中/恢复**：
+  - 非基线要求的查询类型瞬时 SERVFAIL；
+  - 失败确认有一次成功；
+  - 基线无主记录；
+  - Root 层有成功服务器或失败根服务器不足 2 台。
+- **证据不足**：同 `unreach` 的 Root 证据不足条件。
+- **证据字段**：`expected`、`expectedTypes`、`errorKind`、`rcode`、`failureConfirmation`、`primaryQueryFailed`、`rootLayer`。
 
 ### 4.3 `refused` 顶级域服务器拒绝服务
 
-属于：**消失风险**；级别 `high`，置信分层 `high_confidence`。
-
-**怎么判断（顶级域归因）：**
-
-1. 主查询 RCODE 直接是 `REFUSED`；
-2. 失败确认重试全部失败；
-3. 解析路径 trace 的 TLD 跳对至少 2 台不同 TLD 服务器探测，返回 `REFUSED`。
-
-**什么情况不报：**
-
-- 第一次 REFUSED，但重试恢复为正常应答；
-- TLD 跳返回正常委派，REFUSED 来自权威服务器或更下游；
-- 缺少 TLD 跳证据或失败服务器不足 2 台。
-
-**结果里能看到什么：**
-
-`rcode`、`failureConfirmation`、`tldLayer`（TLD 跳探测摘要，包含 `mode`、`referralPresent`、`tldServerCount`、`failures` 等）；缺少证据时带 `insufficientReason`。
-
----
+- 分组/级别/置信：消失风险，high，high_confidence。
+- **命中条件**：
+  1. 主查询 `rcode=REFUSED`；
+  2. 失败确认全部失败；
+  3. TLD 跳 `mode=refused`（无成功 TLD 跳，所有失败 TLD 跳均为 REFUSED，且 ≥2 台不同 TLD 服务器）；
+  4. 多解析器复核不存在 `conflict`。
+- **不命中/恢复**：主查询 REFUSED 但失败确认有一次成功；TLD 跳正常委派（`delegation_ok`）或存在成功 TLD 跳。
+- **证据不足**：缺少可评估的 TLD 证据，或 `resultConfirmation.state=conflict` → `insufficient_evidence`。
+- **基线**：`refused` 不需要基线。
+- **证据字段**：`rcode`、`failureConfirmation`、`tldLayer`、`resolverConfirmation`。
 
 ### 4.4 `empty_answer` 顶级域服务器空应答
 
-属于：**消失风险**；级别 `medium`，置信分层 `review_required`。
-
-**怎么判断（顶级域归因）：**
-
-1. 基线里该主机有要求存在的主记录；
-2. 主查询返回 `NOERROR`，但其 ANSWER 段完全没有记录；
-3. 解析路径 trace 的 TLD 跳返回 `NOERROR`，且没有 NS/Glue 委派信息（`mode=empty_referral`）；
-4. 多解析器复核不得出现正常应答。
-
-**什么情况不报：**
-
-- 基线本来就没有主记录；
-- 返回 NXDOMAIN（归 `record_deletion`）；
-- TLD 跳返回正常委派，空应答来自权威区；
-- 缺少 TLD 跳证据。
-
-**结果里能看到什么：**
-
-`expected`（基线应有记录）、`observed`（本次观测为空）、`rcode`、`tldLayer`；缺少证据时带 `insufficientReason`。
-
----
+- 分组/级别/置信：消失风险，medium，review_required。
+- **命中条件**：
+  1. 基线中该 fqdn 的 `answer` 段存在主记录；
+  2. 主查询 `rcode=NOERROR`，且该 fqdn 的应答记录为空（`primary_observed` 为空）；
+  3. TLD 跳 `mode=empty_referral`（有成功 TLD 跳，但无 NS/Glue referral）；
+  4. 多解析器复核不存在 `conflict`。
+- **不命中**：基线无主记录；主查询为 NXDOMAIN（归 `record_deletion`）；TLD 跳为正常委派（问题在权威或下游）。
+- **证据不足**：缺少可评估的 TLD 证据，或复核冲突 → `insufficient_evidence`；生产缺少/过期基线 → `insufficient_baseline`。
+- **证据字段**：`expected`、`observed`、`rcode`、`tldLayer`、`resolverConfirmation`。
 
 ### 4.5 `record_deletion` 顶级域服务器删除重保域名
 
-属于：**消失风险**；级别 `medium`，置信分层 `review_required`。
-
-**怎么判断（顶级域归因）：**
-
-1. 基线里存在 `required` 主记录指纹（例如 A/AAAA 记一个“存在”标记，NS/CNAME 记目标名称等）；
-2. 主查询直接返回 `NXDOMAIN`；
-3. 解析路径 trace 的 TLD 跳对至少 2 台不同 TLD 服务器探测，全部返回 `NXDOMAIN`；
-4. 多解析器复核不得出现正常应答。
-
-**什么情况不报：**
-
-- `NOERROR + 空应答` 归 `empty_answer`，不归这里；
-- TLD 委派仍然正常，NXDOMAIN 来自权威区（不归因顶级域撤销）；
-- 基线里没有 required 主记录；
-- 缺少 TLD 跳证据或失败 TLD 服务器不足 2 台。
-
-**结果里能看到什么：**
-
-`expected`、`observed`、`expectedFingerprints`、`observedFingerprints`、`rcode`、`tldLayer`；缺少证据时带 `insufficientReason`。
-
----
+- 分组/级别/置信：消失风险，medium，review_required。
+- **命中条件**：
+  1. 基线中存在该 fqdn 的 **required** 主记录指纹（A/AAAA 记为存在标记；SOA 取 MNAME；NS/CNAME/PTR 归一化域名；其他记录按值）；
+  2. 主查询 `rcode=NXDOMAIN`；
+  3. TLD 跳 `mode=nxdomain`（无成功 TLD 跳，所有失败 TLD 跳均为 NXDOMAIN，且 ≥2 台不同 TLD 服务器）；
+  4. 多解析器复核不存在 `conflict`。
+- **不命中**：`NOERROR + 空应答` 归 `empty_answer`；TLD 委派正常，NXDOMAIN 来自权威区；基线没有 required 主记录。
+- **证据不足**：缺少可评估 TLD 证据，或复核冲突 → `insufficient_evidence`；生产缺少/过期基线 → `insufficient_baseline`。
+- **证据字段**：`expected`、`observed`、`expectedFingerprints`、`observedFingerprints`、`rcode`、`tldLayer`、`resolverConfirmation`。
 
 ### 4.6 `ns_name_hijack` 重要域服务器篡改 NS 记录名
 
-属于：**劫持风险**；级别 `medium`，置信分层 `review_required`。
-
-**怎么判断（权威链路归因）：**
-
-1. 基线里有 NS 名称集合（递归基线 NS 或已批准上级委派基线）；
-2. 解析路径 trace 的终端 NS 或 TLD 委派 NS 中，至少有一组和基线存在“实质性差异”；
-3. 比较时仍然执行容忍规则。
-
-**容忍规则（避免把合法变化当劫持）：**
-
-- 两边有交集：不报；
-- 如果域名自己的注册域出现在基线或观测的 NS 主机域中，视为域名自己的 NS 改名：要报；
-- 同一 NS 服务商的不同别名（例如 DNSPod 的 `dnspod.net` / `dnsv2.com`，阿里 DNS 的 `alidns.com` / `alibabadns.com`）视为同一服务商：不报；
-- 两边注册域有交集：不报；
-- 注册域完全不相交且不属于同一服务商：报。
-
-**什么情况不报/证据不足：**
-
-- 递归返回里 NS 变了，但 trace 权威链路 NS 与基线一致：不报；
-- 缺少 trace 的权威 NS 证据，但递归返回出现差异：`insufficient_evidence`；
-- 基线缺失/过期：`insufficient_baseline`。
-
-**结果里能看到什么：**
-
-`baselineNs`、`observedNs`、`nsLayer`（包含 `traceTerminalNs`、`tldDelegationNs`、`baselineNs`、`delegationBaselineNs` 等）；还附带 trace 支持证据（`resolutionTraceSummary`、`baselineChain`、`observedChain`、`traceMismatchReasons`、`terminalNs`、`terminalIps` 等）。
-
----
+- 分组/级别/置信：劫持风险，medium，review_required。
+- **命中条件**：
+  1. 比较集合存在 NS 名称：递归基线 NS ∪ 委派基线 NS ∪ 历史变化 NS；
+  2. trace 观测集合存在：`nsLayer.traceTerminalNs` 或 `nsLayer.tldDelegationNs`；
+  3. 任一 trace 观测集合与比较集合存在 §3.5 所述“实质性差异”。
+- **不命中**：
+  - trace 权威 NS 与比较集合无实质差异（即使递归观测有差异）；
+  - 差异被交集、同服务商别名或历史变化容忍规则排除。
+- **证据不足**：
+  - 递归观测出现候选差异，但缺少 trace 的 NS 证据 → `insufficient_evidence`；
+  - 生产缺少/过期基线 → `insufficient_baseline`。
+- **证据字段**：`baselineNs`（比较集合，含历史）、`observedNs`（递归观测 NS）、`nsLayer`、`historicalVariation`；可附带 trace 支持证据（`resolutionTraceSummary`、`baselineChain`、`observedChain`、`terminalNs`、`terminalIps` 等）。
 
 ### 4.7 `ns_ip_hijack` 重要域服务器篡改 NS 地址
 
-属于：**劫持风险**；级别 `medium`，置信分层 `review_required`。
-
-**怎么判断（权威链路归因）：**
-
-1. **主域 NS Glue 场景**：基线 NS Glue IP（递归基线 Glue ∪ 已批准上级委派基线 Glue）与 trace 观测到的权威 Glue IP（优先 TLD 委派 Glue，其次 trace 终端权威 IP）都非空且完全不相交；
-2. **NS 主机场景**：当前主机本身是 NS 主机，基线主记录 IP 与 trace 权威应答中的 IP 完全不相交。
-
-**什么情况不报/证据不足：**
-
-- 基线或权威观测任一侧没有 IP 集合；
-- 两个集合有重合（只扩容/只换掉部分地址不算完全失配）；
-- 递归返回的 IP 变了，但 trace 权威链路 IP 仍与基线一致：不报；
-- 缺少 trace 权威 IP 证据（例如递归返回 IP 差异但 trace 没有权威应答 IP）：`insufficient_evidence`。
-
-**结果里能看到什么：**
-
-`baselineGlueIps`、`observedGlueIps`、`expected`、`observed`、`nsLayer`（包含 `traceTerminalIps`、`tldDelegationGlueIps`、`authorityAnswerIps`、`baselineGlueIps`、`delegationBaselineGlueIps` 等），以及 trace 支持证据。
-
----
-
-## 5. 基线和证据的几个关键规则
-
-### 5.1 什么时候会显示“基线不足”
-
-对于依赖基线的风险（`unreach`、`no_service`、`empty_answer`、`record_deletion`、`ns_name_hijack`、`ns_ip_hijack`）：
-
-- 生产环境缺少基线记录：`insufficient_baseline`；
-- 当前出口版本与基线出口版本不一致，且基线还是旧出口采集的：`insufficient_baseline`；
-- 上述情况都不会显示成 `normal`。
-
-另外：
-
-- `unreach`、`no_service` 在主查询已失败但缺少 Root 跳 trace、或 Root 跳只探测到 1 台根服务器时，返回 `insufficient_evidence`，避免把其他层级问题误判成根服务问题；
-- `refused`、`empty_answer`、`record_deletion` 在主查询条件命中但缺少 TLD 跳 trace、或 TLD 跳失败服务器不足 2 台时，返回 `insufficient_evidence`，避免把权威侧问题误判成顶级域问题；
-- `ns_name_hijack`、`ns_ip_hijack` 在递归观测出现差异但缺少 trace 权威链路 NS/IP 证据时，返回 `insufficient_evidence`，避免把解析器缓存或 CDN 噪声误判成重要域名劫持；
-- `refused` 不需要基线。
-
-### 5.2 为什么会有“重试确认”
-
-探针第一次遇到超时、SERVFAIL、连接被拒或 REFUSED 时，会自动再试最多两台解析器：
-
-- 任意一次确认成功：判定为已恢复，不告警；
-- 全部确认失败：才进入高置信异常。
-
-这样可以把“瞬时网络抖动/解析器临时错误”挡在告警之外。
-
-### 5.3 证据字段怎么理解
-
-每条风险结论都会保存 `evidence` JSON，常见字段：
-
-- `expected` / `observed`：基线期望值、本次观测值；
-- `baselineNs` / `observedNs`：基线 NS 名称、观测 NS 名称；
-- `baselineGlueIps` / `observedGlueIps`：基线 Glue IP、观测 Glue IP；
-- `rcode` / `errorKind`：本次查询返回码和错误类型；
-- `failureConfirmation`：失败重试确认过程和结果；
-- `primaryQueryFailed`：目标主查询是否失败；
-- `rootLayer`：根跳探测证据（是否可用、探测根服务器数、失败数、失败形态、失败服务器列表等）；
-- `tldLayer`：TLD 跳探测证据（是否可用、`mode`、是否有委派 `referralPresent`、探测 TLD 服务器数、失败列表等）；
-- `nsLayer`：权威链路 NS/Glue 证据（trace 终端 NS、TLD 委派 NS/Glue、权威应答 IP、基线 NS/Glue、委派基线等）；
-- `historicalVariation`：近 30 天正常扫描中出现的 NS/Glue 历史变化值；
-- `resolverConfirmation`：多解析器结果复核；`dnssecValidation`：DNSSEC 验证结果；`supportingSources`：结论用到的证据来源列表；
-- `expectedTypes` / `expectedFingerprints` / `observedFingerprints`：记录类型和主记录指纹；
-- trace 支持证据（如采集）：解析路径摘要、基线链、观测链、终端 NS 和 IP。
+- 分组/级别/置信：劫持风险，medium，review_required。
+- **主域 NS/Glue 场景命中条件**：
+  1. 期望 IP 集合存在：递归基线 Glue ∪ 委派基线 Glue ∪ 历史 Glue；
+  2. 权威观测 IP 集合存在：`tldDelegationGlueIps` 优先，为空时取 `traceTerminalIps`；
+  3. 两边均非空且完全不相交。
+- **NS 主机场景命中条件**：
+  1. 当前主机被识别为 NS 主机（`notes` 含 `role=ns_host` / 以 `ns host` 开头，或非主域且首标签以 `ns` 开头）；
+  2. 基线主记录 IP（`primary_expected`）与 trace 权威应答 IP（`authorityAnswerIps`）均非空且完全不相交。
+- **不命中**：
+  - 两边有重合（只扩容或只换部分地址不算完全失配）；
+  - 递归返回 IP 变化但 trace 权威 IP 仍与基线一致；
+  - 历史 Glue 命中主域场景的比较集合。
+- **证据不足**：
+  - 递归观测出现 IP 候选差异，但缺少权威链路 IP 证据 → `insufficient_evidence`；
+  - 生产缺少/过期基线 → `insufficient_baseline`。
+- **证据字段**：`baselineGlueIps`（比较集合，含历史）、`observedGlueIps`、`expected`、`observed`、`nsLayer`、`historicalVariation`；可附带 trace 支持证据。
 
 ---
 
-## 6. 七类场景速查表
+## 5. 输出、复核与接口
 
-| 场景 | code | 一句话判断 | 主要证据 | 置信分层 |
-|---|---|---|---|---|
-| 根服务器网络不可达 | `unreach` | 主查询失败且重试全失败，多个根服务器 Root 跳全部超时 | `rootLayer`、`primaryQueryFailed`、`failureConfirmation` | high_confidence |
-| 根服务器服务不可用 | `no_service` | SERVFAIL/连接被拒影响基线记录类型，重试全失败，多个根服务器 Root 跳全部服务异常 | `rootLayer`、`expectedTypes`、`failureConfirmation` | high_confidence |
-| 顶级域服务器拒绝服务 | `refused` | 主查询 REFUSED 且重试全失败，多个 TLD 服务器 TLD 跳全部 REFUSED | `tldLayer`、`rcode`、`failureConfirmation` | high_confidence |
-| 顶级域服务器空应答 | `empty_answer` | 基线有记录且主查询 NOERROR 空应答，TLD 跳无委派返回 | `tldLayer`、`expected`、`observed`、`rcode` | review_required |
-| 顶级域服务器删除重保域名 | `record_deletion` | 基线有 required 主记录，主查询 NXDOMAIN，多个 TLD 服务器 TLD 跳全部 NXDOMAIN | `tldLayer`、`expectedFingerprints`、`rcode` | review_required |
-| 重要域服务器篡改 NS 记录名 | `ns_name_hijack` | trace 终端/TLD 委派 NS 名称与基线实质性不一致（排除同服务商/子集） | `nsLayer`、`baselineNs`、`observedNs` | review_required |
-| 重要域服务器篡改 NS 地址 | `ns_ip_hijack` | trace 权威 Glue/IP 或权威应答 IP 与基线完全失配 | `nsLayer`、`baselineGlueIps`、`observedGlueIps`、`expected`、`observed` | review_required |
+### 5.1 结论聚合
 
----
+- `DnsRiskVerdictLatest` 每台主机每类风险只保留最新一条；
+- 批量扫描结果只统计当前快照对应的 `verdict`；
+- 任一核心风险 `suspicious` → 扫描结果 `suspicious`，严重级别取最高，摘要区分“高置信异常 / 需复核异常”；
+- 无 suspicious 但有 insufficient verdict 时，按 §2.2 优先级输出对应状态。
 
-## 7. 人工复核与反馈
+### 5.2 人工复核与反馈
 
-- 复核结论可标记为：确认属实（`confirmed`）、误报（`false_positive`）。
-- 反馈标签支持：确认属实（`confirmed`）、误报（`false_positive`）、漏报（`false_negative`）。
-- 系统按风险类型统计确认数、误报数、漏报数、精确率、召回率和复核覆盖率，用于持续校准规则。
-- 相关接口：
-  - `POST /api/netprobe/dns-trust/verdicts/<pk>/review`
-  - `POST /api/netprobe/dns-trust/feedback`
-  - `GET /api/netprobe/dns-trust/rule-quality`
+- 复核状态：`unreviewed`、`confirmed`、`false_positive`；
+- 反馈标签：`confirmed`、`false_positive`、`false_negative`；
+- 置信级别统计见 `rule-quality` 接口。
+
+接口（前缀 `/api/netprobe/dns-trust/`）：
+
+- `POST verdicts/<pk>/review`
+- `POST feedback`
+- `GET rule-quality`
 
 ---
 
-## 8. 主要代码位置
+## 6. 主要代码位置
 
 | 内容 | 位置 |
 |---|---|
-| 风险常量、三类风险分组、判定规则 | `drf_admin/apps/dnsrisk/risk_rules.py` |
-| 扫描、基线审批、扫描结果 | `drf_admin/apps/dnsrisk/services.py` |
-| 风险结论、复核与反馈模型 | `drf_admin/apps/dnsrisk/models.py` |
+| 三类风险分组、7 类风险常量、完整判定规则 | `drf_admin/apps/dnsrisk/risk_rules.py` |
+| 观测落库、基线采集/审批、扫描任务与结果聚合 | `drf_admin/apps/dnsrisk/services.py` |
+| 风险结论、复核、反馈模型 | `drf_admin/apps/dnsrisk/models.py` |
+| 探测执行、失败确认、结果确认、Root 探测、trace、DNSSEC | `drf_admin/apps/netprobe/services/executors.py` |
 | 开放情报与集合分析过滤 | `drf_admin/apps/dnsrisk/intel_open.py` / `set_analysis.py` |
 | 风险看板描述 | `drf_admin/apps/netprobe/selectors/risk_board.py` |
-| 探测执行与失败重试确认 | `drf_admin/apps/netprobe/services/executors.py` |
 | 规则回归测试 | `drf_admin/apps/dnsrisk/tests/test_rule_regression.py` |
