@@ -562,6 +562,7 @@ class IntelVerdictListAPIView(BaseIntelOpenAPIView):
                     "status": params.get("status", ""),
                     "severity": params.get("severity", ""),
                     "keyword": params.get("keyword", ""),
+                    "fqdn": params.get("fqdn", params.get("host", "")),
                 }
             )
         except ValueError as exc:
@@ -665,6 +666,7 @@ class IntelScanTaskResultsAPIView(BaseIntelOpenAPIView):
                 task,
                 status=params.get("status", ""),
                 keyword=params.get("keyword", ""),
+                fqdn=params.get("fqdn", ""),
                 page=params.get("page", 1),
                 page_size=params.get("page_size", 50),
             )

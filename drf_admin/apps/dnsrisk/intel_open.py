@@ -156,6 +156,9 @@ def normalize_intel_filters(raw):
         value = str(raw.get(key) or raw.get(_camel_case(key)) or "").strip()
         if value:
             filters[key] = value
+    fqdn_value = str(raw.get("fqdn") or raw.get("host") or "").strip().lower().rstrip(".")
+    if fqdn_value:
+        filters["fqdn"] = fqdn_value
     return filters
 
 
@@ -167,6 +170,7 @@ def serialize_filters(filters):
         "status": filters.get("status", ""),
         "severity": filters.get("severity", ""),
         "keyword": filters.get("keyword", ""),
+        "fqdn": filters.get("fqdn", ""),
     }
 
 
@@ -185,6 +189,8 @@ def intel_verdict_queryset(filters=None):
     if filters.get("severity"):
         # 严重级别只对"可疑"判定输出（见 build_intel_verdict_record），按它筛选时也只认可疑判定
         queryset = queryset.filter(severity=filters["severity"], status=DnsRiskVerdictLatest.STATUS_SUSPICIOUS)
+    if filters.get("fqdn"):
+        queryset = queryset.filter(host__fqdn__iexact=filters["fqdn"])
     if filters.get("keyword"):
         queryset = queryset.filter(
             Q(host__fqdn__icontains=filters["keyword"]) | Q(host__domain__domain__icontains=filters["keyword"])

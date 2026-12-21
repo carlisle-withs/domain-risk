@@ -54,7 +54,11 @@ def normalize_intel_domains(items):
 
 def create_intel_scan_task(user, data):
     data = data or {}
-    domains, invalid = normalize_intel_domains(data.get("domains") or [])
+    raw_domains = data.get("domains")
+    if not raw_domains:
+        single_fqdn = data.get("fqdn") or data.get("domain")
+        raw_domains = [single_fqdn] if single_fqdn else []
+    domains, invalid = normalize_intel_domains(raw_domains)
     prefixes = []
     for item in (data.get("prefixes") or [])[:8]:
         value = str(item or "").strip().lower().strip(".")
@@ -392,12 +396,15 @@ def serialize_intel_scan_result(row):
     }
 
 
-def list_intel_scan_task_results(task, status="", keyword="", page=1, page_size=50):
+def list_intel_scan_task_results(task, status="", keyword="", fqdn="", page=1, page_size=50):
     page = max(int(page or 1), 1)
     page_size = min(max(int(page_size or 50), 1), 500)
     queryset = task.domains.order_by("-suspicious_count", "id")
     if status:
         queryset = queryset.filter(status=status)
+    fqdn_value = str(fqdn or "").strip().lower().rstrip(".")
+    if fqdn_value:
+        queryset = queryset.filter(fqdn__iexact=fqdn_value)
     if keyword:
         queryset = queryset.filter(Q(fqdn__icontains=keyword) | Q(domain__icontains=keyword))
     total = queryset.count()
