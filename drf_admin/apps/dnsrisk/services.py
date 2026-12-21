@@ -3892,25 +3892,182 @@ def _probe_resolver_consensus(host, resolver_pool, timeout_seconds):
     return risk_rules.probe_resolver_consensus(host, resolver_pool, timeout_seconds)
 
 
+IANA_TLD_LIST_URL = "https://data.iana.org/TLD/tlds-alpha-by-domain.txt"
+IANA_ROOT_ZONE_URL = "https://www.internic.net/domain/root.zone"
+
+
+def _normalize_tld_name(value):
+    tld = normalize_name(value)
+    if not tld or "." in tld:
+        return ""
+    try:
+        tld.encode("ascii")
+    except UnicodeEncodeError:
+        try:
+            tld = tld.encode("idna").decode("ascii").lower()
+        except Exception:
+            return ""
+    return tld
+
+
+def _parse_iana_tld_list_text(text):
+    """解析 IANA tlds-alpha-by-domain.txt（每行一个 TLD，忽略 # 注释）。"""
+    tlds = []
+    seen = set()
+    for line in str(text or "").splitlines():
+        value = str(line or "").strip()
+        if not value or value.startswith("#"):
+            continue
+        tld = _normalize_tld_name(value)
+        if tld and tld not in seen:
+            seen.add(tld)
+            tlds.append(tld)
+    return sorted(tlds)
+
+
+def _parse_root_zone_tlds(text):
+    """从 IANA 根区文件（root.zone）解析所有已委派 TLD。"""
+    import re
+
+    pattern = re.compile(r"^([A-Za-z0-9-]+)\.\s+\d+\s+IN\s+NS\s+", re.IGNORECASE)
+    tlds = []
+    seen = set()
+    for line in str(text or "").splitlines():
+        match = pattern.match(line.strip())
+        if not match:
+            continue
+        tld = _normalize_tld_name(match.group(1))
+        if tld and tld not in seen:
+            seen.add(tld)
+            tlds.append(tld)
+    return sorted(tlds)
+
+
+def fetch_all_tlds(tld_list_url="", root_zone_url="", file_path="", timeout=20):
+    """获取全球根区 TLD 全量列表。
+
+    优先读取 IANA tlds-alpha-by-domain.txt；失败时回退解析 IANA root.zone，
+    确保不依赖受保护域名子集也能覆盖根区全部已委派 TLD。
+    """
+    if file_path:
+        with open(file_path, "r", encoding="utf-8") as handle:
+            content = handle.read()
+        tlds = _parse_iana_tld_list_text(content)
+        if not tlds:
+            tlds = _parse_root_zone_tlds(content)
+        if not tlds:
+            raise ValueError("TLD 列表文件为空或格式无法识别: %s" % file_path)
+        return tlds
+
+    import requests
+
+    urls = [
+        str(tld_list_url or getattr(settings, "DNSRISK_IANA_TLD_LIST_URL", IANA_TLD_LIST_URL) or IANA_TLD_LIST_URL).strip(),
+        str(root_zone_url or getattr(settings, "DNSRISK_IANA_ROOT_ZONE_URL", IANA_ROOT_ZONE_URL) or IANA_ROOT_ZONE_URL).strip(),
+    ]
+    errors = []
+    for index, url in enumerate(urls):
+        if not url:
+            continue
+        try:
+            response = requests.get(
+                url,
+                timeout=timeout,
+                headers={"User-Agent": "domain-risk-tld-sync/1.0"},
+            )
+            if response.status_code != 200:
+                raise ValueError("HTTP %s" % response.status_code)
+            tlds = _parse_iana_tld_list_text(response.text)
+            if not tlds:
+                tlds = _parse_root_zone_tlds(response.text)
+            if not tlds:
+                raise ValueError("响应中未解析到 TLD")
+            return tlds
+        except Exception as exc:
+            errors.append("%s: %s" % (url, exc))
+    raise ValueError("获取 IANA TLD 全量列表失败: %s" % "; ".join(errors))
+
+
+def _probe_tld_root_baseline(tld_name, timeout=3, root_servers=None, transport="udp", max_servers=5):
+    """探测单个 TLD 的根区委派并按多根服务器一致性求共识。"""
+    from netprobe.services.executors import collect_tld_root_probe
+
+    probe = collect_tld_root_probe(
+        tld_name,
+        timeout=timeout,
+        root_servers=root_servers,
+        transport=transport,
+        max_servers=max_servers,
+    )
+    outcomes = [item for item in (probe.get("outcomes") or []) if isinstance(item, dict)]
+    groups = {}
+    for item in outcomes:
+        if not item.get("success"):
+            continue
+        ns_tuple = tuple(
+            sorted({normalize_name(name) for name in (item.get("ns") or []) if normalize_name(name)})
+        )
+        if not ns_tuple:
+            continue
+        glue_tuple = tuple(
+            sorted({str(ip).strip() for ip in (item.get("glueIps") or []) if str(ip or "").strip()})
+        )
+        groups.setdefault(ns_tuple, []).append((str(item.get("server") or ""), glue_tuple))
+    if groups:
+        ns_tuple, entries = max(groups.items(), key=lambda pair: len(pair[1]))
+    else:
+        ns_tuple, entries = (), []
+    distinct_success_servers = sorted({server for server, _ in entries if server})
+    ns_names = list(ns_tuple)
+    glue_ips = sorted({ip for _, glue in entries for ip in glue})
+    ok = bool(len(distinct_success_servers) >= 2 and ns_names)
+    return {
+        "tld": tld_name,
+        "ok": ok,
+        "nsNames": ns_names,
+        "glueIps": glue_ips,
+        "successServerCount": len(distinct_success_servers),
+        "reason": "" if ok else (probe.get("reason") or "insufficient_consistent_root_servers"),
+    }
+
+
 def sync_tld_root_baselines(
     environment=DnsTrustDomain.ENV_PROD,
     tlds=None,
     root_servers=None,
     timeout=3,
     overwrite=True,
+    include_all_tlds=False,
+    tld_list_file="",
+    tld_list_url="",
+    root_zone_url="",
+    http_timeout=20,
+    max_workers=None,
+    max_servers=5,
+    limit=None,
 ):
     """从多台根服务器采集并保存 TLD 根区委派基线。
 
-    只接受至少 2 台根服务器一致返回的 NS/Glue，避免单台根服务器异常时写入错误基线。
+    默认只同步已启用受保护域名涉及的 TLD；传入 include_all_tlds=True 时，
+    先从 IANA 获取全球根区 TLD 全量列表，再逐个 TLD 向多台根服务器查询
+    ``<tld> NS``，只接受至少 2 台根服务器一致返回的 NS/Glue。
     """
-    from netprobe.services.executors import collect_tld_root_probe
-
     normalized_environment = str(environment or DnsTrustDomain.ENV_PROD).strip().lower()
     if normalized_environment not in {DnsTrustDomain.ENV_PROD, DnsTrustDomain.ENV_LAB}:
         raise ValueError("environment 仅支持 prod/lab")
     normalized_tlds = []
+    if include_all_tlds:
+        for item in fetch_all_tlds(
+            tld_list_url=tld_list_url,
+            root_zone_url=root_zone_url,
+            file_path=tld_list_file,
+            timeout=http_timeout,
+        ):
+            value = _normalize_tld_name(item)
+            if value and value not in normalized_tlds:
+                normalized_tlds.append(value)
     for item in tlds or []:
-        value = normalize_name(item)
+        value = _normalize_tld_name(item)
         if value and value not in normalized_tlds:
             normalized_tlds.append(value)
     if not normalized_tlds:
@@ -3918,22 +4075,57 @@ def sync_tld_root_baselines(
             tld_name = _root_tld_name(domain_value)
             if tld_name and tld_name not in normalized_tlds:
                 normalized_tlds.append(tld_name)
+    if not normalized_tlds:
+        raise ValueError("没有可同步的 TLD：受保护域名为空或 TLD 列表为空")
+    normalized_tlds = sorted(normalized_tlds)
+    if limit:
+        normalized_tlds = normalized_tlds[: max(1, int(limit))]
+
     egress_version = get_dnsrisk_egress_version()
     now = timezone.now()
+    transport = str(getattr(settings, "DNSRISK_TRACE_TRANSPORT", "udp") or "udp").strip().lower()
+    if max_workers is None:
+        max_workers = getattr(settings, "DNSRISK_TLD_SYNC_MAX_WORKERS", 8)
+    try:
+        workers = max(1, int(max_workers or 1))
+    except (TypeError, ValueError):
+        workers = 1
+
+    probe_results = []
+    if workers > 1 and len(normalized_tlds) > 1:
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            future_map = {
+                executor.submit(
+                    _probe_tld_root_baseline,
+                    tld_name,
+                    timeout=timeout,
+                    root_servers=root_servers,
+                    transport=transport,
+                    max_servers=max_servers,
+                ): tld_name
+                for tld_name in normalized_tlds
+            }
+            for future in as_completed(future_map):
+                probe_results.append(future.result())
+    else:
+        for tld_name in normalized_tlds:
+            probe_results.append(
+                _probe_tld_root_baseline(
+                    tld_name,
+                    timeout=timeout,
+                    root_servers=root_servers,
+                    transport=transport,
+                    max_servers=max_servers,
+                )
+            )
+    probe_results.sort(key=lambda item: item.get("tld") or "")
+
     results = []
-    for tld_name in normalized_tlds:
-        probe = collect_tld_root_probe(
-            tld_name,
-            timeout=timeout,
-            root_servers=root_servers,
-            transport=str(getattr(settings, "DNSRISK_TRACE_TRANSPORT", "udp") or "udp").strip().lower(),
-        )
-        outcomes = [item for item in (probe.get("outcomes") or []) if isinstance(item, dict)]
-        successful = [item for item in outcomes if item.get("success")]
-        ns_names = sorted({normalize_name(name) for item in successful for name in (item.get("ns") or []) if normalize_name(name)})
-        glue_ips = sorted({str(ip).strip() for item in successful for ip in (item.get("glueIps") or []) if str(ip or "").strip()})
-        distinct_success_servers = {item.get("server") for item in successful if item.get("server")}
-        ok = bool(len(distinct_success_servers) >= 2 and ns_names)
+    for item in probe_results:
+        tld_name = item["tld"]
+        ns_names = item["nsNames"]
+        glue_ips = item["glueIps"]
+        ok = item["ok"]
         if ok:
             baseline, created = DnsTrustTldBaseline.objects.get_or_create(
                 environment=normalized_environment,
@@ -3960,11 +4152,18 @@ def sync_tld_root_baselines(
                 "ok": ok,
                 "nsNames": ns_names,
                 "glueIps": glue_ips,
-                "successServerCount": len(distinct_success_servers),
-                "reason": "" if ok else (probe.get("reason") or "insufficient_root_servers"),
+                "successServerCount": item.get("successServerCount") or 0,
+                "reason": item.get("reason") or "",
             }
         )
-    return {"environment": normalized_environment, "egressVersion": egress_version, "results": results}
+    return {
+        "environment": normalized_environment,
+        "egressVersion": egress_version,
+        "total": len(normalized_tlds),
+        "succeeded": sum(1 for item in results if item["ok"]),
+        "failed": sum(1 for item in results if not item["ok"]),
+        "results": results,
+    }
 
 
 def submit_risk_feedback(

@@ -76,6 +76,19 @@
 
 基线会记录采集时的网络出口版本；如果网络出口变了，旧基线不再参与比较，避免把网络环境变化误判成风险。
 
+### 根区 TLD 委派基线同步
+
+默认只同步已启用受保护域名涉及到的 TLD。需要覆盖全球根区全部 TLD 时，使用：
+
+```bash
+python manage.py sync_tld_root_baselines --environment prod --scope all --timeout 2 --workers 8
+```
+
+- `--scope all`：先从 IANA `tlds-alpha-by-domain.txt` 获取全部 TLD（HTTP 失败时回退解析 IANA `root.zone`），再逐个 TLD 向多台根服务器查询 `<tld> NS`；
+- 至少 2 台根服务器返回一致的 NS 集合才会写入/更新基线；结果冲突或根服务器不足 2 台时跳过并报告失败；
+- 无外网环境可先下载 TLD 列表或 `root.zone`，用 `--tld-list-file` 指定本地文件；
+- 可用 `--limit N` 先做小批量冒烟测试。
+
 ### 第二步：探测
 
 系统会查询：

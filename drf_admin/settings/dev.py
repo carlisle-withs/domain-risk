@@ -412,6 +412,10 @@ DNSRISK_DEFAULT_RESOLVER_POOL = [
     if item.strip()
 ]
 DNSRISK_DISPATCH_MAX_WORKERS = int(os.getenv('DNSRISK_DISPATCH_MAX_WORKERS', '32'))
+# 根区 TLD 全量基线同步：并发探测 TLD 数与 IANA 列表地址
+DNSRISK_TLD_SYNC_MAX_WORKERS = int(os.getenv('DNSRISK_TLD_SYNC_MAX_WORKERS', '8'))
+DNSRISK_IANA_TLD_LIST_URL = os.getenv('DNSRISK_IANA_TLD_LIST_URL', 'https://data.iana.org/TLD/tlds-alpha-by-domain.txt').strip()
+DNSRISK_IANA_ROOT_ZONE_URL = os.getenv('DNSRISK_IANA_ROOT_ZONE_URL', 'https://www.internic.net/domain/root.zone').strip()
 # SQLite（local_demo/测试）下本地扫描线程上限：探测线程只做网络探测、不写库，不需要强制单线程
 DNSRISK_SQLITE_MAX_WORKERS = int(os.getenv('DNSRISK_SQLITE_MAX_WORKERS', '32'))
 DNSRISK_TRUST_BUILD_MAX_WORKERS = int(os.getenv('DNSRISK_TRUST_BUILD_MAX_WORKERS', '2'))

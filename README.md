@@ -167,6 +167,16 @@ bash deploy/remote/start_remote_stack.sh
 bash deploy/remote/install_remote_guard.sh   # 可选：crontab 守护
 ```
 
+### 根区 TLD 委派基线同步
+
+默认只同步受保护域名涉及的 TLD；覆盖全球根区全部 TLD 时使用 `--scope all`：
+
+```bash
+python manage.py sync_tld_root_baselines --environment prod --scope all --timeout 2 --workers 8
+```
+
+`--scope all` 从 IANA TLD 列表（失败回退解析 `root.zone`）枚举全部 TLD，再逐一向多台根服务器查询 `<tld> NS`，至少 2 台根服务器返回一致 NS 才写入基线。无外网环境可用 `--tld-list-file` 指定本地列表文件。
+
 ## 测试
 
 ```bash
