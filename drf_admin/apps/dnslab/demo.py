@@ -596,6 +596,8 @@ def _result_detected_at(row, risk_type):
     for item in row.evidence.get("verdicts") or []:
         if item.get("riskType") != risk_type:
             continue
+        if item.get("status") not in (None, "", "suspicious"):
+            continue
         detected_at = parse_datetime(str(item.get("detectedAt") or ""))
         if detected_at:
             return detected_at
@@ -1251,8 +1253,11 @@ def _matching_verdict(row, risk_type):
     if not row:
         return {}
     for item in row.evidence.get("verdicts") or []:
-        if item.get("riskType") == risk_type:
-            return item
+        if item.get("riskType") != risk_type:
+            continue
+        if item.get("status") not in (None, "", "suspicious"):
+            continue
+        return item
     return {}
 
 

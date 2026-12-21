@@ -435,6 +435,9 @@ def _build_dns_events(since, environment, protocol_code, regions, nodes):
         risk_rows = []
         for verdict in verdicts:
             risk_type = verdict.get("riskType") or ""
+            verdict_status = verdict.get("status")
+            if verdict_status not in (None, "", "suspicious"):
+                continue
             if risk_type in DNS_SUPPORTED_RISKS:
                 risk_rows.append(verdict)
         if not risk_rows:

@@ -1735,14 +1735,15 @@ def _highest_severity(verdicts):
 
 def _serialize_verdict_summary(verdict):
     method_code = get_method_code_by_risk(verdict.risk_type)
+    suspicious = verdict.status == DnsRiskVerdictLatest.STATUS_SUSPICIOUS
     return {
         "riskType": verdict.risk_type,
         "methodCode": method_code,
         "methodLabel": get_method_label_by_code(method_code),
         "status": verdict.status,
-        "severity": verdict.severity,
-        "confidenceTier": get_risk_confidence_tier(verdict.risk_type),
-        "confidenceLabel": get_risk_confidence_label(verdict.risk_type),
+        "severity": verdict.severity if suspicious else "",
+        "confidenceTier": get_risk_confidence_tier(verdict.risk_type) if suspicious else "",
+        "confidenceLabel": get_risk_confidence_label(verdict.risk_type) if suspicious else "",
         "summary": verdict.summary_message,
         "detectedAt": verdict.detected_at.isoformat() if verdict.detected_at else None,
         "snapshotId": verdict.snapshot_id,
@@ -1777,10 +1778,28 @@ def _build_suspicious_result_summary(suspicious_verdicts):
     )
 
 
-def _build_scan_result_defaults(job, host, snapshot, result_payload, suspicious_verdicts, insufficient_verdicts=None):
+def _build_scan_result_defaults(job, host, snapshot, result_payload, suspicious_verdicts, insufficient_verdicts=None, all_verdicts=None):
     suspicious_risk_types = [verdict.risk_type for verdict in suspicious_verdicts]
     insufficient_verdicts = list(insufficient_verdicts or [])
     insufficient_risk_types = [verdict.risk_type for verdict in insufficient_verdicts]
+    if all_verdicts is None:
+        all_verdicts = list(suspicious_verdicts) + insufficient_verdicts
+    all_verdicts = list(all_verdicts)
+    verdict_order = {risk_type: index for index, risk_type in enumerate(STABLE_BATCH_RISKS)}
+    status_order = {
+        DnsRiskVerdictLatest.STATUS_SUSPICIOUS: 0,
+        DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE: 1,
+        DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE: 2,
+        DnsRiskVerdictLatest.STATUS_NORMAL: 3,
+        DnsRiskVerdictLatest.STATUS_ERROR: 4,
+    }
+    all_verdicts.sort(
+        key=lambda item: (
+            status_order.get(item.status, 9),
+            verdict_order.get(item.risk_type, len(verdict_order)),
+            item.risk_type,
+        )
+    )
     insufficient_baseline_verdicts = [
         item for item in insufficient_verdicts
         if item.status == DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE
@@ -1831,7 +1850,9 @@ def _build_scan_result_defaults(job, host, snapshot, result_payload, suspicious_
                 "fqdn": host.fqdn,
                 "resolver": job.resolver_ip,
                 "queryPlan": snapshot.query_plan if snapshot else [],
-                "verdicts": [_serialize_verdict_summary(item) for item in suspicious_verdicts],
+                "verdicts": [_serialize_verdict_summary(item) for item in all_verdicts],
+                "suspiciousRiskTypes": suspicious_risk_types,
+                "normalRiskTypes": [item.risk_type for item in all_verdicts if item.status == DnsRiskVerdictLatest.STATUS_NORMAL],
                 "insufficientBaselineRiskTypes": [item.risk_type for item in insufficient_baseline_verdicts],
                 "insufficientBaselineReasons": sorted(
                     {
@@ -2010,25 +2031,26 @@ def _persist_scan_host_result(job, host, result_payload):
             timeout_seconds=job.timeout_seconds,
             allowed_risks=STABLE_BATCH_RISKS,
         )
-        suspicious_verdicts = list(
+        all_verdicts = list(
             DnsRiskVerdictLatest.objects.filter(
                 host=host,
                 snapshot=snapshot,
                 risk_type__in=STABLE_BATCH_RISKS,
-                status=DnsRiskVerdictLatest.STATUS_SUSPICIOUS,
             ).order_by("risk_type")
         )
-        insufficient_verdicts = list(
-            DnsRiskVerdictLatest.objects.filter(
-                host=host,
-                snapshot=snapshot,
-                risk_type__in=STABLE_BATCH_RISKS,
-                status__in=[
-                    DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE,
-                    DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE,
-                ],
-            ).order_by("risk_type")
-        )
+        suspicious_verdicts = [
+            item for item in all_verdicts
+            if item.status == DnsRiskVerdictLatest.STATUS_SUSPICIOUS
+        ]
+        insufficient_verdicts = [
+            item for item in all_verdicts
+            if item.status in {
+                DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE,
+                DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE,
+            }
+        ]
+    else:
+        all_verdicts = []
     defaults = _build_scan_result_defaults(
         job,
         host,
@@ -2036,6 +2058,7 @@ def _persist_scan_host_result(job, host, result_payload):
         result_payload,
         suspicious_verdicts,
         insufficient_verdicts=insufficient_verdicts,
+        all_verdicts=all_verdicts,
     )
     confidence_tier = get_highest_confidence_tier([item.risk_type for item in suspicious_verdicts])
     _upsert_scan_result(job, host, defaults)

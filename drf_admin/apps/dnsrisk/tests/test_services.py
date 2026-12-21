@@ -1427,6 +1427,90 @@ class DnsRiskServicesTestCase(TestCase):
         self.assertIn("record_deletion", result.risk_types)
         self.assertIn("需复核 DNS 异常", result.summary_message)
 
+    def _fake_normal_dns_result(self, target, options):
+        record = {
+            "step_index": 1,
+            "repeat_index": 1,
+            "query_name": target,
+            "query_type": "A",
+            "transport": "udp",
+            "server_mode": "resolver",
+            "section": "answer",
+            "rrname": target,
+            "rrtype": "A",
+            "rrvalue": "1.1.1.1",
+            "ttl": 300,
+            "value_kind": "ip",
+            "ip_class": "public",
+            "raw_line": "%s 300 IN A 1.1.1.1" % target,
+        }
+        return {
+            "success": True,
+            "status": "success",
+            "resolved_target": "1.1.1.1",
+            "latency_ms": 5.0,
+            "error_code": "",
+            "error_message": "",
+            "raw_payload": {},
+            "detail": {
+                "observation_payload": {
+                    "fqdn": target,
+                    "host_id": options.get("hostId"),
+                    "zone_domain": "example.com",
+                    "resolver_ip": "8.8.8.8",
+                    "server_mode": "resolver",
+                    "compare_with_trust": True,
+                    "status": "success",
+                    "summary_message": "NOERROR / answers=1",
+                    "latency_ms": 5.0,
+                    "rcode": "NOERROR",
+                    "error_code": "",
+                    "error_kind": "",
+                    "query_plan": options["query_plan"],
+                    "raw_output": "",
+                    "flags": {},
+                    "records": [record],
+                    "unique_ip_set": ["1.1.1.1"],
+                    "records_step_outcomes": [],
+                }
+            },
+        }
+
+    def test_run_scan_job_sync_includes_normal_verdicts_in_evidence(self):
+        job = create_scan_job(environment="prod", host_ids=[self.host.id], auto_start=False)
+        with mock.patch(
+            "netprobe.services.executors.execute_dns_probe",
+            side_effect=lambda target, options, region=None, node=None: self._fake_normal_dns_result(target, options),
+        ):
+            run_scan_job_sync(job.id)
+
+        result = DnsBatchScanResult.objects.get(job=job, host=self.host)
+        self.assertEqual(result.status, DnsBatchScanResult.STATUS_NORMAL)
+        verdicts = result.evidence["verdicts"]
+        self.assertEqual(len(verdicts), 7)
+        self.assertTrue(all(item["status"] == DnsRiskVerdictLatest.STATUS_NORMAL for item in verdicts))
+        self.assertEqual(result.evidence["suspiciousRiskTypes"], [])
+        self.assertEqual(len(result.evidence["normalRiskTypes"]), 7)
+
+    def test_run_scan_job_sync_includes_insufficient_verdicts_in_evidence(self):
+        missing_domain = DnsTrustDomain.objects.create(domain="missing.example", environment="prod")
+        missing_host = DnsTrustHost.objects.create(domain=missing_domain, fqdn="www.missing.example")
+        job = create_scan_job(environment="prod", host_ids=[missing_host.id], auto_start=False)
+        with mock.patch(
+            "netprobe.services.executors.execute_dns_probe",
+            side_effect=lambda target, options, region=None, node=None: self._fake_normal_dns_result(target, options),
+        ):
+            run_scan_job_sync(job.id)
+
+        result = DnsBatchScanResult.objects.get(job=job, host=missing_host)
+        self.assertEqual(result.status, DnsBatchScanResult.STATUS_INSUFFICIENT_BASELINE)
+        verdicts = result.evidence["verdicts"]
+        self.assertEqual(len(verdicts), 7)
+        statuses = {item["status"] for item in verdicts}
+        self.assertIn(DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE, statuses)
+        self.assertIn(DnsRiskVerdictLatest.STATUS_NORMAL, statuses)
+        self.assertTrue(any(item["summary"] for item in verdicts))
+
     def test_run_scan_job_records_verdicts_only_on_the_hosts_of_the_job(self):
         # 生产环境和靶场各有一台同名主机 www.example.com。任务指定的是靶场那台，
         # 判定不能因为按域名查找而记到生产主机上
