@@ -227,7 +227,7 @@ class DnsLabDemoFlowTestCase(TestCase):
         self.assertEqual(payload["status"], DnsLabDemoRun.STATUS_FAILED)
 
     def test_poll_demo_run_marks_completed_after_all_risks_detected(self):
-        domain, host, assignment = self._create_host_assignment("demo-video-0007.test", "empty_answer")
+        domain, host, assignment = self._create_host_assignment("demo-video-0007.tlddel", "tld_deleted")
         run = self._create_run([assignment])
         profile = DnsOwnershipMonitorProfile.objects.create(
             name="demo monitor",
@@ -240,7 +240,7 @@ class DnsLabDemoFlowTestCase(TestCase):
         fired_at = timezone.now() - timedelta(seconds=30)
         DnsLabDemoMutationEvent.objects.create(
             demo_run=run,
-            risk_type="empty_answer",
+            risk_type="tld_deleted",
             sequence_no=1,
             planned_at=fired_at,
             fired_at=fired_at,
@@ -271,10 +271,10 @@ class DnsLabDemoFlowTestCase(TestCase):
             snapshot=snapshot,
             status=DnsBatchScanResult.STATUS_SUSPICIOUS,
             suspicious_count=1,
-            summary_message="发现 empty_answer",
+            summary_message="发现 tld_deleted",
             rcode="NOERROR",
-            risk_types_text=json.dumps(["empty_answer"]),
-            evidence_text=json.dumps({"verdicts": [{"riskType": "empty_answer", "detectedAt": timezone.now().isoformat()}]}),
+            risk_types_text=json.dumps(["tld_deleted"]),
+            evidence_text=json.dumps({"verdicts": [{"riskType": "tld_deleted", "detectedAt": timezone.now().isoformat()}]}),
         )
 
         with mock.patch("dnslab.demo.run_due_monitor_profiles", return_value={"triggeredCount": 0}), mock.patch(

@@ -85,7 +85,7 @@ const localStepDefinitions = [
     stepNo: 3,
     title: "逐方法模块命中确认",
     testStep:
-      "逐个核对 7 种风险发现方法模块是否均有命中样例，记录每个方法的命中条数。",
+      "逐个核对 8 种风险发现方法模块是否均有命中样例，记录每个方法的命中条数。",
     expectedResult:
       "7 个方法模块均有命中样例（或记录未命中原因），可见 methodCode 与命中数。"
   },
@@ -248,9 +248,9 @@ const executionRows = computed<Gn0003ExecutionRow[]>(() => {
     },
     {
       stepNo: 2,
-      title: "七类风险正例 210 次注入",
+      title: "六类风险正例 210 次注入",
       testStep:
-        "依次选择 DNS-RISK-01~DNS-RISK-07 七类风险正例场景，每类执行 30 次风险注入，共执行 210 次风险模拟。",
+        "依次选择 DNS-RISK-01~DNS-RISK-06 六类风险正例场景，每类执行 35 次风险注入，共执行 210 次风险模拟。",
       expectedResult: "靶场完成 210 次风险注入并生成注入记录，记录风险类型、目标对象和注入时间。",
       source: "backend",
       state:
@@ -259,7 +259,7 @@ const executionRows = computed<Gn0003ExecutionRow[]>(() => {
           id: -2,
           stepNo: 2,
           stepCode: "risk_injection_review",
-          title: "七类风险正例 210 次注入",
+          title: "六类风险正例 210 次注入",
           testStep: "",
           expectedResult: "",
           status: "pending",
@@ -504,7 +504,7 @@ function detailSectionsForLocalRow(row: Gn0003LocalExecutionRow): StepDetailSect
       },
       {
         title: "逐方法模块命中明细",
-        caption: "逐个核对 7 种风险发现方法模块的命中样例条数。",
+        caption: "逐个核对 8 种风险发现方法模块的命中样例条数。",
         tone: "neutral",
         lines: methodPanels.value.length
           ? methodPanels.value.map((method) => `${method.label} · ${method.hits.length} 条`)
@@ -579,7 +579,7 @@ function detailSectionsForLocalRow(row: Gn0003LocalExecutionRow): StepDetailSect
       tone: "neutral",
       lines: [
         "可查看本次测试批次的逐方法模块命中、methodCodes 分布和样本方法证据。",
-        "7 种风险发现方法模块均有命中样例或已记录未命中原因。",
+        "8 种风险发现方法模块均有命中样例或已记录未命中原因。",
         "有效方法种类数不少于 3 种，满足 GN-0003 通过条件。"
       ]
     }

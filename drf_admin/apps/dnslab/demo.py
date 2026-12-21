@@ -30,6 +30,7 @@ from dnsrisk.models import (
     DnsTrustDomain,
     DnsTrustHost,
     DnsTrustRecordBaseline,
+    DnsTrustTldBaseline,
 )
 from dnsrisk.services import (
     create_monitor_profile,
@@ -39,13 +40,13 @@ from dnsrisk.services import (
     normalize_name,
     run_due_monitor_profiles,
 )
-from dnsrisk.services import create_scan_job
+from dnsrisk.services import create_scan_job, get_dnsrisk_egress_version
 from dnslab.services import get_status_payload
 
 
 DEMO_HOST_COUNT = 200
 DEMO_ABNORMAL_HOSTS_PER_RISK = 3
-DEMO_NORMAL_HOST_COUNT = 179
+DEMO_NORMAL_HOST_COUNT = 182
 DEMO_PULSE_INTERVAL_SECONDS = 15
 DEMO_MONITOR_INTERVAL_SECONDS = 30
 DEMO_MONITOR_CONCURRENCY = 8
@@ -61,22 +62,24 @@ DEMO_DOMAIN_PREFIX = "demo-video"
 DEMO_DYNAMIC_RISKS = [
     "unreach",
     "no_service",
-    "refused",
-    "empty_answer",
-    "record_deletion",
+    "tld_deleted",
+    "tld_tampered",
     "ns_ip_hijack",
     "ns_name_hijack",
 ]
 
 DEMO_RISK_LABELS = {
     "normal": "正常域名",
-    "unreach": "根服务器网络不可达",
-    "no_service": "根服务器服务不可用",
-    "refused": "顶级域服务器拒绝服务",
-    "empty_answer": "顶级域服务器空应答",
-    "record_deletion": "顶级域服务器删除主域名",
-    "ns_ip_hijack": "重要域服务器篡改NS地址",
-    "ns_name_hijack": "重要域服务器篡改NS记录",
+    "unreach": "根服务孤立/致盲：根服务器网络不可达",
+    "no_service": "根服务孤立/致盲：根服务器服务不可用",
+    "tld_deleted": "顶级域消失：根区顶级域被删除",
+    "tld_tampered": "顶级域消失：根区顶级域被篡改",
+    "ns_ip_hijack": "重要域名劫持：NS 地址被篡改",
+    "ns_name_hijack": "重要域名劫持：NS 名称被篡改",
+    # 历史数据兼容标签
+    "refused": "顶级域服务器拒绝服务（历史）",
+    "empty_answer": "顶级域服务器空应答（历史）",
+    "record_deletion": "顶级域服务器删除主域名（历史）",
 }
 
 DEMO_ROLE_WEB = "web"
@@ -86,6 +89,8 @@ DEMO_ROLE_APEX = "apex"
 DEMO_ROLE_BY_RISK = {
     "unreach": DEMO_ROLE_WEB,
     "no_service": DEMO_ROLE_WEB,
+    "tld_deleted": DEMO_ROLE_WEB,
+    "tld_tampered": DEMO_ROLE_WEB,
     "refused": DEMO_ROLE_WEB,
     "empty_answer": DEMO_ROLE_WEB,
     "record_deletion": DEMO_ROLE_WEB,
@@ -114,11 +119,10 @@ MIDTERM_REVIEW_METHOD_THRESHOLD = 3
 MIDTERM_RISK_CASES = [
     ("DNS-RISK-01", "unreach", "根服务器网络不可达"),
     ("DNS-RISK-02", "no_service", "根服务器服务不可用"),
-    ("DNS-RISK-03", "refused", "顶级域服务器拒绝服务"),
-    ("DNS-RISK-04", "empty_answer", "顶级域服务器空应答"),
-    ("DNS-RISK-05", "record_deletion", "顶级域服务器删除主域名"),
-    ("DNS-RISK-06", "ns_ip_hijack", "重要域服务器篡改NS地址"),
-    ("DNS-RISK-07", "ns_name_hijack", "重要域服务器篡改NS记录"),
+    ("DNS-RISK-03", "tld_deleted", "根区顶级域被删除"),
+    ("DNS-RISK-04", "tld_tampered", "根区顶级域被篡改"),
+    ("DNS-RISK-05", "ns_ip_hijack", "重要域服务器篡改NS地址"),
+    ("DNS-RISK-06", "ns_name_hijack", "重要域服务器篡改NS记录"),
 ]
 
 MIDTERM_NEGATIVE_CASES = [
@@ -132,6 +136,7 @@ MIDTERM_NEGATIVE_CASES = [
 MIDTERM_METHOD_MODULES = OrderedDict(
     [
         ("availability_baseline_validation", "可用性探测"),
+        ("root_tld_delegation_validation", "根区顶级域委派校验"),
         ("latency_distribution_analysis", "延迟分布分析"),
         ("answer_compare", "应答内容比对"),
         ("route_path_analysis", "路由路径分析"),
@@ -153,7 +158,7 @@ MIDTERM_REVIEW_STEP_DEFINITIONS = [
         "stepNo": 2,
         "stepCode": "risk_injection_review",
         "title": "执行风险注入与自动评审",
-        "testStep": "对 7 类风险分别执行 30 次风险注入，共 210 次风险注入，并记录每次风险注入时间。",
+        "testStep": "对 6 类风险分别执行 35 次风险注入，共 210 次风险注入，并记录每次风险注入时间。",
         "expectedResult": "完成 210 次风险注入并开始自动评审，首末注入时间和处理进度可追踪。",
     },
     {
@@ -194,8 +199,14 @@ def _demo_seed(seed=""):
     return value or uuid4().hex[:12]
 
 
-def _demo_domain(index):
-    return "%s-%04d.test" % (DEMO_DOMAIN_PREFIX, int(index))
+def _demo_domain(index, risk_type="normal"):
+    if risk_type == "tld_deleted":
+        tld = "tlddel"
+    elif risk_type == "tld_tampered":
+        tld = "tldtamper"
+    else:
+        tld = "test"
+    return "%s-%04d.%s" % (DEMO_DOMAIN_PREFIX, int(index), tld)
 
 
 def _demo_role_fqdn(domain_name, role):
@@ -224,6 +235,8 @@ def _midterm_method_codes_for_risk(risk_type):
     mapping = {
         "unreach": ["availability_baseline_validation", "route_path_analysis", "composite_judgement"],
         "no_service": ["availability_baseline_validation", "composite_judgement"],
+        "tld_deleted": ["root_tld_delegation_validation", "answer_compare", "composite_judgement"],
+        "tld_tampered": ["root_tld_delegation_validation", "answer_compare", "composite_judgement"],
         "refused": ["availability_baseline_validation", "answer_compare", "composite_judgement"],
         "empty_answer": ["availability_baseline_validation", "answer_compare", "composite_judgement"],
         "record_deletion": ["availability_baseline_validation", "answer_compare", "resolution_path_analysis", "composite_judgement"],
@@ -360,7 +373,7 @@ def _build_demo_assignments(seed):
                 target_risk = risk_type
                 break
         role = _risk_role(target_risk)
-        domain_name = _demo_domain(index)
+        domain_name = _demo_domain(index, target_risk)
         assignments.append(
             {
                 "index": index,
@@ -541,6 +554,28 @@ def _upsert_demo_trust_objects(assignments):
             ]
         )
     DnsTrustRecordBaseline.objects.bulk_create(baselines, batch_size=1000)
+
+    # 确保靶场 lab 环境存在 TLD 根区基线，覆盖演示域名用到的 TLD
+    lab_tlds = {"test", "tlddel", "tldtamper"}
+    for domain_name in domain_names:
+        labels = normalize_name(domain_name).split(".")
+        if labels and labels[-1]:
+            lab_tlds.add(labels[-1])
+    now = timezone.now()
+    egress_version = get_dnsrisk_egress_version()
+    for tld_name in sorted(lab_tlds):
+        DnsTrustTldBaseline.objects.update_or_create(
+            environment=DnsTrustDomain.ENV_LAB,
+            tld=tld_name,
+            defaults={
+                "ns_names_text": json_dumps(["ns1.%s" % tld_name], []),
+                "glue_ips_text": json_dumps([STATIC_IPS["lab_tld"]], []),
+                "egress_version": egress_version,
+                "captured_at": now,
+                "enabled": True,
+                "notes": "由 DNS Threat Lab 运维演示导入",
+            },
+        )
 
     selected_host_ids = []
     for item in assignments:
@@ -1369,7 +1404,7 @@ def _case_detail_payloads(run, risk_types):
 
 
 def _case1_summary(run, statuses, details_by_risk):
-    case_risks = ["unreach", "no_service", "refused"]
+    case_risks = ["unreach", "no_service", "tld_deleted", "tld_tampered"]
     abnormal_risks = [risk for risk in case_risks if _is_case_abnormal(statuses.get(risk))]
     affected = len(abnormal_risks)
     all_details = [
@@ -1726,11 +1761,27 @@ def _event_summary(event):
     }
 
 
+def _sync_demo_tld_dynamic_states(run=None, reset=False):
+    from dnslab import services as lab_services
+
+    state = lab_services.load_state()
+    dynamic_states = state.setdefault("dynamic_states", {})
+    active_risks = set()
+    if not reset and run is not None:
+        active_risks = {str(item.get("currentRisk") or "") for item in (run.assignments or [])}
+    dynamic_states["tld_deleted"] = "tld_deleted" in active_risks
+    dynamic_states["tld_tampered"] = "tld_tampered" in active_risks
+    lab_services.save_state(state)
+    return lab_services, state
+
+
 def _reload_demo_runtime(run_id, events):
     from dnslab import services as lab_services
 
     try:
-        lab_services.regenerate_artifacts()
+        run = DnsLabDemoRun.objects.filter(pk=run_id).first()
+        lab_services, state = _sync_demo_tld_dynamic_states(run)
+        lab_services.regenerate_artifacts(state["scale"], state=state)
         if lab_services.is_running():
             lab_services.restart_resolver()
         for event in events:
@@ -1834,7 +1885,8 @@ def cancel_demo_run(run_id=None, reason="演示已取消", suppress_artifact_rel
     if not suppress_artifact_reload:
         from dnslab import services as lab_services
 
-        lab_services.regenerate_artifacts()
+        lab_services, lab_state = _sync_demo_tld_dynamic_states(None, reset=True)
+        lab_services.regenerate_artifacts(lab_state["scale"], state=lab_state)
         if lab_services.is_running():
             lab_services.restart_resolver()
         lab_services.append_event("demo_cancel", reason[:255], extra={"demoRunId": run.id})
@@ -1896,7 +1948,8 @@ def create_demo_run(seed="", schedule_poll=True):
     from dnslab import services as lab_services
     from dnslab.tasks import fire_demo_mutation_event_task, poll_demo_run_task
 
-    lab_services.regenerate_artifacts()
+    lab_services, lab_state = _sync_demo_tld_dynamic_states(None, reset=True)
+    lab_services.regenerate_artifacts(lab_state["scale"], state=lab_state)
     if lab_services.is_running():
         lab_services.restart_resolver()
     lab_services.append_event(
@@ -1927,9 +1980,9 @@ def trigger_case_demo_run(case_id="both", seed="", passive_clues=None):
         run_payload = create_demo_run(seed=seed)
         run = get_demo_run(run_payload["id"])
     risk_map = {
-        "case1": ["unreach", "no_service", "refused"],
+        "case1": ["unreach", "no_service", "tld_deleted", "tld_tampered"],
         "case2": ["ns_ip_hijack", "ns_name_hijack"],
-        "both": ["unreach", "no_service", "refused", "ns_ip_hijack", "ns_name_hijack"],
+        "both": ["unreach", "no_service", "tld_deleted", "tld_tampered", "ns_ip_hijack", "ns_name_hijack"],
     }
     normalized_case_id = case_id if case_id in risk_map else "both"
     _save_case_input(run, normalized_case_id, passive_clues or [])
@@ -2000,7 +2053,7 @@ def _apply_demo_run_status_rules(run):
         return {"riskTimeline": _build_active_detection_timeline(run)}
     timeline = _build_active_detection_timeline(run)
     if timeline and all(item.get("status") == "detected" for item in timeline):
-        _finish_demo_run(run, DnsLabDemoRun.STATUS_COMPLETED, "动态演示已完成：7 类风险均已检测命中")
+        _finish_demo_run(run, DnsLabDemoRun.STATUS_COMPLETED, "动态演示已完成：6 类风险均已检测命中")
         return {"riskTimeline": _build_active_detection_timeline(get_demo_run(run.id))}
     overdue = [item for item in timeline if item.get("status") == "overdue"]
     if overdue:
@@ -2901,10 +2954,11 @@ def _midterm_step_five_result(run):
         for item in _midterm_positive_distribution(run)
     }
     record_count = DnsMidtermReviewSample.objects.filter(review_run=run, sample_kind=DnsMidtermReviewSample.KIND_POSITIVE).count()
+    expected_distribution = _midterm_positive_sample_distribution()
     consistency = {
         "processedEqualsTotal": statistics["processedSamples"] == statistics["totalSamples"],
         "outcomeEqualsProcessed": (statistics["tp"] + statistics["tn"] + statistics["fp"] + statistics["fn"]) == statistics["processedSamples"],
-        "positiveDistributionOk": all(positive_distribution.get(risk_type) == 30 for _, risk_type, _label in MIDTERM_RISK_CASES),
+        "positiveDistributionOk": all(positive_distribution.get(risk_type) == expected_distribution.get(risk_type) for _, risk_type, _label in MIDTERM_RISK_CASES),
         "negativeCountOk": statistics["negativeSamples"] == MIDTERM_REVIEW_NEGATIVE_CASE_COUNT,
         "recordCountMatches": record_count == MIDTERM_REVIEW_POSITIVE_SAMPLE_COUNT,
     }

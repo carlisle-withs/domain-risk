@@ -68,7 +68,7 @@ const dashboardCards = computed(() => [
   {
     label: "样本进度",
     value: displayStats.value ? `${displayStats.value.processedSamples}/${displayStats.value.totalSamples}` : `0/${TOTAL_SAMPLE_COUNT}`,
-    hint: "7 类风险 x 每类 30 次 + 5 类负例"
+    hint: "6 类风险 x 每类 35 次 + 5 类负例"
   },
   {
     label: "平均发现时间",
@@ -251,7 +251,7 @@ function stepFiveConsistencyRows(step: DnsMidtermReviewStepRecord) {
   return [
     { label: "处理样本数与总样本数一致", passed: Boolean(checks.processedEqualsTotal) },
     { label: "TP/TN/FP/FN 总和与已处理样本一致", passed: Boolean(checks.outcomeEqualsProcessed) },
-    { label: "7 类风险正例分布完整", passed: Boolean(checks.positiveDistributionOk) },
+    { label: "6 类风险正例分布完整", passed: Boolean(checks.positiveDistributionOk) },
     { label: "负例数量符合预期", passed: Boolean(checks.negativeCountOk) },
     { label: "风险发现记录数量与样本一致", passed: Boolean(checks.recordCountMatches) }
   ];
@@ -722,7 +722,7 @@ function openHistoryRun(runId: number) {
     <section v-if="displayRiskTimelinessStats.length" class="detail-panel">
       <div class="panel-heading">
         <h2>发现时效统计</h2>
-        <el-tag type="info">按 7 类风险与总体统计</el-tag>
+        <el-tag type="info">按 6 类风险与总体统计</el-tag>
       </div>
       <el-table :data="displayRiskTimelinessStats" size="small">
         <el-table-column prop="riskType" label="风险类型" min-width="160" />

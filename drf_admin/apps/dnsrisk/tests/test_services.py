@@ -128,7 +128,7 @@ class DnsRiskServicesTestCase(TestCase):
             .values("risk_type")
             .annotate(total=models.Count("id"))
         }
-        self.assertEqual(set(positive_distribution.values()), {30})
+        self.assertEqual(set(positive_distribution.values()), {35})
         negative_distribution = {
             item["risk_label"]: item["total"]
             for item in DnsMidtermReviewSample.objects.filter(review_run=run, sample_kind=DnsMidtermReviewSample.KIND_NEGATIVE)
@@ -204,9 +204,9 @@ class DnsRiskServicesTestCase(TestCase):
         self.assertEqual(len(payload["samples"]), 215)
         self.assertEqual({item["id"] for item in payload["testItems"]}, {"GN-0001", "XL-0002", "GN-0003"})
         self.assertEqual(len(payload["rounds"]), MIDTERM_REVIEW_ROUND_COUNT)
-        self.assertEqual(len(payload["riskTimelinessStats"]), 7)
+        self.assertEqual(len(payload["riskTimelinessStats"]), 6)
         self.assertEqual(len(payload["negativeCaseStats"]), 5)
-        self.assertEqual(len(payload["methodModuleSummary"]), 7)
+        self.assertEqual(len(payload["methodModuleSummary"]), 8)
         self.assertEqual(len(payload["reviewChecklist"]), 4)
         negative_sample = next(item for item in payload["samples"] if item["sampleKind"] == DnsMidtermReviewSample.KIND_NEGATIVE)
         self.assertEqual(negative_sample["filterStatus"], DnsMidtermReviewSample.FILTER_STATUS_FILTERED)

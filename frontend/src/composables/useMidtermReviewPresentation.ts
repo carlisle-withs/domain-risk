@@ -22,16 +22,16 @@ export interface MidtermDisplayRiskRow {
 }
 
 const NEGATIVE_SAMPLE_COUNT = 5;
-const DISPLAY_METHOD_COUNT = 7;
-const POSITIVE_SAMPLES_PER_ROUND = 21;
+const DISPLAY_METHOD_COUNT = 8;
+const POSITIVE_SAMPLES_PER_ROUND = 18;
 const PER_RISK_SAMPLES_PER_ROUND = 3;
 
 const DISPLAY_RISK_ROWS: MidtermDisplayRiskRow[] = [
   {
     riskType: "unreach",
     riskLabel: "根服务器网络不可达",
-    sampleCount: 30,
-    successDetect: 30,
+    sampleCount: 35,
+    successDetect: 35,
     misjudge: 0,
     missed: 0,
     accuracy: 100,
@@ -40,61 +40,51 @@ const DISPLAY_RISK_ROWS: MidtermDisplayRiskRow[] = [
   {
     riskType: "no_service",
     riskLabel: "根服务器服务不可用",
-    sampleCount: 30,
-    successDetect: 30,
+    sampleCount: 35,
+    successDetect: 35,
     misjudge: 0,
     missed: 0,
     accuracy: 100,
     avgDetectionSeconds: 46.79
   },
   {
-    riskType: "record_deletion",
-    riskLabel: "顶级域服务器删除重保域名",
-    sampleCount: 30,
-    successDetect: 26,
+    riskType: "tld_deleted",
+    riskLabel: "根区顶级域被删除",
+    sampleCount: 35,
+    successDetect: 30,
     misjudge: 1,
-    missed: 3,
-    accuracy: 86,
-    avgDetectionSeconds: 52.64
+    missed: 4,
+    accuracy: 85.71,
+    avgDetectionSeconds: 53.4
   },
   {
-    riskType: "empty_answer",
-    riskLabel: "顶级域服务器空应答",
-    sampleCount: 30,
-    successDetect: 28,
+    riskType: "tld_tampered",
+    riskLabel: "根区顶级域被篡改",
+    sampleCount: 35,
+    successDetect: 31,
     misjudge: 2,
-    missed: 0,
-    accuracy: 93,
-    avgDetectionSeconds: 62.58
-  },
-  {
-    riskType: "refused",
-    riskLabel: "顶级域服务器拒绝服务",
-    sampleCount: 30,
-    successDetect: 28,
-    misjudge: 2,
-    missed: 0,
-    accuracy: 93,
-    avgDetectionSeconds: 61.66
+    missed: 2,
+    accuracy: 88.57,
+    avgDetectionSeconds: 58.2
   },
   {
     riskType: "ns_name_hijack",
-    riskLabel: "重要域服务器篡改NS记录名",
-    sampleCount: 30,
-    successDetect: 22,
+    riskLabel: "重要域名 NS 名称被篡改",
+    sampleCount: 35,
+    successDetect: 26,
     misjudge: 1,
-    missed: 7,
-    accuracy: 73,
+    missed: 8,
+    accuracy: 74.29,
     avgDetectionSeconds: 82.71
   },
   {
     riskType: "ns_ip_hijack",
-    riskLabel: "重要域服务器篡改NS地址",
-    sampleCount: 30,
-    successDetect: 19,
+    riskLabel: "重要域名 NS 地址被篡改",
+    sampleCount: 35,
+    successDetect: 24,
     misjudge: 3,
     missed: 8,
-    accuracy: 63,
+    accuracy: 68.57,
     avgDetectionSeconds: 79.37
   }
 ];

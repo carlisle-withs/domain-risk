@@ -143,9 +143,8 @@ const environmentOptions = computed(() => meta.value?.filters.environments || []
 const riskTypeLabels: Record<string, string> = {
   unreach: "不可达",
   no_service: "无服务",
-  record_deletion: "记录缺失",
-  empty_answer: "空应答",
-  refused: "拒绝查询",
+  tld_deleted: "顶级域被删除",
+  tld_tampered: "顶级域被篡改",
   ns_name_hijack: "NS 名称异常",
   ns_ip_hijack: "NS IP 异常"
 };

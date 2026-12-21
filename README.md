@@ -4,15 +4,14 @@
 
 ## 风险范围
 
-当前公开批量扫描、接口、风险看板和扫描页只返回三类总风险、七类核心场景：
+当前公开批量扫描、接口、风险看板和扫描页只返回三类总风险、六类核心场景：
 
-| 三类总风险 | 简称 | 七类核心场景 | 风险类型 code |
+| 三类总风险 | 简称 | 六类核心场景 | 风险类型 code |
 |---|---|---|---|
 | 根服务孤立/致盲风险 | 孤立/致盲风险 | 根服务器网络不可达 | `unreach` |
 | 根服务孤立/致盲风险 | 孤立/致盲风险 | 根服务器服务不可用 | `no_service` |
-| 顶级域消失风险 | 消失风险 | 顶级域服务器删除重保域名 | `record_deletion` |
-| 顶级域消失风险 | 消失风险 | 顶级域服务器空应答 | `empty_answer` |
-| 顶级域消失风险 | 消失风险 | 顶级域服务器拒绝服务 | `refused` |
+| 顶级域被删除风险 | 消失风险 | 根区中该顶级域的委派被删除/缺失 | `tld_deleted` |
+| 顶级域被删除风险 | 消失风险 | 根区中该顶级域的委派 NS/Glue 被篡改 | `tld_tampered` |
 | 重要域名劫持风险 | 劫持风险 | 重要域服务器篡改 NS 记录名 | `ns_name_hijack` |
 | 重要域名劫持风险 | 劫持风险 | 重要域服务器篡改 NS 地址 | `ns_ip_hijack` |
 
@@ -24,7 +23,7 @@
 - 判定时对比“基线”和“本次探测结果”，并结合解析路径 trace 归因到具体层级；
 - 超时/SERVFAIL/连接被拒/REFUSED 首次出现时不立即告警，探针会用解析器池中另一台解析器及本解析器各重试一次；任意一次成功则不告警，全部失败才确认异常；
 - 多视角/变化容忍：根服务优先使用独立 Root 探测；TLD 删除/空应答/拒绝用多解析器复核；NS/Glue 变化允许近 30 天正常扫描中出现过的历史变化值；
-- 输出状态：`normal`、`suspicious`、`insufficient_baseline`、`insufficient_evidence`、`error`；高置信风险为 `unreach`、`no_service`、`refused`，其余 4 类为 `review_required`。
+- 输出状态：`normal`、`suspicious`、`insufficient_baseline`、`insufficient_evidence`、`error`；高置信风险为 `unreach`、`no_service`、`tld_deleted`、`tld_tampered`，其余 2 类为 `review_required`。
 
 ### 1. 根服务孤立/致盲风险（孤立/致盲）
 
@@ -41,27 +40,21 @@
 
 不归因根服务的情况：根服务探测或 Root 跳有任一成功；缺少根跳证据或失败根服务器不足 2 台（此时若主查询失败，返回 `insufficient_evidence`）；基线缺失/过期返回 `insufficient_baseline`。
 
-### 2. 顶级域消失风险（消失）
+### 2. 顶级域被删除风险（消失）
 
-判定必须以 TLD 跳证据确认异常发生在顶级域层，而不是把权威侧故障算成顶级域：
+判定看的是**根区中该顶级域的委派数据**，不是 TLD 服务器对某个具体域名的响应异常：
 
-- `record_deletion` 顶级域服务器删除重保域名：
-  1. 基线存在 `required` 主记录指纹；
-  2. 目标主查询返回 NXDOMAIN；
-  3. TLD 跳对至少 2 台不同 TLD 服务器探测，全部返回 NXDOMAIN；
-  4. 若采集了多解析器复核结果，其他解析器不得给出正常应答（否则 `resolver_view_conflict` → `insufficient_evidence`）。
-- `empty_answer` 顶级域服务器空应答：
-  1. 基线要求有主记录；
-  2. 目标主查询返回 NOERROR，但 ANSWER 为空；
-  3. TLD 跳返回 NOERROR，且没有 NS/Glue 委派信息（`mode=empty_referral`）；
-  4. 多解析器复核不得出现正常应答。
-- `refused` 顶级域服务器拒绝服务：
-  1. 目标主查询 RCODE 为 REFUSED；
-  2. 失败确认重试全部失败；
-  3. TLD 跳至少 2 台不同 TLD 服务器全部返回 REFUSED；
-  4. 多解析器复核不得出现正常应答。
+- `tld_deleted` 根区顶级域被删除：
+  1. 存在该 TLD 的根区委派基线（正常 NS/Glue）；
+  2. 直接向至少 2 台不同根服务器查询 `<tld> NS`；
+  3. 根服务器一致返回 NXDOMAIN、或 NOERROR 但没有任何 TLD NS/Glue 委派；
+  4. 多根服务器结果冲突或响应根服务器不足 2 台时返回 `insufficient_evidence`。
+- `tld_tampered` 根区顶级域被篡改：
+  1. 存在该 TLD 的根区委派基线；
+  2. 至少 2 台根服务器返回的 TLD NS 集合与基线不一致，或 Glue IP 与基线完全不相交；
+  3. 多根服务器一致判为篡改时输出 `tld_tampered`。
 
-不归因顶级域的情况：TLD 跳仍返回正常委派（有 NS/Glue，`mode=delegation_ok`）；多解析器复核与主结果冲突；缺少 TLD 跳证据或失败 TLD 服务器不足 2 台（返回 `insufficient_evidence`）；基线缺失/过期返回 `insufficient_baseline`。
+不归因顶级域的情况：根服务器返回正常委派 `delegation_ok`；根服务器结果冲突或证据不足；根区 TLD 基线缺失/过期返回 `insufficient_baseline`。根服务器本身超时/SERVFAIL 属于第一类 `unreach` / `no_service`。
 
 ### 3. 重要域名劫持风险（劫持）
 
@@ -81,7 +74,8 @@
 ### 关键证据字段
 
 - `rootLayer`：根跳探测摘要（来源 `rootServiceProbe` 或 `resolutionTrace`、探测根服务器数、成功/失败数、失败形态、失败列表等）；
-- `tldLayer`：TLD 跳探测摘要（`mode`、`referralPresent`、探测 TLD 服务器数、失败列表等）；
+- `tldLayer`：TLD 跳探测摘要（历史内部扩展能力，不再作为对外第二类核心口径）；
+- `rootTldLayer`：根区 TLD 委派证据（`tld`、基线与观测 NS/Glue、根服务器数、正常/删除/篡改分类、失败列表等）；
 - `nsLayer`：权威链路 NS/Glue 证据（trace 终端 NS/IP、TLD 委派 NS/Glue、权威应答 IP、基线与委派基线等）；
 - `historicalVariation`：近 30 天正常扫描中出现的 NS/Glue 历史变化值；
 - `failureConfirmation`：失败重试确认过程；`resolverConfirmation`：多解析器结果复核；`dnssecValidation`：DNSSEC 验证结果；`supportingSources`：本次结论用到的证据来源列表；`insufficientReason`：证据不足原因。

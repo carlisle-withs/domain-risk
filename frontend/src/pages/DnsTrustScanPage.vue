@@ -81,31 +81,22 @@ const RISK_CATALOG: RiskCatalogItem[] = [
     color: "#f08c2b"
   },
   {
-    code: "record_deletion",
-    label: "记录缺失",
-    severity: "medium",
-    description: "顶级域消失场景：基线要求的主记录整体消失，当前返回 NXDOMAIN。",
-    method: "服务与记录基线校验",
-    signal: "NXDOMAIN 且基线主记录存在",
+    code: "tld_deleted",
+    label: "TLD 被删除",
+    severity: "high",
+    description: "顶级域消失场景：根区中该顶级域的委派数据被删除或缺失，顶级域下服务无法被全球发现和访问。",
+    method: "根区顶级域委派校验",
+    signal: "根服务器对 <tld> NS 返回 NXDOMAIN 或无委派",
     color: "#b86a2e"
   },
   {
-    code: "empty_answer",
-    label: "空应答",
-    severity: "medium",
-    description: "顶级域消失场景：返回 NOERROR 但 ANSWER 为空，基线要求的主记录不可见。",
-    method: "服务与记录基线校验",
-    signal: "NOERROR 且 ANSWER=0",
-    color: "#6a86d8"
-  },
-  {
-    code: "refused",
-    label: "REFUSED",
+    code: "tld_tampered",
+    label: "TLD 被篡改",
     severity: "high",
-    description: "顶级域消失场景：目标服务器拒绝响应查询，通常为授权策略或权威配置异常。",
-    method: "服务与记录基线校验",
-    signal: "RCODE = REFUSED",
-    color: "#e0aa1d"
+    description: "顶级域消失场景：根区中该顶级域的委派 NS/Glue 与可信基线不一致，存在被篡改风险。",
+    method: "根区顶级域委派校验",
+    signal: "根服务器返回的 TLD NS/Glue 与根区基线不一致",
+    color: "#6a86d8"
   },
   {
     code: "ns_name_hijack",
@@ -129,6 +120,7 @@ const RISK_CATALOG: RiskCatalogItem[] = [
 
 const RISK_CATALOG_INDEX = new Map(RISK_CATALOG.map((item) => [item.code, item]));
 const METHOD_LABELS: Record<string, string> = {
+  root_tld_delegation_validation: "根区顶级域委派校验",
   availability_baseline_validation: "服务与记录基线校验",
   authority_chain_integrity: "权威链完整性校验",
   resolution_path_analysis: "解析路径分析",
@@ -139,9 +131,8 @@ const METHOD_LABELS: Record<string, string> = {
 const RISK_METHOD_CODES: Record<string, string> = {
   unreach: "availability_baseline_validation",
   no_service: "availability_baseline_validation",
-  record_deletion: "availability_baseline_validation",
-  empty_answer: "availability_baseline_validation",
-  refused: "availability_baseline_validation",
+  tld_deleted: "root_tld_delegation_validation",
+  tld_tampered: "root_tld_delegation_validation",
   ns_name_hijack: "authority_chain_integrity",
   ns_ip_hijack: "authority_chain_integrity"
 };
@@ -1276,7 +1267,7 @@ onUnmounted(() => {
     <section class="hero">
       <h1>公网 DNS 批量检测</h1>
       <p class="subtitle">面向已审批可信主机的域名所有权风险检测控制台</p>
-      <p class="desc">当前版本聚焦三类总风险、七类核心场景：孤立/致盲风险（不可达、无服务）、消失风险（记录缺失、空应答、拒绝查询）、劫持风险（NS 名称异常、NS IP 异常）。</p>
+      <p class="desc">当前版本聚焦三类总风险、六类核心场景：孤立/致盲风险（不可达、无服务）、顶级域被删除/篡改风险（根区 TLD 委派被删除、被篡改）、重要域名劫持风险（NS 名称异常、NS IP 异常）。</p>
       <p class="desc">核心检测方法：服务与记录基线校验、权威链完整性校验，并支持 60 秒级连续监测调度。</p>
     </section>
 

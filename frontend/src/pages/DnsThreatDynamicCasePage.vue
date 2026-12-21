@@ -77,7 +77,7 @@ const chainChartRef = ref<HTMLDivElement | null>(null);
 let pollTimer = 0;
 let chart: echarts.ECharts | null = null;
 
-const case1Risks = ["unreach", "no_service", "refused"];
+const case1Risks = ["unreach", "no_service", "tld_deleted", "tld_tampered"];
 const case2Risks = ["ns_ip_hijack", "ns_name_hijack"];
 
 const stageMetas: Array<{ key: Exclude<DemoStage, "idle" | "failed">; title: string; action: string; evidence: string; minMs: number }> = [
