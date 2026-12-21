@@ -10,6 +10,7 @@ from dnsrisk.models import (
     DnsTrustHost,
     DnsTrustRecordBaseline,
     DnsTrustTldBaseline,
+    DnsTrustRegistrationBaseline,
 )
 from dnsrisk.services import get_rule_quality_stats, submit_risk_feedback
 
@@ -325,6 +326,143 @@ class RuleRegressionTests(TestCase):
         verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="tld_deleted")
         self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE)
         self.assertEqual(verdict.evidence["insufficientReason"], "insufficient_root_responses")
+
+    def test_tld_server_unreach_attributed_to_first_category(self):
+        host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
+        snapshot = self._make_observation(
+            host,
+            records=[],
+            rcode="TIMEOUT",
+            error_kind="timeout",
+            flags={
+                "resolutionTrace": {
+                    "status": "failed",
+                    "hops": [
+                        {"index": 2, "role": "tld", "server": "192.5.6.30", "rcode": "TIMEOUT", "errorKind": "timeout"},
+                        {"index": 2, "role": "tld", "server": "192.5.6.31", "rcode": "TIMEOUT", "errorKind": "timeout"},
+                    ],
+                    "errors": [],
+                    "rawSummary": "tld timeout",
+                }
+            },
+        )
+        suspicious = self._suspicious_types(snapshot, ["unreach", "no_service"])
+        self.assertEqual(suspicious, {"unreach"})
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="unreach")
+        self.assertEqual(verdict.evidence["failureLayer"], "tld")
+        self.assertEqual(verdict.evidence["tldAvailabilityLayer"]["mode"], "unreachable")
+
+    def test_tld_server_no_service_attributed_to_first_category(self):
+        host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
+        snapshot = self._make_observation(
+            host,
+            records=[],
+            rcode="SERVFAIL",
+            error_kind="servfail",
+            flags={
+                "resolutionTrace": {
+                    "status": "failed",
+                    "hops": [
+                        {"index": 2, "role": "tld", "server": "192.5.6.30", "rcode": "SERVFAIL", "errorKind": "servfail"},
+                        {"index": 2, "role": "tld", "server": "192.5.6.31", "rcode": "SERVFAIL", "errorKind": "servfail"},
+                    ],
+                    "errors": [],
+                    "rawSummary": "tld servfail",
+                }
+            },
+        )
+        suspicious = self._suspicious_types(snapshot, ["unreach", "no_service"])
+        self.assertEqual(suspicious, {"no_service"})
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="no_service")
+        self.assertEqual(verdict.evidence["failureLayer"], "tld")
+
+    def test_domain_answer_hijack_alerts_on_authoritative_answer_mismatch(self):
+        host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
+        flags = {
+            "resolutionTrace": {
+                "status": "complete",
+                "hops": [
+                    {
+                        "index": 3,
+                        "role": "auth",
+                        "server": "1.1.1.53",
+                        "rcode": "NOERROR",
+                        "errorKind": "",
+                        "flags": {"aa": True},
+                        "answer": ["regression.example.com. 300 IN A 5.6.7.8"],
+                        "ns": ["ns1.regression.example.com"],
+                        "glueIps": [],
+                    }
+                ],
+                "errors": [],
+                "rawSummary": "auth answer hijack",
+            }
+        }
+        snapshot = self._make_observation(host, records=[], flags=flags)
+        suspicious = self._suspicious_types(snapshot, ["domain_answer_hijack"])
+        self.assertEqual(suspicious, {"domain_answer_hijack"})
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="domain_answer_hijack")
+        self.assertEqual(verdict.evidence["answerMismatchTypes"]["A"]["baseline"], ["1.2.3.4"])
+        self.assertIn("5.6.7.8", verdict.evidence["answerMismatchTypes"]["A"]["observed"])
+
+    def test_domain_answer_hijack_normal_when_authoritative_answer_matches(self):
+        host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
+        flags = {
+            "resolutionTrace": {
+                "status": "complete",
+                "hops": [
+                    {
+                        "index": 3,
+                        "role": "auth",
+                        "server": "1.1.1.53",
+                        "rcode": "NOERROR",
+                        "errorKind": "",
+                        "flags": {"aa": True},
+                        "answer": ["regression.example.com. 300 IN A 1.2.3.4"],
+                        "ns": [],
+                        "glueIps": [],
+                    }
+                ],
+                "errors": [],
+                "rawSummary": "auth answer normal",
+            },
+            "reverseDnsValidation": {"available": True, "items": [], "mismatchCount": 0},
+            "multiProbeConsensus": {"available": True, "nodeCount": 2, "consensus": "agree", "nodes": []},
+        }
+        snapshot = self._make_observation(host, records=[], flags=flags)
+        self.assertEqual(self._suspicious_types(snapshot, ["domain_answer_hijack"]), set())
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="domain_answer_hijack")
+        self.assertTrue(verdict.evidence["reverseDnsValidation"]["available"])
+        self.assertTrue(verdict.evidence["multiProbeConsensus"]["available"])
+
+    def test_domain_answer_hijack_detects_registration_tamper(self):
+        host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
+        DnsTrustRegistrationBaseline.objects.create(
+            environment="prod",
+            domain="regression.example.com",
+            registrar="Old Registrar",
+            statuses_text=json.dumps(["ok"]),
+            ns_names_text=json.dumps(["ns1.regression.example.com"]),
+            enabled=True,
+        )
+        snapshot = self._make_observation(
+            host,
+            records=[],
+            flags={
+                "registrationInfo": {
+                    "available": True,
+                    "domain": "regression.example.com",
+                    "registrar": "New Registrar",
+                    "statuses": ["clientHold"],
+                    "nsNames": ["ns1.evil.example"],
+                    "expiresAt": "",
+                }
+            },
+        )
+        self.assertEqual(self._suspicious_types(snapshot, ["domain_answer_hijack"]), {"domain_answer_hijack"})
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="domain_answer_hijack")
+        self.assertTrue(verdict.evidence["registrationCheck"]["tampered"])
+        self.assertIn("registrar_changed", verdict.evidence["registrationCheck"]["reasons"])
 
     def test_ns_name_hijack_scenario_alerts(self):
         host = self._make_host([("regression.example.com", "NS", "ns1.regression.example.com.")])
@@ -807,12 +945,20 @@ class RuleRegressionTests(TestCase):
         self.assertEqual(len(CORE_RISK_GROUPS), 3)
         self.assertEqual(
             STABLE_BATCH_RISKS,
-            ["unreach", "no_service", "tld_deleted", "tld_tampered", "ns_name_hijack", "ns_ip_hijack"],
+            ["unreach", "no_service", "tld_deleted", "tld_tampered", "ns_name_hijack", "ns_ip_hijack", "domain_answer_hijack"],
         )
         self.assertEqual(CORE_BATCH_RISKS, STABLE_BATCH_RISKS)
         self.assertEqual(
             {item["code"] for item in build_method_catalog()},
-            {"root_tld_delegation_validation", "availability_baseline_validation", "authority_chain_integrity"},
+            {
+                "root_tld_delegation_validation",
+                "availability_baseline_validation",
+                "authority_chain_integrity",
+                "authority_answer_integrity",
+                "registration_information_validation",
+                "reverse_dns_validation",
+                "multi_probe_consensus",
+            },
         )
 
     def test_default_observation_does_not_create_non_core_verdicts(self):
@@ -842,7 +988,7 @@ class RuleRegressionTests(TestCase):
         )
         verdict_types = set(DnsRiskVerdictLatest.objects.filter(host=host).values_list("risk_type", flat=True))
         self.assertTrue(verdict_types)
-        self.assertTrue(verdict_types.issubset(set(["unreach", "no_service", "tld_deleted", "tld_tampered", "ns_name_hijack", "ns_ip_hijack"])))
+        self.assertTrue(verdict_types.issubset(set(["unreach", "no_service", "tld_deleted", "tld_tampered", "ns_name_hijack", "ns_ip_hijack", "domain_answer_hijack"])))
         self.assertNotIn("missing_record", verdict_types)
         self.assertNotIn("record_value_drift", verdict_types)
 

@@ -211,9 +211,9 @@ const executionRows = computed<Gn0001ExecutionRow[]>(() => {
     },
     {
       stepNo: 2,
-      title: "六类风险正例 210 次注入",
+      title: "七类风险正例 210 次注入",
       testStep:
-        "依次选择 DNS-RISK-01~DNS-RISK-06 六类风险正例场景，每类执行 35 次风险注入，共执行 210 次风险模拟。",
+        "依次选择 DNS-RISK-01~DNS-RISK-08 七类风险正例场景，每类执行 30 次风险注入，共执行 210 次风险模拟。",
       expectedResult: "靶场完成 210 次风险注入并生成注入记录，记录风险类型、目标对象和注入时间。",
       source: "backend",
       state:
@@ -222,7 +222,7 @@ const executionRows = computed<Gn0001ExecutionRow[]>(() => {
           id: -2,
           stepNo: 2,
           stepCode: "risk_injection_review",
-          title: "六类风险正例 210 次注入",
+          title: "七类风险正例 210 次注入",
           testStep: "",
           expectedResult: "",
           status: "pending",
@@ -538,7 +538,7 @@ function detailSectionsForLocalRow(row: Gn0001LocalExecutionRow): StepDetailSect
       },
       {
         title: "风险类型统计",
-        caption: "按 6 类风险检查样本覆盖、成功检出、误判和漏判数量。",
+        caption: "按 7 类风险检查样本覆盖、成功检出、误判和漏判数量。",
         tone: "neutral",
         lines: riskRows.value.length
           ? riskRows.value.map((risk) => `${risk.riskLabel} | 样本 ${risk.sampleCount} | TP ${risk.successDetect} | FP ${risk.misjudge} | FN ${risk.missed}`)
@@ -788,7 +788,7 @@ watch(
     <section v-if="currentRun" class="detail-panel">
       <div class="panel-heading">
         <h2>风险注入记录</h2>
-        <el-tag type="info">6 类风险正例统计</el-tag>
+        <el-tag type="info">7 类风险正例统计</el-tag>
       </div>
       <el-table :data="riskRows" size="small">
         <el-table-column prop="riskType" label="风险类型" min-width="160" />

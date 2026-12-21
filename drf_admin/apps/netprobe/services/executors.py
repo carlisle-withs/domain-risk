@@ -18,6 +18,7 @@ import dns.query
 import dns.rcode
 import dns.resolver
 import dns.rdatatype
+import dns.reversename
 import dns.zone
 import httpx
 import pingparsing
@@ -283,6 +284,8 @@ def clean_dns_probe_options(target, options):
         "collect_dnssec_validation": bool(options.get("collect_dnssec_validation", False)),
         "collect_tld_root_probe": bool(options.get("collect_tld_root_probe", options.get("compare_with_trust", False))),
         "tld_root_servers": normalize_trace_root_servers(options.get("tld_root_servers") or options.get("trace_root_servers")),
+        "collect_registration_info": bool(options.get("collect_registration_info", options.get("compare_with_trust", False))),
+        "collect_reverse_dns_validation": bool(options.get("collect_reverse_dns_validation", options.get("compare_with_trust", False))),
         "dnssec_resolvers": [
             str(item).strip()
             for item in (options.get("dnssec_resolvers") or [])
@@ -937,6 +940,173 @@ def collect_tld_root_probe(tld, timeout=3, root_servers=None, transport="udp", m
     }
 
 
+def _rdap_vcard_fn(vcard):
+    if not isinstance(vcard, (list, tuple)) or len(vcard) < 2:
+        return ""
+    for item in vcard[1] or []:
+        if not isinstance(item, (list, tuple)) or len(item) < 4:
+            continue
+        if str(item[0] or "").lower() != "fn":
+            continue
+        value = item[3]
+        if isinstance(value, (list, tuple)):
+            return str(value[0] or "").strip()
+        return str(value or "").strip()
+    return ""
+
+
+def collect_registration_info(domain, timeout=5):
+    """通过 RDAP 查询主域注册信息（注册商、状态、注册 NS、到期时间），用于注册信息核查。"""
+    domain = normalize_dns_name(domain)
+    result = {
+        "available": False,
+        "domain": domain,
+        "registrar": "",
+        "registry": "",
+        "statuses": [],
+        "nsNames": [],
+        "expiresAt": "",
+        "reason": "",
+        "rawSummary": "",
+    }
+    if not domain:
+        result["reason"] = "missing_domain"
+        return result
+    url = "https://rdap.org/domain/%s" % domain
+    try:
+        response = httpx.get(
+            url,
+            timeout=min(max(float(timeout or 3), 1.0), 8.0),
+            follow_redirects=True,
+            headers={"Accept": "application/rdap+json, application/json", "User-Agent": "domain-risk-registration-check/1.0"},
+        )
+        if response.status_code != 200:
+            result["reason"] = "http_%s" % response.status_code
+            return result
+        data = response.json()
+        if not isinstance(data, dict):
+            result["reason"] = "invalid_rdap_payload"
+            return result
+        registrar = ""
+        for entity in data.get("entities") or []:
+            if not isinstance(entity, dict):
+                continue
+            roles = {str(item).lower() for item in (entity.get("roles") or [])}
+            if "registrar" in roles:
+                registrar = _rdap_vcard_fn(entity.get("vcardArray")) or str(entity.get("handle") or "")
+                if registrar:
+                    break
+        statuses = sorted({str(item).strip() for item in (data.get("status") or []) if str(item or "").strip()})
+        ns_names = sorted(
+            {
+                normalize_dns_name((item or {}).get("ldhName") or "")
+                for item in (data.get("nameservers") or [])
+                if isinstance(item, dict) and normalize_dns_name((item or {}).get("ldhName") or "")
+            }
+        )
+        expires_at = ""
+        for event in data.get("events") or []:
+            if not isinstance(event, dict):
+                continue
+            if str(event.get("eventAction") or "").lower() in {"expiration", "expiry"}:
+                expires_at = str(event.get("eventDate") or "")
+                break
+        registry = str(data.get("port43") or data.get("handle") or "")
+        result.update(
+            {
+                "available": bool(registrar or statuses or ns_names),
+                "registrar": registrar,
+                "registry": registry[:255],
+                "statuses": statuses,
+                "nsNames": ns_names,
+                "expiresAt": expires_at[:64],
+                "rawSummary": "registration: registrar=%s statuses=%s ns=%s" % (
+                    registrar,
+                    ",".join(statuses[:5]),
+                    ",".join(ns_names[:5]),
+                ),
+            }
+        )
+        if not result["available"]:
+            result["reason"] = "empty_rdap_info"
+        return result
+    except Exception as exc:
+        result["reason"] = "%s: %s" % (type(exc).__name__, str(exc)[:120])
+        return result
+
+
+def collect_reverse_dns_validation(host_target, ips, resolver_ip, timeout=3, max_ips=3):
+    """对目标解析 IP 做 PTR 反查及正向回查验证。"""
+    host_target = normalize_dns_name(host_target)
+    result = {
+        "available": False,
+        "host": host_target,
+        "items": [],
+        "ptrCount": 0,
+        "mismatchCount": 0,
+        "reason": "",
+        "rawSummary": "",
+    }
+    ip_values = []
+    for ip in ips or []:
+        text = str(ip or "").strip()
+        if is_ip(text) and text not in ip_values:
+            ip_values.append(text)
+    if not ip_values:
+        result["reason"] = "missing_target_ips"
+        return result
+    host, port = split_dns_server(resolver_ip)
+    resolver = dns.resolver.Resolver(configure=False)
+    resolver.nameservers = [host]
+    resolver.port = port
+    resolver.timeout = max(float(timeout or 3), 0.5)
+    resolver.lifetime = max(float(timeout or 3), 0.5)
+    matched_count = 0
+    for ip in ip_values[: max(1, int(max_ips or 3))]:
+        item = {"ip": ip, "ptrNames": [], "forwardIps": [], "matched": False, "error": ""}
+        try:
+            reverse_name = dns.reversename.from_address(ip).to_text()
+            answer = _dnspython_resolve(resolver, reverse_name, "PTR")
+            ptr_names = []
+            for rr in answer:
+                value = normalize_dns_name(rr.to_text())
+                if value and value not in ptr_names:
+                    ptr_names.append(value)
+            item["ptrNames"] = ptr_names
+            forward_ips = []
+            for ptr in ptr_names[:2]:
+                for rrtype in ("A", "AAAA"):
+                    try:
+                        fwd = _dnspython_resolve(resolver, ptr, rrtype)
+                    except Exception:
+                        continue
+                    for rr in fwd:
+                        value = str(rr.to_text() or "").strip()
+                        if is_ip(value) and value not in forward_ips:
+                            forward_ips.append(value)
+            item["forwardIps"] = forward_ips
+            item["matched"] = any(
+                ptr == host_target or host_target.endswith("." + ptr) or ptr.endswith("." + host_target)
+                for ptr in ptr_names
+            ) or (not ptr_names)
+            if ptr_names and item["matched"]:
+                matched_count += 1
+        except Exception as exc:
+            item["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:100])
+        result["items"].append(item)
+    ptr_count = len([item for item in result["items"] if item.get("ptrNames")])
+    mismatch_count = len([item for item in result["items"] if item.get("ptrNames") and not item.get("matched")])
+    result.update(
+        {
+            "available": bool(result["items"]),
+            "ptrCount": ptr_count,
+            "mismatchCount": mismatch_count,
+            "rawSummary": "reverse dns: ips=%s ptr=%s mismatch=%s" % (len(result["items"]), ptr_count, mismatch_count),
+        }
+    )
+    return result
+
+
 def execute_http_probe(target, options, region=None, node=None):
     method = str(options.get("method", "GET")).upper()
     timeout = float(options.get("timeout", 10))
@@ -1091,6 +1261,8 @@ def execute_dns_probe(target, options, region=None, node=None):
     resolution_trace = None
     root_service_probe = None
     tld_root_probe = None
+    registration_info = None
+    reverse_dns_validation = None
     delegation_baseline_payload = None
     dnssec_validation = None
     authority_method_evidence = []
@@ -1334,6 +1506,30 @@ def execute_dns_probe(target, options, region=None, node=None):
             if tld_root_probe.get("rawSummary"):
                 raw_output_parts.append(";; TLD ROOT PROBE\n%s" % tld_root_probe["rawSummary"])
 
+    if cleaned.get("collect_registration_info", cleaned.get("compare_with_trust", False)):
+        zone_domain = cleaned.get("zone_domain") or infer_zone_domain(host_target, fallback=host_target)
+        if zone_domain:
+            registration_info = _get_or_compute_method_evidence(
+                ("registration_info", zone_domain, min(float(cleaned["timeout"] or 3), 5.0)),
+                lambda: collect_registration_info(zone_domain, timeout=min(float(cleaned["timeout"] or 3), 5.0)),
+            )
+            if registration_info and registration_info.get("rawSummary"):
+                raw_output_parts.append(";; REGISTRATION INFO\n%s" % registration_info["rawSummary"])
+
+    if cleaned.get("collect_reverse_dns_validation", cleaned.get("compare_with_trust", False)):
+        reverse_ips = sorted(unique_ip_set)
+        if not reverse_ips and primary and primary.get("resolved_ips"):
+            reverse_ips = sorted({str(ip).strip() for ip in primary.get("resolved_ips") or [] if str(ip or "").strip()})
+        if reverse_ips:
+            reverse_dns_validation = collect_reverse_dns_validation(
+                host_target,
+                reverse_ips,
+                resolver_ip,
+                timeout=min(float(cleaned["timeout"] or 3), 3.0),
+            )
+            if reverse_dns_validation.get("rawSummary"):
+                raw_output_parts.append(";; REVERSE DNS\n%s" % reverse_dns_validation["rawSummary"])
+
     finished_at = timezone_now()
     primary = primary or {
         "rcode": "DNSERROR",
@@ -1455,6 +1651,10 @@ def execute_dns_probe(target, options, region=None, node=None):
         flags["rootServiceProbe"] = root_service_probe
     if tld_root_probe:
         flags["tldRootProbe"] = tld_root_probe
+    if registration_info:
+        flags["registrationInfo"] = registration_info
+    if reverse_dns_validation:
+        flags["reverseDnsValidation"] = reverse_dns_validation
     if result_confirmation_payload:
         flags["resultConfirmation"] = result_confirmation_payload
     if delegation_baseline_payload:

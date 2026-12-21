@@ -146,7 +146,8 @@ const riskTypeLabels: Record<string, string> = {
   tld_deleted: "顶级域被删除",
   tld_tampered: "顶级域被篡改",
   ns_name_hijack: "NS 名称异常",
-  ns_ip_hijack: "NS IP 异常"
+  ns_ip_hijack: "NS IP 异常",
+  domain_answer_hijack: "应答内容篡改"
 };
 
 const probeLegendItems = [

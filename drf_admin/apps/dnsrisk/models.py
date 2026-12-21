@@ -267,6 +267,47 @@ class DnsTrustTldBaseline(BaseModel, JsonTextMixin):
         return self.loads(self.glue_ips_text, [])
 
 
+
+
+class DnsTrustRegistrationBaseline(BaseModel, JsonTextMixin):
+    """域名注册信息基线（用于重要域名注册信息被篡改风险检测）。"""
+
+    environment = models.CharField(
+        max_length=16,
+        choices=DnsTrustDomain.ENV_CHOICES,
+        default=DnsTrustDomain.ENV_PROD,
+        verbose_name="环境",
+    )
+    domain = models.CharField(max_length=255, verbose_name="主域名")
+    registrar = models.CharField(max_length=255, blank=True, default="", verbose_name="注册商")
+    registry = models.CharField(max_length=255, blank=True, default="", verbose_name="注册局")
+    statuses_text = models.TextField(default="[]", verbose_name="域名状态")
+    ns_names_text = models.TextField(default="[]", verbose_name="注册 NS 名称")
+    expires_at = models.CharField(max_length=64, blank=True, default="", verbose_name="到期时间")
+    egress_version = models.CharField(max_length=64, blank=True, default="", verbose_name="采集出口版本")
+    captured_at = models.DateTimeField(null=True, blank=True, verbose_name="采集时间")
+    enabled = models.BooleanField(default=True, verbose_name="启用状态")
+    notes = models.TextField(blank=True, default="", verbose_name="备注")
+
+    class Meta:
+        db_table = "dnsrisk_trust_registration_baseline"
+        verbose_name = "域名注册信息基线"
+        verbose_name_plural = verbose_name
+        ordering = ("environment", "domain")
+        unique_together = ("environment", "domain")
+
+    def __str__(self):
+        return "%s.%s" % (self.domain, self.environment)
+
+    @property
+    def statuses(self):
+        return self.loads(self.statuses_text, [])
+
+    @property
+    def ns_names(self):
+        return self.loads(self.ns_names_text, [])
+
+
 class DnsTrustCandidateBatch(BaseModel, JsonTextMixin):
     SOURCE_MANIFEST = "manifest_import"
     SOURCE_DISCOVERY = "candidate_discovery"

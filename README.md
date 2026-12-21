@@ -4,9 +4,9 @@
 
 ## 风险范围
 
-当前公开批量扫描、接口、风险看板和扫描页只返回三类总风险、六类核心场景：
+当前公开批量扫描、接口、风险看板和扫描页只返回三类总风险、七类核心场景：
 
-| 三类总风险 | 简称 | 六类核心场景 | 风险类型 code |
+| 三类总风险 | 简称 | 七类核心场景 | 风险类型 code |
 |---|---|---|---|
 | 根服务孤立/致盲风险 | 孤立/致盲风险 | 根服务器网络不可达 | `unreach` |
 | 根服务孤立/致盲风险 | 孤立/致盲风险 | 根服务器服务不可用 | `no_service` |
@@ -14,6 +14,7 @@
 | 顶级域被删除风险 | 消失风险 | 根区中该顶级域的委派 NS/Glue 被篡改 | `tld_tampered` |
 | 重要域名劫持风险 | 劫持风险 | 重要域服务器篡改 NS 记录名 | `ns_name_hijack` |
 | 重要域名劫持风险 | 劫持风险 | 重要域服务器篡改 NS 地址 | `ns_ip_hijack` |
+| 重要域名劫持风险 | 劫持风险 | 重要域名权威应答内容/注册信息被篡改 | `domain_answer_hijack` |
 
 ## 核心判定逻辑
 
@@ -23,7 +24,7 @@
 - 判定时对比“基线”和“本次探测结果”，并结合解析路径 trace 归因到具体层级；
 - 超时/SERVFAIL/连接被拒/REFUSED 首次出现时不立即告警，探针会用解析器池中另一台解析器及本解析器各重试一次；任意一次成功则不告警，全部失败才确认异常；
 - 多视角/变化容忍：根服务优先使用独立 Root 探测；TLD 删除/空应答/拒绝用多解析器复核；NS/Glue 变化允许近 30 天正常扫描中出现过的历史变化值；
-- 输出状态：`normal`、`suspicious`、`insufficient_baseline`、`insufficient_evidence`、`error`；高置信风险为 `unreach`、`no_service`、`tld_deleted`、`tld_tampered`，其余 2 类为 `review_required`。
+- 输出状态：`normal`、`suspicious`、`insufficient_baseline`、`insufficient_evidence`、`error`；高置信风险为 `unreach`、`no_service`、`tld_deleted`、`tld_tampered`，其余 3 类为 `review_required`。
 
 ### 1. 根服务孤立/致盲风险（孤立/致盲）
 
@@ -74,7 +75,7 @@
 ### 关键证据字段
 
 - `rootLayer`：根跳探测摘要（来源 `rootServiceProbe` 或 `resolutionTrace`、探测根服务器数、成功/失败数、失败形态、失败列表等）；
-- `tldLayer`：TLD 跳探测摘要（历史内部扩展能力，不再作为对外第二类核心口径）；
+- `tldLayer`：TLD 跳探测摘要（同时用于 TLD 服务器停服/不可达的第一类扩展检测）；
 - `rootTldLayer`：根区 TLD 委派证据（`tld`、基线与观测 NS/Glue、根服务器数、正常/删除/篡改分类、失败列表等）；
 - `nsLayer`：权威链路 NS/Glue 证据（trace 终端 NS/IP、TLD 委派 NS/Glue、权威应答 IP、基线与委派基线等）；
 - `historicalVariation`：近 30 天正常扫描中出现的 NS/Glue 历史变化值；

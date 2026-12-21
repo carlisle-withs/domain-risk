@@ -128,7 +128,7 @@ class DnsRiskServicesTestCase(TestCase):
             .values("risk_type")
             .annotate(total=models.Count("id"))
         }
-        self.assertEqual(set(positive_distribution.values()), {35})
+        self.assertEqual(set(positive_distribution.values()), {30})
         negative_distribution = {
             item["risk_label"]: item["total"]
             for item in DnsMidtermReviewSample.objects.filter(review_run=run, sample_kind=DnsMidtermReviewSample.KIND_NEGATIVE)
@@ -204,7 +204,7 @@ class DnsRiskServicesTestCase(TestCase):
         self.assertEqual(len(payload["samples"]), 215)
         self.assertEqual({item["id"] for item in payload["testItems"]}, {"GN-0001", "XL-0002", "GN-0003"})
         self.assertEqual(len(payload["rounds"]), MIDTERM_REVIEW_ROUND_COUNT)
-        self.assertEqual(len(payload["riskTimelinessStats"]), 6)
+        self.assertEqual(len(payload["riskTimelinessStats"]), 7)
         self.assertEqual(len(payload["negativeCaseStats"]), 5)
         self.assertEqual(len(payload["methodModuleSummary"]), 8)
         self.assertEqual(len(payload["reviewChecklist"]), 4)
@@ -1515,10 +1515,10 @@ class DnsRiskServicesTestCase(TestCase):
         result = DnsBatchScanResult.objects.get(job=job, host=self.host)
         self.assertEqual(result.status, DnsBatchScanResult.STATUS_NORMAL)
         verdicts = result.evidence["verdicts"]
-        self.assertEqual(len(verdicts), 6)
+        self.assertEqual(len(verdicts), 7)
         self.assertTrue(all(item["status"] == DnsRiskVerdictLatest.STATUS_NORMAL for item in verdicts))
         self.assertEqual(result.evidence["suspiciousRiskTypes"], [])
-        self.assertEqual(len(result.evidence["normalRiskTypes"]), 6)
+        self.assertEqual(len(result.evidence["normalRiskTypes"]), 7)
 
     def test_run_scan_job_sync_includes_insufficient_verdicts_in_evidence(self):
         missing_domain = DnsTrustDomain.objects.create(domain="missing.example", environment="prod")
@@ -1533,7 +1533,7 @@ class DnsRiskServicesTestCase(TestCase):
         result = DnsBatchScanResult.objects.get(job=job, host=missing_host)
         self.assertEqual(result.status, DnsBatchScanResult.STATUS_INSUFFICIENT_BASELINE)
         verdicts = result.evidence["verdicts"]
-        self.assertEqual(len(verdicts), 6)
+        self.assertEqual(len(verdicts), 7)
         statuses = {item["status"] for item in verdicts}
         self.assertIn(DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE, statuses)
         self.assertIn(DnsRiskVerdictLatest.STATUS_NORMAL, statuses)

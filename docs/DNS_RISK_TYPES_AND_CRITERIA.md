@@ -15,7 +15,7 @@
 - 记录还在不在？
 - 负责解析的服务器有没有被换掉？
 
-如果发现明显偏离，就按 **三类总风险、六个具体场景** 输出告警。
+如果发现明显偏离，就按 **三类总风险、七个具体场景** 输出告警。
 
 ### 1.1 域名解析链路
 
@@ -30,7 +30,7 @@
 
 ---
 
-## 2. 三类总风险、六个核心场景
+## 2. 三类总风险、七个核心场景
 
 | 三类总风险 | 具体场景 | 用大白话理解 |
 |---|---|---|
@@ -40,10 +40,11 @@
 | 顶级域被删除风险 | 根区顶级域被篡改 | 根区中该顶级域的委派 NS/Glue 被替换成错误值 |
 | **重要域名劫持风险** | 重要域服务器篡改 NS 记录名 | 负责解析的 NS 服务器名字被换成了别家 |
 | 重要域名劫持风险 | 重要域服务器篡改 NS 地址 | 负责解析的 NS 服务器 IP 地址被换掉了 |
+| 重要域名劫持风险 | 权威应答内容/注册信息被篡改 | 重要域名权威应答记录或注册信息与基线不一致 |
 
-> 当前对外只输出这六类风险。其他扩展检测能力保留在内部/靶场，不进入对外结果。
+> 当前对外只输出这七类风险。其他扩展检测能力保留在内部/靶场，不进入对外结果。
 
-### 2.1 六类风险重点看什么对象
+### 2.1 七类风险重点看什么对象
 
 虽然风险名字叫“根服务器”“顶级域服务器”，但系统真正纳管和判定的对象是**可信主机（某个具体 FQDN）及其所属主域**；根和顶级域的问题，是通过探测和解析路径追踪归因出来的。
 
@@ -55,12 +56,13 @@
 | `tld_tampered` 根区顶级域被篡改 | 看**根区中该顶级域的 NS/Glue 委派**：多台根服务器返回的 NS/Glue 与根区基线不一致 |
 | `ns_name_hijack` 重要域服务器篡改 NS 记录名 | 看**主域/区（zone）的权威 NS 名称集合**：解析路径追踪到的终端 NS/顶级域委派 NS，是否和基线 NS 名称发生实质性替换 |
 | `ns_ip_hijack` 重要域服务器篡改 NS 地址 | 看两类地址：① **主域 NS 对应的 Glue IP** 是否和基线完全失配；② 如果被监控主机本身就是 NS 主机，看它自己的 IP 是否和权威应答 IP 完全失配 |
+| `domain_answer_hijack` 重要域名权威应答/注册信息被篡改 | 看权威链路实际应答记录（A/AAAA/CNAME 等）与主记录基线是否失配，以及注册商/域名状态/注册 NS 是否与注册信息基线不一致 |
 
 一句话区分：
 
 - 前两类看 **根服务器层**；
 - 中间两类看 **根区中的 TLD 委派数据（根服务器对 TLD 的响应）**；
-- 后两类看 **重要域名自己的权威 NS 名称和地址**。
+- 后三类看 **重要域名自己的权威 NS 名称/地址、权威应答内容和注册信息**。
 
 ---
 
@@ -220,7 +222,7 @@ python manage.py sync_tld_root_baselines --environment prod --scope all --timeou
 生产环境中：
 
 - 没有基线，或基线采集出口已经过期 → 输出“基线不足”；
-- 依赖基线的场景包括：根不可达、根服务不可用、根区 TLD 被删除、根区 TLD 被篡改、NS 名称篡改、NS 地址篡改；
+- 依赖基线的场景包括：根不可达、根服务不可用、根区 TLD 被删除、根区 TLD 被篡改、NS 名称篡改、NS 地址篡改、权威应答/注册信息篡改；
 
 ### 5.4 fake-IP 环境跳过
 
@@ -256,9 +258,9 @@ python manage.py sync_tld_root_baselines --environment prod --scope all --timeou
 |---|---|---|
 | `root_isolation_blinding` | 根服务孤立/致盲风险 | `unreach`、`no_service` |
 | `tld_disappearance` | 顶级域被删除风险 | `tld_deleted`、`tld_tampered` |
-| `important_domain_hijack` | 重要域名劫持风险 | `ns_name_hijack`、`ns_ip_hijack` |
+| `important_domain_hijack` | 重要域名劫持风险 | `ns_name_hijack`、`ns_ip_hijack`、`domain_answer_hijack` |
 
-对外固定只返回这 6 类（`STABLE_BATCH_RISKS`）。内部/靶场扩展风险不进入公开结果。
+对外固定只返回这 7 类（`STABLE_BATCH_RISKS`）。内部/靶场扩展风险不进入公开结果。
 
 ### A.2 关键状态
 
@@ -297,7 +299,7 @@ suspicious > fake-IP error > insufficient_baseline > insufficient_evidence > nor
 
 | 内容 | 位置 |
 |---|---|
-| 三类分组、六类风险常量、判定规则 | `drf_admin/apps/dnsrisk/risk_rules.py` |
+| 三类分组、七类风险常量、判定规则 | `drf_admin/apps/dnsrisk/risk_rules.py` |
 | 观测落库、基线管理、扫描与结果聚合 | `drf_admin/apps/dnsrisk/services.py` |
 | 风险结论、复核与反馈模型 | `drf_admin/apps/dnsrisk/models.py` |
 | 探测执行、Root 探测、trace、失败/结果确认、DNSSEC | `drf_admin/apps/netprobe/services/executors.py` |

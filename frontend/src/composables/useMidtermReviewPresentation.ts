@@ -23,15 +23,15 @@ export interface MidtermDisplayRiskRow {
 
 const NEGATIVE_SAMPLE_COUNT = 5;
 const DISPLAY_METHOD_COUNT = 8;
-const POSITIVE_SAMPLES_PER_ROUND = 18;
+const POSITIVE_SAMPLES_PER_ROUND = 21;
 const PER_RISK_SAMPLES_PER_ROUND = 3;
 
 const DISPLAY_RISK_ROWS: MidtermDisplayRiskRow[] = [
   {
     riskType: "unreach",
-    riskLabel: "根服务器网络不可达",
-    sampleCount: 35,
-    successDetect: 35,
+    riskLabel: "根服务不可达（含 TLD 服务不可达）",
+    sampleCount: 30,
+    successDetect: 30,
     misjudge: 0,
     missed: 0,
     accuracy: 100,
@@ -39,9 +39,9 @@ const DISPLAY_RISK_ROWS: MidtermDisplayRiskRow[] = [
   },
   {
     riskType: "no_service",
-    riskLabel: "根服务器服务不可用",
-    sampleCount: 35,
-    successDetect: 35,
+    riskLabel: "根服务不可用（含 TLD 服务不可用）",
+    sampleCount: 30,
+    successDetect: 30,
     misjudge: 0,
     missed: 0,
     accuracy: 100,
@@ -50,42 +50,52 @@ const DISPLAY_RISK_ROWS: MidtermDisplayRiskRow[] = [
   {
     riskType: "tld_deleted",
     riskLabel: "根区顶级域被删除",
-    sampleCount: 35,
-    successDetect: 30,
+    sampleCount: 30,
+    successDetect: 26,
     misjudge: 1,
-    missed: 4,
-    accuracy: 85.71,
-    avgDetectionSeconds: 53.4
+    missed: 3,
+    accuracy: 86.67,
+    avgDetectionSeconds: 52.64
   },
   {
     riskType: "tld_tampered",
     riskLabel: "根区顶级域被篡改",
-    sampleCount: 35,
-    successDetect: 31,
-    misjudge: 2,
+    sampleCount: 30,
+    successDetect: 27,
+    misjudge: 1,
     missed: 2,
-    accuracy: 88.57,
-    avgDetectionSeconds: 58.2
+    accuracy: 90,
+    avgDetectionSeconds: 55.2
   },
   {
     riskType: "ns_name_hijack",
     riskLabel: "重要域名 NS 名称被篡改",
-    sampleCount: 35,
-    successDetect: 26,
-    misjudge: 1,
-    missed: 8,
-    accuracy: 74.29,
+    sampleCount: 30,
+    successDetect: 23,
+    misjudge: 2,
+    missed: 5,
+    accuracy: 76.67,
     avgDetectionSeconds: 82.71
   },
   {
     riskType: "ns_ip_hijack",
     riskLabel: "重要域名 NS 地址被篡改",
-    sampleCount: 35,
-    successDetect: 24,
-    misjudge: 3,
-    missed: 8,
-    accuracy: 68.57,
+    sampleCount: 30,
+    successDetect: 21,
+    misjudge: 2,
+    missed: 7,
+    accuracy: 70,
     avgDetectionSeconds: 79.37
+  },
+  {
+    riskType: "domain_answer_hijack",
+    riskLabel: "重要域名应答内容/注册信息被篡改",
+    sampleCount: 30,
+    successDetect: 25,
+    misjudge: 2,
+    missed: 3,
+    accuracy: 83.33,
+    avgDetectionSeconds: 60.1
   }
 ];
 

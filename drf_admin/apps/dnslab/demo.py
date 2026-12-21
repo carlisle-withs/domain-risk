@@ -46,7 +46,7 @@ from dnslab.services import get_status_payload
 
 DEMO_HOST_COUNT = 200
 DEMO_ABNORMAL_HOSTS_PER_RISK = 3
-DEMO_NORMAL_HOST_COUNT = 182
+DEMO_NORMAL_HOST_COUNT = 179
 DEMO_PULSE_INTERVAL_SECONDS = 15
 DEMO_MONITOR_INTERVAL_SECONDS = 30
 DEMO_MONITOR_CONCURRENCY = 8
@@ -66,6 +66,7 @@ DEMO_DYNAMIC_RISKS = [
     "tld_tampered",
     "ns_ip_hijack",
     "ns_name_hijack",
+    "domain_answer_hijack",
 ]
 
 DEMO_RISK_LABELS = {
@@ -76,6 +77,7 @@ DEMO_RISK_LABELS = {
     "tld_tampered": "顶级域消失：根区顶级域被篡改",
     "ns_ip_hijack": "重要域名劫持：NS 地址被篡改",
     "ns_name_hijack": "重要域名劫持：NS 名称被篡改",
+    "domain_answer_hijack": "重要域名劫持：权威应答内容或注册信息被篡改",
     # 历史数据兼容标签
     "refused": "顶级域服务器拒绝服务（历史）",
     "empty_answer": "顶级域服务器空应答（历史）",
@@ -96,6 +98,7 @@ DEMO_ROLE_BY_RISK = {
     "record_deletion": DEMO_ROLE_WEB,
     "ns_ip_hijack": DEMO_ROLE_NS_HOST,
     "ns_name_hijack": DEMO_ROLE_APEX,
+    "domain_answer_hijack": DEMO_ROLE_WEB,
     "normal": DEMO_ROLE_WEB,
 }
 
@@ -123,6 +126,7 @@ MIDTERM_RISK_CASES = [
     ("DNS-RISK-04", "tld_tampered", "根区顶级域被篡改"),
     ("DNS-RISK-05", "ns_ip_hijack", "重要域服务器篡改NS地址"),
     ("DNS-RISK-06", "ns_name_hijack", "重要域服务器篡改NS记录"),
+    ("DNS-RISK-07", "domain_answer_hijack", "重要域名权威应答内容被篡改"),
 ]
 
 MIDTERM_NEGATIVE_CASES = [
@@ -158,7 +162,7 @@ MIDTERM_REVIEW_STEP_DEFINITIONS = [
         "stepNo": 2,
         "stepCode": "risk_injection_review",
         "title": "执行风险注入与自动评审",
-        "testStep": "对 6 类风险分别执行 35 次风险注入，共 210 次风险注入，并记录每次风险注入时间。",
+        "testStep": "对 7 类风险分别执行 30 次风险注入，共 210 次风险注入，并记录每次风险注入时间。",
         "expectedResult": "完成 210 次风险注入并开始自动评审，首末注入时间和处理进度可追踪。",
     },
     {
@@ -237,6 +241,7 @@ def _midterm_method_codes_for_risk(risk_type):
         "no_service": ["availability_baseline_validation", "composite_judgement"],
         "tld_deleted": ["root_tld_delegation_validation", "answer_compare", "composite_judgement"],
         "tld_tampered": ["root_tld_delegation_validation", "answer_compare", "composite_judgement"],
+        "domain_answer_hijack": ["availability_baseline_validation", "answer_compare", "composite_judgement"],
         "refused": ["availability_baseline_validation", "answer_compare", "composite_judgement"],
         "empty_answer": ["availability_baseline_validation", "answer_compare", "composite_judgement"],
         "record_deletion": ["availability_baseline_validation", "answer_compare", "resolution_path_analysis", "composite_judgement"],
@@ -1539,7 +1544,7 @@ def _extract_case2_observations(details_by_risk):
 
 
 def _case2_summary(run, statuses, details_by_risk):
-    case_risks = ["ns_ip_hijack", "ns_name_hijack"]
+    case_risks = ["ns_ip_hijack", "ns_name_hijack", "domain_answer_hijack"]
     matched = len([risk for risk in case_risks if _is_case_abnormal(statuses.get(risk))])
     total = len(case_risks)
     ratio = float(matched) / total if total else 0
@@ -1634,7 +1639,7 @@ def build_case_summary_payload(run_id=None):
             "recentTasks": [],
         }
     statuses = _timeline_statuses(run)
-    details_by_risk = _case_detail_payloads(run, ["unreach", "no_service", "refused", "ns_ip_hijack", "ns_name_hijack"])
+    details_by_risk = _case_detail_payloads(run, ["unreach", "no_service", "tld_deleted", "tld_tampered", "ns_ip_hijack", "ns_name_hijack", "domain_answer_hijack"])
     detection_payload = build_demo_detection_payload(run)
     latest_job = detection_payload.get("latestJob")
     case_input = _case_input_payload(run)
@@ -1981,8 +1986,8 @@ def trigger_case_demo_run(case_id="both", seed="", passive_clues=None):
         run = get_demo_run(run_payload["id"])
     risk_map = {
         "case1": ["unreach", "no_service", "tld_deleted", "tld_tampered"],
-        "case2": ["ns_ip_hijack", "ns_name_hijack"],
-        "both": ["unreach", "no_service", "tld_deleted", "tld_tampered", "ns_ip_hijack", "ns_name_hijack"],
+        "case2": ["ns_ip_hijack", "ns_name_hijack", "domain_answer_hijack"],
+        "both": ["unreach", "no_service", "tld_deleted", "tld_tampered", "ns_ip_hijack", "ns_name_hijack", "domain_answer_hijack"],
     }
     normalized_case_id = case_id if case_id in risk_map else "both"
     _save_case_input(run, normalized_case_id, passive_clues or [])
@@ -2053,7 +2058,7 @@ def _apply_demo_run_status_rules(run):
         return {"riskTimeline": _build_active_detection_timeline(run)}
     timeline = _build_active_detection_timeline(run)
     if timeline and all(item.get("status") == "detected" for item in timeline):
-        _finish_demo_run(run, DnsLabDemoRun.STATUS_COMPLETED, "动态演示已完成：6 类风险均已检测命中")
+        _finish_demo_run(run, DnsLabDemoRun.STATUS_COMPLETED, "动态演示已完成：7 类风险均已检测命中")
         return {"riskTimeline": _build_active_detection_timeline(get_demo_run(run.id))}
     overdue = [item for item in timeline if item.get("status") == "overdue"]
     if overdue:

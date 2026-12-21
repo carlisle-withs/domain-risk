@@ -147,6 +147,13 @@ DNS_RISK_META = {
         "severity": "medium",
         "confidenceTier": "review_required",
     },
+    "domain_answer_hijack": {
+        "label": "重要域名应答内容被篡改",
+        "description": "权威链路实际应答记录或域名注册信息与可信基线不一致，疑似被篡改为其他站点。",
+        "recommendation": "核查权威 DNS 应答记录、注册商/域名状态/注册 NS 与变更记录，确认是否被劫持。",
+        "severity": "medium",
+        "confidenceTier": "review_required",
+    },
     "ns_name_hijack": {
         "label": "NS 名称异常",
         "description": "NS 主机名与可信基线不一致，权威链存在漂移或替换。",

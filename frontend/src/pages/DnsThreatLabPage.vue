@@ -416,7 +416,7 @@ onBeforeUnmount(() => {
           <span><strong>样本文件</strong>{{ meta?.samplesPath || "--" }}</span>
         </div>
         <div class="dns-lab-hint">
-          首次启动会构建镜像，通常需要 1 到 3 分钟；动态演示会在 3 到 5 分钟内按固定 seed 依次构造 6 类风险。
+          首次启动会构建镜像，通常需要 1 到 3 分钟；动态演示会在 3 到 5 分钟内按固定 seed 依次构造 7 类风险。
         </div>
       </div>
 
@@ -519,7 +519,7 @@ onBeforeUnmount(() => {
             </article>
           </div>
         </div>
-        <div v-else class="empty-block">当前没有进行中的动态演示。启动后会生成 normal 演示主机，并在 3 到 5 分钟内依次构造 6 类风险。</div>
+        <div v-else class="empty-block">当前没有进行中的动态演示。启动后会生成 normal 演示主机，并在 3 到 5 分钟内依次构造 7 类风险。</div>
       </div>
 
       <div class="dns-lab-grid">

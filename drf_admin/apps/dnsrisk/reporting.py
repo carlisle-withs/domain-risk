@@ -99,6 +99,11 @@ RISK_REPORT_META = {
         "description": "NS 对应 Glue IP 与可信基线不一致，存在解析链路被劫持风险。",
         "recommendation": "核对注册局委派和 Glue 配置，确认 NS 地址归属与发布链路完整。",
     },
+    "domain_answer_hijack": {
+        "title": "重要域名应答内容/注册信息被篡改",
+        "description": "权威链路实际应答内容（A/AAAA/CNAME 等）与主记录基线不一致，或域名注册信息与注册基线不一致。",
+        "recommendation": "核对权威区应答记录、域名注册商/状态/注册 NS，确认是否存在未授权篡改并及时回滚。",
+    },
     "ns_name_hijack": {
         "title": "重要域服务器篡改NS记录",
         "description": "NS 主机名与可信基线不一致，权威链存在漂移或替换。",

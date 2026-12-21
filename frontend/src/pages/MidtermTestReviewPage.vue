@@ -101,7 +101,7 @@ const dashboardCards = computed(() => [
   {
     label: "样本进度",
     value: displayStats.value ? `${displayStats.value.processedSamples}/${activeTotalSamples.value}` : `0/${TOTAL_SAMPLE_COUNT}`,
-    hint: "6 类风险 x 每类 35 次 + 5 类负例"
+    hint: "7 类风险 x 每类 30 次 + 5 类负例"
   },
   { label: "ACC", value: displayStats.value ? `${displayStats.value.accuracy.toFixed(2)}%` : "--", hint: `要求 > ${ACC_THRESHOLD}%` },
   {
@@ -285,7 +285,7 @@ function openHistoryRun(runId: number) {
         <article class="dashboard-card">
           <strong>{{ riskTimelinessStats.filter((item) => item.qualified).length }}</strong>
           <span>达标风险类型</span>
-          <p>按 6 类风险分别统计</p>
+          <p>按 7 类风险分别统计</p>
         </article>
         <article class="dashboard-card">
           <strong>{{ methodModuleSummary.filter((item) => item.qualified).length }}</strong>

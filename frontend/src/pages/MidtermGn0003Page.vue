@@ -248,9 +248,9 @@ const executionRows = computed<Gn0003ExecutionRow[]>(() => {
     },
     {
       stepNo: 2,
-      title: "六类风险正例 210 次注入",
+      title: "七类风险正例 210 次注入",
       testStep:
-        "依次选择 DNS-RISK-01~DNS-RISK-06 六类风险正例场景，每类执行 35 次风险注入，共执行 210 次风险模拟。",
+        "依次选择 DNS-RISK-01~DNS-RISK-08 七类风险正例场景，每类执行 30 次风险注入，共执行 210 次风险模拟。",
       expectedResult: "靶场完成 210 次风险注入并生成注入记录，记录风险类型、目标对象和注入时间。",
       source: "backend",
       state:
@@ -259,7 +259,7 @@ const executionRows = computed<Gn0003ExecutionRow[]>(() => {
           id: -2,
           stepNo: 2,
           stepCode: "risk_injection_review",
-          title: "六类风险正例 210 次注入",
+          title: "七类风险正例 210 次注入",
           testStep: "",
           expectedResult: "",
           status: "pending",

@@ -292,6 +292,17 @@ def _build_demo_zone(domain, role, risk_type):
             ),
             "query": "www.%s A" % domain,
         }
+    if risk_type == "domain_answer_hijack":
+        return {
+            "kind": "master",
+            "zone": render_zone(
+                domain,
+                ns_ip=STATIC_IPS["normal_ip"],
+                apex_ip=STATIC_IPS["normal_ip"],
+                www_ip=STATIC_IPS["malicious_ip"],
+            ),
+            "query": "www.%s A" % domain,
+        }
     if risk_type == "ns_ip_hijack":
         return {
             "kind": "master",

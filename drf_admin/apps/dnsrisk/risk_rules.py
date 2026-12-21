@@ -33,6 +33,7 @@ from dnsrisk.models import (
     DnsTrustDelegationBaseline,
     DnsTrustRecordBaseline,
     DnsTrustTldBaseline,
+    DnsTrustRegistrationBaseline,
 )
 
 RISK_ORDER = [
@@ -50,6 +51,7 @@ RISK_ORDER = [
     "route_path_anomaly",
     "ns_ip_hijack",
     "ns_name_hijack",
+    "domain_answer_hijack",
     "resolver_divergence",
     "wildcard_poisoning",
     "dns_rebind",
@@ -72,6 +74,7 @@ RISK_SEVERITY = {
     "route_path_anomaly": "medium",
     "ns_ip_hijack": "medium",
     "ns_name_hijack": "medium",
+    "domain_answer_hijack": "medium",
     "resolver_divergence": "medium",
     "wildcard_poisoning": "high",
     "dns_rebind": "critical",
@@ -96,6 +99,7 @@ REVIEW_REQUIRED_RISKS = {
     "route_path_anomaly",
     "ns_ip_hijack",
     "ns_name_hijack",
+    "domain_answer_hijack",
     "resolver_divergence",
 }
 
@@ -118,7 +122,7 @@ CORE_RISK_GROUPS = [
         "code": "important_domain_hijack",
         "label": "重要域名劫持风险",
         "shortLabel": "劫持风险",
-        "riskTypes": ["ns_name_hijack", "ns_ip_hijack"],
+        "riskTypes": ["ns_name_hijack", "ns_ip_hijack", "domain_answer_hijack"],
     },
 ]
 
@@ -158,8 +162,32 @@ OWNERSHIP_METHOD_CATALOG = [
     {
         "code": "availability_baseline_validation",
         "label": "服务可达性与记录基线校验",
-        "description": "通过可达性、RCODE 和主记录基线比对发现停服、拒绝服务、空应答与记录缺失。",
+        "description": "通过根服务器/TLD 服务器可达性、RCODE 和主记录基线比对发现停服与记录异常。",
         "riskTypes": ["unreach", "no_service", "refused", "empty_answer", "record_deletion", "missing_record", "record_value_drift"],
+    },
+    {
+        "code": "authority_answer_integrity",
+        "label": "权威应答内容校验",
+        "description": "对比权威链路实际应答内容与主记录基线，识别重要域名 A/AAAA/CNAME 等关键应答被篡改。",
+        "riskTypes": ["domain_answer_hijack"],
+    },
+    {
+        "code": "registration_information_validation",
+        "label": "注册信息核查",
+        "description": "核查域名注册商、域名状态、注册 NS 等注册信息是否与基线一致。",
+        "riskTypes": ["domain_answer_hijack"],
+    },
+    {
+        "code": "reverse_dns_validation",
+        "label": "反向解析验证",
+        "description": "对目标解析 IP 执行 PTR 反查及正向回查，验证反向解析一致性。",
+        "riskTypes": ["domain_answer_hijack", "ns_ip_hijack"],
+    },
+    {
+        "code": "multi_probe_consensus",
+        "label": "多探测点交互验证",
+        "description": "汇总多个探针节点对同一目标的解析结果，识别跨节点一致/冲突结果作为证据。",
+        "riskTypes": ["unreach", "no_service", "tld_deleted", "tld_tampered", "ns_name_hijack", "ns_ip_hijack", "domain_answer_hijack"],
     },
     {
         "code": "authority_chain_integrity",
@@ -1540,6 +1568,213 @@ def _root_tld_name(zone_domain):
     return labels[-1] if labels else ""
 
 
+def _build_tld_availability_evidence(tld_layer_evidence):
+    """基于 trace 的 TLD 跳故障判断 TLD 服务器整体不可达/不可服务。"""
+    evidence = {
+        "available": False,
+        "evaluable": False,
+        "reason": "",
+        "mode": "",
+        "tldServerCount": 0,
+        "tldSuccessCount": 0,
+        "tldFailureCount": 0,
+        "failureKinds": [],
+        "failures": [],
+        "servers": [],
+    }
+    if not isinstance(tld_layer_evidence, dict) or not tld_layer_evidence.get("available"):
+        evidence["reason"] = (tld_layer_evidence or {}).get("reason") or "missing_tld_trace"
+        return evidence, False, False
+    failures = [item for item in (tld_layer_evidence.get("failures") or []) if isinstance(item, dict)]
+    evidence.update(
+        {
+            "available": True,
+            "tldServerCount": int(tld_layer_evidence.get("tldServerCount") or 0),
+            "tldSuccessCount": int(tld_layer_evidence.get("tldSuccessCount") or 0),
+            "tldFailureCount": int(tld_layer_evidence.get("tldFailureCount") or 0),
+            "failures": [
+                {
+                    "server": str(item.get("server") or ""),
+                    "mode": str(item.get("mode") or item.get("failureKind") or ""),
+                    "rcode": str(item.get("rcode") or ""),
+                    "errorKind": str(item.get("errorKind") or ""),
+                }
+                for item in failures
+            ],
+            "servers": sorted({str(item.get("server") or "") for item in failures if str(item.get("server") or "")}),
+        }
+    )
+    modes = {str(item.get("mode") or "").lower() for item in evidence["failures"] if str(item.get("mode") or "")}
+    evidence["failureKinds"] = sorted(modes)
+    if evidence["tldSuccessCount"] > 0:
+        evidence["mode"] = "reachable"
+        evidence["evaluable"] = True
+        evidence["reason"] = ""
+        return evidence, False, False
+    if len(evidence["servers"]) < 2:
+        evidence["reason"] = "insufficient_tld_servers"
+        return evidence, False, False
+    if not failures:
+        evidence["reason"] = "missing_tld_failures"
+        return evidence, False, False
+    service_modes = {"servfail", "connection_refused", "refused", "dns_error"}
+    if modes and modes.issubset({"timeout"}):
+        evidence["mode"] = "unreachable"
+        evidence["evaluable"] = True
+        evidence["reason"] = ""
+        return evidence, True, False
+    if modes and modes.issubset(service_modes):
+        evidence["mode"] = "service_error"
+        evidence["evaluable"] = True
+        evidence["reason"] = ""
+        return evidence, False, True
+    evidence["mode"] = "mixed_or_service_unknown"
+    evidence["evaluable"] = True
+    evidence["reason"] = "mixed_tld_failure_modes"
+    return evidence, False, False
+
+
+def _authoritative_answer_value_sets(snapshot, fqdn):
+    """从解析路径 trace 的 auth 跳提取目标域名的权威应答记录。"""
+    trace = (snapshot.flags or {}).get("resolutionTrace") if snapshot else None
+    normalized_fqdn = normalize_name(fqdn)
+    observed = defaultdict(set)
+    trace_available = isinstance(trace, dict)
+    if not trace_available:
+        return trace_available, {}, {}
+    for hop in _trace_hops(trace):
+        if str(hop.get("role") or "") != "auth" or _trace_hop_failed(hop):
+            continue
+        hop_flags = hop.get("flags") if isinstance(hop.get("flags"), dict) else {}
+        if not (hop_flags.get("aa") or hop.get("answer")):
+            continue
+        for line in hop.get("answer") or []:
+            parsed = parse_rr_line(line)
+            if not parsed:
+                continue
+            if normalize_name(parsed.get("rrname") or "") != normalized_fqdn:
+                continue
+            rrtype = str(parsed.get("rrtype") or "").upper().strip()
+            value = _normalize_answer_record_value(rrtype, parsed.get("rrvalue") or "")
+            if rrtype and value:
+                observed[rrtype].add(value)
+    return trace_available, {key: sorted(values) for key, values in observed.items()}, observed
+
+
+def _registration_check_evidence(snapshot, host):
+    flags = (snapshot.flags or {}) if snapshot else {}
+    observed = flags.get("registrationInfo") if isinstance(flags.get("registrationInfo"), dict) else {}
+    domain_name = normalize_name(getattr(getattr(host, "domain", None), "domain", "") or "")
+    environment = str(getattr(getattr(host, "domain", None), "environment", "") or "prod")
+    baseline = None
+    if domain_name:
+        baseline = DnsTrustRegistrationBaseline.objects.filter(environment=environment, domain=domain_name, enabled=True).first()
+    evidence = {
+        "available": bool(observed.get("available") or baseline),
+        "domain": domain_name,
+        "baselineAvailable": bool(baseline),
+        "observedAvailable": bool(observed.get("available")),
+        "baseline": {},
+        "observed": {
+            "registrar": str(observed.get("registrar") or ""),
+            "statuses": list(observed.get("statuses") or []),
+            "nsNames": list(observed.get("nsNames") or []),
+            "expiresAt": str(observed.get("expiresAt") or ""),
+        },
+        "reasons": [],
+        "tampered": False,
+        "reason": "",
+    }
+    if not baseline:
+        evidence["reason"] = "missing_registration_baseline"
+        return evidence
+    evidence["baseline"] = {
+        "registrar": str(baseline.registrar or ""),
+        "statuses": list(baseline.statuses or []),
+        "nsNames": list(baseline.ns_names or []),
+        "expiresAt": str(baseline.expires_at or ""),
+    }
+    if not observed.get("available"):
+        evidence["reason"] = str(observed.get("reason") or "missing_registration_probe")
+        return evidence
+    reasons = []
+    baseline_registrar = normalize_name(baseline.registrar)
+    observed_registrar = normalize_name(observed.get("registrar"))
+    if baseline_registrar and observed_registrar and baseline_registrar != observed_registrar:
+        reasons.append("registrar_changed")
+    hold_statuses = {
+        "client hold", "server hold", "clienthold", "serverhold",
+        "pending delete", "pendingdelete", "redemption period", "redemptionperiod",
+    }
+    observed_statuses = {str(item).strip().lower() for item in (observed.get("statuses") or []) if str(item or "").strip()}
+    baseline_statuses = {str(item).strip().lower() for item in (baseline.statuses or []) if str(item or "").strip()}
+    if observed_statuses & hold_statuses and not (baseline_statuses & hold_statuses):
+        reasons.append("registration_status_suspended")
+    baseline_ns = {normalize_name(item) for item in (baseline.ns_names or []) if normalize_name(item)}
+    observed_ns = {normalize_name(item) for item in (observed.get("nsNames") or []) if normalize_name(item)}
+    if baseline_ns and observed_ns and baseline_ns.isdisjoint(observed_ns):
+        reasons.append("registration_ns_changed")
+    evidence["reasons"] = sorted(set(reasons))
+    evidence["tampered"] = bool(evidence["reasons"])
+    evidence["reason"] = "" if evidence["tampered"] else ""
+    return evidence
+
+
+def _multi_probe_consensus_evidence(snapshot, host):
+    flags = (snapshot.flags or {}) if snapshot else {}
+    provided = flags.get("multiProbeConsensus") if isinstance(flags.get("multiProbeConsensus"), dict) else None
+    if provided:
+        result = dict(provided)
+        result.setdefault("available", True)
+        result.setdefault("source", "snapshot_flag")
+        return result
+    evidence = {
+        "available": False,
+        "source": "recent_snapshots",
+        "nodeCount": 0,
+        "nodes": [],
+        "consensus": "unknown",
+        "reason": "no_peer_nodes",
+    }
+    if not host or not getattr(host, "id", None):
+        return evidence
+    try:
+        current_node = str(getattr(snapshot, "node_code", "") or getattr(snapshot, "region_code", "") or "")
+        since = timezone.now() - timedelta(minutes=10)
+        peers = list(
+            DnsObservationSnapshot.objects.filter(
+                host=host,
+                create_time__gte=since,
+            )
+            .exclude(pk=getattr(snapshot, "pk", None))
+            .order_by("-create_time")[:20]
+        )
+        node_map = {}
+        for item in [snapshot] + peers:
+            node_key = str(getattr(item, "node_code", "") or getattr(item, "region_code", "") or "unknown")
+            if node_key in node_map:
+                continue
+            node_map[node_key] = {
+                "nodeCode": str(getattr(item, "node_code", "") or ""),
+                "regionCode": str(getattr(item, "region_code", "") or ""),
+                "rcode": str(getattr(item, "rcode", "") or ""),
+                "uniqueIps": sorted(str(ip) for ip in (item.unique_ip_set or []) if str(ip or "").strip()),
+                "isCurrent": item.pk == getattr(snapshot, "pk", None),
+            }
+        evidence["nodes"] = list(node_map.values())
+        evidence["nodeCount"] = len(node_map)
+        if len(node_map) < 2:
+            evidence["reason"] = "no_peer_nodes"
+            return evidence
+        signatures = {(item["rcode"], tuple(item["uniqueIps"])) for item in node_map.values()}
+        evidence["available"] = True
+        evidence["consensus"] = "agree" if len(signatures) == 1 else "divergent"
+        evidence["reason"] = ""
+    except Exception as exc:
+        evidence["reason"] = "%s: %s" % (type(exc).__name__, str(exc)[:100])
+    return evidence
+
+
 def _build_tld_root_layer_evidence(snapshot, zone_domain, tld_baseline=None, baseline_missing=False, baseline_stale=False):
     """构建根区 TLD 委派证据（根服务器对 <tld> NS 的响应）。"""
     tld = _root_tld_name(zone_domain)
@@ -1803,6 +2038,7 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
     tld_layer_evidence = _build_tld_layer_evidence(snapshot)
     tld_evidence_evaluable = bool(tld_layer_evidence.get("evaluable"))
     tld_mode = str(tld_layer_evidence.get("mode") or "")
+    tld_availability_evidence, tld_unreach_hit, tld_no_service_hit = _build_tld_availability_evidence(tld_layer_evidence)
 
     tld_name = _root_tld_name(zone_domain)
     tld_environment = str(getattr(getattr(host, "domain", None), "environment", "") or "prod")
@@ -2059,6 +2295,75 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         ns_ip_evidence.update(trace_support)
         ns_name_evidence.update(trace_support)
 
+    # 重要域名应答内容/注册信息篡改 + 反向解析/多探测点证据
+    registration_check_evidence = _registration_check_evidence(snapshot, host)
+    reverse_dns_validation_evidence = (snapshot.flags or {}).get("reverseDnsValidation") if isinstance((snapshot.flags or {}).get("reverseDnsValidation"), dict) else {
+        "available": False,
+        "reason": "missing_reverse_dns_validation",
+        "items": [],
+        "mismatchCount": 0,
+    }
+    multi_probe_consensus = _multi_probe_consensus_evidence(snapshot, host)
+    expected_answer_by_type = _answer_record_value_sets(host_records, fqdn, required_only=True)
+    trace_available, authorized_answer_by_type, authorized_answer_raw = _authoritative_answer_value_sets(snapshot, fqdn)
+    answer_mismatch_types = {}
+    for rrtype, expected_values in expected_answer_by_type.items():
+        observed_values = authorized_answer_by_type.get(rrtype) or []
+        if not observed_values:
+            continue
+        if set(expected_values).isdisjoint(set(observed_values)):
+            answer_mismatch_types[rrtype] = {
+                "baseline": sorted(expected_values),
+                "observed": sorted(observed_values),
+            }
+    registration_tampered = bool(registration_check_evidence.get("tampered"))
+    domain_answer_hijack_hit = bool(answer_mismatch_types or registration_tampered)
+    domain_answer_evidence_available = bool(authorized_answer_by_type) or bool(registration_check_evidence.get("observedAvailable"))
+    if baseline_insufficient:
+        domain_answer_status = DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE
+        domain_answer_summary = "基线缺失或过期，无法判断重要域名应答是否被篡改"
+        domain_answer_insufficient_reason = "baseline_stale" if baseline_stale else "baseline_missing"
+    elif domain_answer_hijack_hit:
+        domain_answer_status = DnsRiskVerdictLatest.STATUS_SUSPICIOUS
+        if answer_mismatch_types:
+            domain_answer_summary = "需复核异常：权威应答内容与基线不一致（%s）" % ",".join(sorted(answer_mismatch_types.keys())[:4])
+        else:
+            domain_answer_summary = "需复核异常：域名注册信息与基线不一致（%s）" % ",".join(registration_check_evidence.get("reasons") or [])
+        domain_answer_insufficient_reason = ""
+    elif expected_answer_by_type and trace_available and not authorized_answer_by_type:
+        domain_answer_status = DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE
+        domain_answer_summary = "缺少权威链路应答内容证据，无法判断重要域名应答是否被篡改"
+        domain_answer_insufficient_reason = "missing_authority_answer"
+    else:
+        domain_answer_status = DnsRiskVerdictLatest.STATUS_NORMAL
+        domain_answer_summary = "未发现重要域名应答内容或注册信息篡改"
+        domain_answer_insufficient_reason = ""
+    if domain_answer_status == DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE:
+        domain_answer_summary = "基线缺失或过期，无法判断重要域名应答是否被篡改"
+    domain_answer_evidence = {
+        "fqdn": fqdn,
+        "expectedByType": {key: sorted(values) for key, values in expected_answer_by_type.items()},
+        "observedByType": authorized_answer_by_type,
+        "answerMismatchTypes": answer_mismatch_types,
+        "authorityAnswerLayer": {
+            "available": bool(authorized_answer_by_type),
+            "traceAvailable": trace_available,
+            "records": [
+                {"rrtype": rrtype, "rrvalue": value}
+                for rrtype, values in sorted(authorized_answer_by_type.items())
+                for value in values
+            ],
+        },
+        "registrationCheck": registration_check_evidence,
+        "reverseDnsValidation": reverse_dns_validation_evidence,
+        "multiProbeConsensus": multi_probe_consensus,
+        "nsLayer": ns_layer_evidence,
+    }
+    if domain_answer_insufficient_reason:
+        domain_answer_evidence["insufficientReason"] = domain_answer_insufficient_reason
+    if registration_tampered:
+        domain_answer_evidence["registrationTamperReasons"] = registration_check_evidence.get("reasons") or []
+
     failure_confirmation = (snapshot.flags or {}).get("failureConfirmation")
     failure_confirmation_confirmed = _failure_confirmation_allows_alert(failure_confirmation)
     primary_query_failed = _snapshot_primary_failed(snapshot)
@@ -2066,11 +2371,13 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         primary_expected and primary_query_failed and failure_confirmation_confirmed
     )
     root_probe_source = root_layer_evidence.get("source") == "rootServiceProbe"
-    unreach_hit = bool(
+    root_unreach_hit = bool(
         primary_expected
         and root_unreachable
         and (root_probe_source or primary_root_failure_confirmed)
     )
+    unreach_hit = bool(primary_expected and (root_unreach_hit or tld_unreach_hit))
+    unreach_failure_layer = "root" if root_unreach_hit else ("tld" if tld_unreach_hit else "")
     unreach_recovered = bool(
         primary_expected
         and primary_query_failed
@@ -2089,23 +2396,25 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
             DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE if unreach_insufficient else DnsRiskVerdictLatest.STATUS_NORMAL
         )
     )
-    unreach_summary = (
-        "根服务网络不可达：根跳多服务器探测失败"
-        if unreach_hit else (
-            "初次查询失败，复核重试已恢复，不判根服务不可达"
-            if unreach_recovered else (
-                "缺少根跳探测证据，无法判断是否为根服务原因"
-                if unreach_insufficient else "未发现根服务不可达"
-            )
-        )
-    )
+    if unreach_failure_layer == "tld":
+        unreach_summary = "根服务/TLD 服务网络不可达：多台 TLD 服务器探测失败"
+    elif unreach_hit:
+        unreach_summary = "根服务网络不可达：根跳多服务器探测失败"
+    elif unreach_recovered:
+        unreach_summary = "初次查询失败，复核重试已恢复，不判根服务不可达"
+    elif unreach_insufficient:
+        unreach_summary = "缺少根跳探测证据，无法判断是否为根服务原因"
+    else:
+        unreach_summary = "未发现根服务或 TLD 服务不可达"
     unreach_evidence = {
         "expected": sorted(primary_expected),
         "errorKind": snapshot.error_kind,
         "rcode": snapshot.rcode,
         "failureConfirmation": failure_confirmation,
         "primaryQueryFailed": primary_query_failed,
+        "failureLayer": unreach_failure_layer,
         "rootLayer": root_layer_evidence,
+        "tldAvailabilityLayer": tld_availability_evidence if tld_availability_evidence.get("available") else {},
     }
     if unreach_insufficient:
         unreach_evidence["insufficientReason"] = root_layer_evidence.get("reason") or "insufficient_root_evidence"
@@ -2134,7 +2443,7 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
                 service_failure_matches_baseline = bool(failed_types & expected_primary_types)
             else:
                 service_failure_matches_baseline = bool(failed_types)
-    no_service_hit = bool(
+    root_no_service_hit = bool(
         primary_expected
         and root_no_service
         and (
@@ -2142,6 +2451,8 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
             or (primary_root_failure_confirmed and service_failure_matches_baseline)
         )
     )
+    no_service_hit = bool(primary_expected and (root_no_service_hit or tld_no_service_hit))
+    no_service_failure_layer = "root" if root_no_service_hit else ("tld" if tld_no_service_hit else "")
     no_service_recovered = bool(
         primary_expected
         and snapshot.error_kind in service_failure_kinds
@@ -2159,16 +2470,16 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
             DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE if no_service_insufficient else DnsRiskVerdictLatest.STATUS_NORMAL
         )
     )
-    no_service_summary = (
-        "根服务不可用：根跳多服务器返回 SERVFAIL/连接被拒"
-        if no_service_hit else (
-            "初次 SERVFAIL/连接失败，复核重试已恢复，不判根服务不可用"
-            if no_service_recovered else (
-                "缺少根跳探测证据，无法判断是否为根服务原因"
-                if no_service_insufficient else "未发现根服务不可用"
-            )
-        )
-    )
+    if no_service_failure_layer == "tld":
+        no_service_summary = "根服务/TLD 服务不可用：多台 TLD 服务器返回 SERVFAIL/连接被拒"
+    elif no_service_hit:
+        no_service_summary = "根服务不可用：根跳多服务器返回 SERVFAIL/连接被拒"
+    elif no_service_recovered:
+        no_service_summary = "初次 SERVFAIL/连接失败，复核重试已恢复，不判根服务不可用"
+    elif no_service_insufficient:
+        no_service_summary = "缺少根跳探测证据，无法判断是否为根服务原因"
+    else:
+        no_service_summary = "未发现根服务或 TLD 服务不可用"
     no_service_evidence = {
         "expected": sorted(primary_expected),
         "expectedTypes": sorted(expected_primary_types),
@@ -2176,7 +2487,9 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         "rcode": snapshot.rcode,
         "failureConfirmation": failure_confirmation,
         "primaryQueryFailed": primary_query_failed,
+        "failureLayer": no_service_failure_layer,
         "rootLayer": root_layer_evidence,
+        "tldAvailabilityLayer": tld_availability_evidence if tld_availability_evidence.get("available") else {},
     }
     if no_service_insufficient:
         no_service_evidence["insufficientReason"] = root_layer_evidence.get("reason") or "insufficient_root_evidence"
@@ -2401,6 +2714,14 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         ns_name_status,
         ns_name_summary,
         ns_name_evidence,
+    )
+    _evaluate_risk(
+        snapshot,
+        allowed_risks,
+        "domain_answer_hijack",
+        domain_answer_status,
+        domain_answer_summary,
+        domain_answer_evidence,
     )
     _evaluate_risk(
         snapshot,

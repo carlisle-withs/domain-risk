@@ -99,6 +99,15 @@ const RISK_CATALOG: RiskCatalogItem[] = [
     color: "#6a86d8"
   },
   {
+    code: "domain_answer_hijack",
+    label: "应答内容篡改",
+    severity: "medium",
+    description: "重要域名劫持场景：权威链路应答内容（A/AAAA/CNAME 等）或注册信息与基线不一致。",
+    method: "权威应答内容校验",
+    signal: "权威应答内容或注册信息偏离基线",
+    color: "#8a6fd8"
+  },
+  {
     code: "ns_name_hijack",
     label: "NS 名称异常",
     severity: "medium",
@@ -123,6 +132,10 @@ const METHOD_LABELS: Record<string, string> = {
   root_tld_delegation_validation: "根区顶级域委派校验",
   availability_baseline_validation: "服务与记录基线校验",
   authority_chain_integrity: "权威链完整性校验",
+  authority_answer_integrity: "权威应答内容校验",
+  registration_information_validation: "注册信息核查",
+  reverse_dns_validation: "反向解析验证",
+  multi_probe_consensus: "多探测点交互验证",
   resolution_path_analysis: "解析路径分析",
   latency_distribution_analysis: "延迟分布分析",
   route_path_analysis: "路由路径分析",
@@ -133,6 +146,7 @@ const RISK_METHOD_CODES: Record<string, string> = {
   no_service: "availability_baseline_validation",
   tld_deleted: "root_tld_delegation_validation",
   tld_tampered: "root_tld_delegation_validation",
+  domain_answer_hijack: "authority_answer_integrity",
   ns_name_hijack: "authority_chain_integrity",
   ns_ip_hijack: "authority_chain_integrity"
 };
@@ -1267,7 +1281,7 @@ onUnmounted(() => {
     <section class="hero">
       <h1>公网 DNS 批量检测</h1>
       <p class="subtitle">面向已审批可信主机的域名所有权风险检测控制台</p>
-      <p class="desc">当前版本聚焦三类总风险、六类核心场景：孤立/致盲风险（不可达、无服务）、顶级域被删除/篡改风险（根区 TLD 委派被删除、被篡改）、重要域名劫持风险（NS 名称异常、NS IP 异常）。</p>
+      <p class="desc">当前版本聚焦三类总风险、七类核心场景：孤立/致盲风险（不可达、无服务）、顶级域被删除/篡改风险（根区 TLD 委派被删除、被篡改）、重要域名劫持风险（NS 名称异常、NS IP 异常、权威应答内容篡改）。</p>
       <p class="desc">核心检测方法：服务与记录基线校验、权威链完整性校验，并支持 60 秒级连续监测调度。</p>
     </section>
 
