@@ -78,6 +78,8 @@ LAB_DEFAULT_PUBLIC_SCAN_SCENARIOS = [
     "normal",
     "unreach",
     "no_service",
+    "tld_deleted",
+    "tld_tampered",
     "refused",
     "empty_answer",
     "record_deletion",
@@ -90,6 +92,8 @@ LAB_DEFAULT_PUBLIC_SCAN_PREFIXES = {
     "normal": "www.normal-",
     "unreach": "any.unreach-",
     "no_service": "any.no-service-",
+    "tld_deleted": "www.tlddel-",
+    "tld_tampered": "www.tldtamper-",
     "refused": "www.refused-",
     "empty_answer": "www.empty-",
     "record_deletion": "www.deleted-",
@@ -102,6 +106,8 @@ LAB_IMPORT_SCENARIOS = {
     "normal",
     "unreach",
     "no_service",
+    "tld_deleted",
+    "tld_tampered",
     "refused",
     "empty_answer",
     "record_deletion",
@@ -695,6 +701,33 @@ def import_lab_trusted_baseline():
                 DnsTrustRecordBaseline.objects.bulk_create(baseline_records, batch_size=200)
             imported_host_count += 1
             imported_record_count += len(baseline_records)
+    # 根区 TLD 委派基线：靶场内 TLD 的正常基线统一为 ns1.<tld> / 10.250.30.55
+    lab_tlds = set()
+    for scenario in meta.get("scenarios") or []:
+        if scenario.get("code") not in LAB_IMPORT_SCENARIOS:
+            continue
+        for sample_name in scenario.get("sampleTargets") or []:
+            sample = normalize_name(sample_name)
+            if sample:
+                lab_tlds.add(sample.split(".")[-1])
+    lab_tlds.update({"test", "tlddel", "tldtamper"})
+    now = timezone.now()
+    egress_version = get_dnsrisk_egress_version()
+    for tld_name in sorted(lab_tlds):
+        if not tld_name:
+            continue
+        DnsTrustTldBaseline.objects.update_or_create(
+            environment=DnsTrustDomain.ENV_LAB,
+            tld=tld_name,
+            defaults={
+                "ns_names_text": json_dumps(["ns1.%s" % tld_name], []),
+                "glue_ips_text": json_dumps([lab_services.STATIC_IPS["lab_tld"]], []),
+                "egress_version": egress_version,
+                "captured_at": now,
+                "enabled": True,
+                "notes": "由 DNS Threat Lab 导入",
+            },
+        )
     return {
         "importedHostCount": imported_host_count,
         "importedRecordCount": imported_record_count,

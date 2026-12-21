@@ -38,6 +38,8 @@ METADATA_FILE = LOG_DIR / "metadata.json"
 QUERY_HISTORY_FILE = LOG_DIR / "query_history.jsonl"
 
 RELOAD_REQUIRED_SCENARIOS = {
+    "tld_deleted",
+    "tld_tampered",
     "empty_answer",
     "record_deletion",
     "ns_ip_hijack",
@@ -183,8 +185,8 @@ def read_recent_queries(limit=10):
     return rows[::-1]
 
 
-def format_domain(prefix, index, width=4):
-    return "%s-%s.test" % (prefix, str(index).zfill(width))
+def format_domain(prefix, index, width=4, tld="test"):
+    return "%s-%s.%s" % (prefix, str(index).zfill(width), tld)
 
 
 def normalize_name(value):
@@ -375,7 +377,9 @@ def _append_lab_tld_delegation(delegations, domain, risk_type="", dynamic_states
     }
 
 
-def _write_lab_root_and_tld_configs(delegations):
+def _write_lab_root_and_tld_configs(delegations, dynamic_states=None, extra_tld_delegations=None):
+    dynamic_states = dynamic_states or {}
+    extra_tld_delegations = extra_tld_delegations or {}
     root_conf = [
         'options {',
         '  directory "/tmp";',
@@ -404,6 +408,17 @@ def _write_lab_root_and_tld_configs(delegations):
         "test. IN NS ns1.test.",
         "ns1.test. IN A %s" % STATIC_IPS["lab_tld"],
     ]
+    # 根区 TLD 删除/篡改场景：只影响专用 TLD，避免破坏 test TLD 下的其它场景
+    if not dynamic_states.get("tld_deleted"):
+        root_zone.append("tlddel. IN NS ns1.tlddel.")
+        root_zone.append("ns1.tlddel. IN A %s" % STATIC_IPS["lab_tld"])
+    if not dynamic_states.get("tld_tampered"):
+        root_zone.append("tldtamper. IN NS ns1.tldtamper.")
+        root_zone.append("ns1.tldtamper. IN A %s" % STATIC_IPS["lab_tld"])
+    else:
+        root_zone.append("tldtamper. IN NS ns1.evil-lab.")
+        root_zone.append("ns1.evil-lab. IN A %s" % STATIC_IPS["malicious"])
+
     tld_conf = [
         'options {',
         '  directory "/tmp";',
@@ -413,12 +428,17 @@ def _write_lab_root_and_tld_configs(delegations):
         '  listen-on-v6 { none; };',
         '  dnssec-validation no;',
         '};',
-        'zone "test" {',
-        '  type master;',
-        '  file "/opt/dns-lab/zones/test.zone";',
-        '};',
-        '',
     ]
+    for zone_name in ("test", "tlddel", "tldtamper"):
+        tld_conf.extend(
+            [
+                'zone "%s" {' % zone_name,
+                '  type master;',
+                '  file "/opt/dns-lab/zones/%s.zone";' % zone_name,
+                '};',
+            ]
+        )
+    tld_conf.append("")
     tld_zone = [
         "$TTL 300",
         "test. IN SOA ns1.test. admin.test. (",
@@ -439,6 +459,22 @@ def _write_lab_root_and_tld_configs(delegations):
     ROOT_ZONES_DIR.joinpath("root.zone").write_text("\n".join(root_zone) + "\n", encoding="utf-8")
     TLD_DIR.joinpath("named.conf").write_text("\n".join(tld_conf), encoding="utf-8")
     TLD_ZONES_DIR.joinpath("test.zone").write_text("\n".join(tld_zone) + "\n", encoding="utf-8")
+    for zone_name in ("tlddel", "tldtamper"):
+        zone_lines = [
+            "$TTL 300",
+            "%s. IN SOA ns1.%s. admin.%s. (" % (zone_name, zone_name, zone_name),
+            "  %s ; Serial" % zone_serial(),
+            "  300 ; Refresh",
+            "  120 ; Retry",
+            "  86400 ; Expire",
+            "  60 ) ; Minimum",
+            "%s. IN NS ns1.%s." % (zone_name, zone_name),
+            "ns1.%s. IN A %s" % (zone_name, STATIC_IPS["lab_tld"]),
+        ]
+        for domain, ns_name, ns_ip in extra_tld_delegations.get(zone_name) or []:
+            zone_lines.append("%s. IN NS %s." % (domain, ns_name))
+            zone_lines.append("%s. IN A %s" % (ns_name, ns_ip))
+        TLD_ZONES_DIR.joinpath("%s.zone" % zone_name).write_text("\n".join(zone_lines) + "\n", encoding="utf-8")
 
 
 def _append_forward_zone(resolver_conf, domain, forwarders):
@@ -542,6 +578,59 @@ def generate_named_conf(scale, state):
             ]
         )
         query_data.append("any.%s A" % domain)
+
+    extra_tld_delegations = {"tlddel": [], "tldtamper": []}
+    for index in range(1, threat_count + 1):
+        domain = format_domain("tlddel", index, tld="tlddel")
+        zone_file = "%s.zone" % domain
+        RESOLVER_ZONES_DIR.joinpath(zone_file).write_text(
+            render_zone(
+                domain,
+                ns_ip=STATIC_IPS["normal_ip"],
+                apex_ip=STATIC_IPS["normal_ip"],
+                www_ip=STATIC_IPS["normal_ip"],
+            ),
+            encoding="utf-8",
+        )
+        resolver_conf.extend(
+            [
+                'zone "%s" {' % domain,
+                '  type master;',
+                '  file "/opt/dns-lab/zones/%s";' % zone_file,
+                '  allow-transfer { none; };',
+                '};',
+                '',
+            ]
+        )
+        extra_tld_delegations["tlddel"].append((domain, "ns1.%s" % domain, STATIC_IPS["resolver"]))
+        metadata["samples"]["tld_deleted"].append("www.%s" % domain)
+        query_data.append("www.%s A" % domain)
+
+    for index in range(1, threat_count + 1):
+        domain = format_domain("tldtamper", index, tld="tldtamper")
+        zone_file = "%s.zone" % domain
+        RESOLVER_ZONES_DIR.joinpath(zone_file).write_text(
+            render_zone(
+                domain,
+                ns_ip=STATIC_IPS["normal_ip"],
+                apex_ip=STATIC_IPS["normal_ip"],
+                www_ip=STATIC_IPS["normal_ip"],
+            ),
+            encoding="utf-8",
+        )
+        resolver_conf.extend(
+            [
+                'zone "%s" {' % domain,
+                '  type master;',
+                '  file "/opt/dns-lab/zones/%s";' % zone_file,
+                '  allow-transfer { none; };',
+                '};',
+                '',
+            ]
+        )
+        extra_tld_delegations["tldtamper"].append((domain, "ns1.%s" % domain, STATIC_IPS["resolver"]))
+        metadata["samples"]["tld_tampered"].append("www.%s" % domain)
+        query_data.append("www.%s A" % domain)
 
     for index in range(1, threat_count + 1):
         domain = format_domain("refused", index)
@@ -786,7 +875,7 @@ def generate_named_conf(scale, state):
             )
         query_data.append(demo_zone["query"])
 
-    _write_lab_root_and_tld_configs(tld_delegations)
+    _write_lab_root_and_tld_configs(tld_delegations, dynamic_states=dynamic_states, extra_tld_delegations=extra_tld_delegations)
     RESOLVER_DIR.joinpath("named.conf").write_text("\n".join(resolver_conf), encoding="utf-8")
     RUNTIME_DIR.joinpath("query_data.txt").write_text("\n".join(query_data) + "\n", encoding="utf-8")
     METADATA_FILE.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -865,7 +954,7 @@ def is_running():
 def restart_resolver():
     if not is_running():
         return
-    for service_name in ("resolver", "lab-root", "lab-tld"):
+    for service_name in ("resolver", "lab-root", "lab-root-2", "lab-tld"):
         container_name = "%s-%s-1" % (COMPOSE_PROJECT, service_name)
         completed = run_process(["docker", "kill", "--signal=HUP", container_name], check=False, timeout=10)
         if completed.returncode != 0:

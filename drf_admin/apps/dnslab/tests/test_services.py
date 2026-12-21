@@ -106,6 +106,35 @@ class DnsLabServicesTestCase(TestCase):
         wildcard_zone = (self.zones_dir / "wildcard-0001.test.zone").read_text(encoding="utf-8")
         self.assertIn("* IN A 203.0.113.66", wildcard_zone)
 
+    def test_tld_root_scenarios_generate_and_toggle(self):
+        state = services.default_state("dev")
+        services.save_state(state)
+        metadata = services.regenerate_artifacts("dev", state=state)
+
+        root_zone = (self.root_zones_dir / "root.zone").read_text(encoding="utf-8")
+        self.assertIn("tlddel. IN NS ns1.tlddel.", root_zone)
+        self.assertIn("tldtamper. IN NS ns1.tldtamper.", root_zone)
+        tld_conf = (self.tld_dir / "named.conf").read_text(encoding="utf-8")
+        self.assertIn('zone "tlddel"', tld_conf)
+        self.assertIn('zone "tldtamper"', tld_conf)
+        self.assertIn("www.tlddel-0001.tlddel", metadata["samples"]["tld_deleted"])
+        self.assertIn("www.tldtamper-0001.tldtamper", metadata["samples"]["tld_tampered"])
+
+        with mock.patch.object(services, "is_running", return_value=False):
+            services.set_dynamic_scenario("tld_deleted", True)
+            services.set_dynamic_scenario("tld_tampered", True)
+
+        root_zone = (self.root_zones_dir / "root.zone").read_text(encoding="utf-8")
+        self.assertNotIn("tlddel. IN NS", root_zone)
+        self.assertIn("tldtamper. IN NS ns1.evil-lab.", root_zone)
+        self.assertIn("test. IN NS ns1.test.", root_zone)
+
+        with mock.patch.object(services, "is_running", return_value=False):
+            services.reset_lab("dev")
+        root_zone = (self.root_zones_dir / "root.zone").read_text(encoding="utf-8")
+        self.assertIn("tlddel. IN NS ns1.tlddel.", root_zone)
+        self.assertIn("tldtamper. IN NS ns1.tldtamper.", root_zone)
+
     def test_parse_dig_output_extracts_sections(self):
         payload = services.parse_dig_output(
             """;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1234

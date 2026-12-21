@@ -14,6 +14,7 @@ services:
       - "127.0.0.1:8053:53/tcp"
     depends_on:
       - lab-root
+      - lab-root-2
       - lab-tld
       - blackhole
       - no-service
@@ -34,6 +35,18 @@ services:
     networks:
       dnslab:
         ipv4_address: 10.250.30.54
+
+  lab-root-2:
+    build:
+      context: .
+      dockerfile: ./images/bind/Dockerfile
+    restart: unless-stopped
+    command: ["named", "-g", "-c", "/opt/dns-lab/named.conf"]
+    volumes:
+      - ${DNSLAB_RUNTIME_MOUNT:-./runtime}/root:/opt/dns-lab:ro
+    networks:
+      dnslab:
+        ipv4_address: 10.250.30.56
 
   lab-tld:
     build:
