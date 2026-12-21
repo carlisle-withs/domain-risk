@@ -31,7 +31,7 @@ class IntelVerdictFeedTestCase(APITestCase):
         lab_domain = DnsTrustDomain.objects.create(domain="normal-0001.test", environment="lab")
         self.prod_host = DnsTrustHost.objects.create(domain=prod_domain, fqdn="www.example.com")
         self.lab_host = DnsTrustHost.objects.create(domain=lab_domain, fqdn="www.normal-0001.test")
-        DnsRiskVerdictLatest.objects.create(host=self.prod_host, risk_type="record_deletion", status="normal", severity="medium")
+        DnsRiskVerdictLatest.objects.create(host=self.prod_host, risk_type="tld_deleted", status="normal", severity="medium")
         DnsRiskVerdictLatest.objects.create(host=self.lab_host, risk_type="unreach", status="suspicious", severity="high")
 
     def _get(self, **params):
@@ -110,14 +110,14 @@ class IntelVerdictFeedTestCase(APITestCase):
     def test_risk_type_filter_accepts_camel_case(self):
         # 第三方平台传的是 riskType，视图不能只认 risk_type
         camel = self._get(environment="all", riskType="unreach")
-        snake = self._get(risk_type="record_deletion")
+        snake = self._get(risk_type="tld_deleted")
 
         self.assertEqual(camel.status_code, 200)
         self.assertEqual(self._fqdns(camel), ["www.normal-0001.test"])
         self.assertEqual(camel.data["data"]["total"], 1)
         self.assertEqual(camel.data["data"]["filters"]["riskType"], "unreach")
         self.assertEqual(self._fqdns(snake), ["www.example.com"])
-        self.assertEqual(normalize_intel_filters({"riskType": "record_deletion"})["risk_type"], "record_deletion")
+        self.assertEqual(normalize_intel_filters({"riskType": "tld_deleted"})["risk_type"], "tld_deleted")
 
     def test_status_filter_combines_with_risk_type(self):
         response = self._get(environment="all", riskType="unreach", status="normal")
@@ -135,7 +135,7 @@ class IntelVerdictFeedTestCase(APITestCase):
         self.assertEqual(self._get(updated_since="yesterday").status_code, 400)
 
     def test_normal_verdict_carries_no_severity_or_confidence(self):
-        response = self._get(risk_type="record_deletion")
+        response = self._get(risk_type="tld_deleted")
         record = response.data["data"]["results"][0]
 
         # "未发现异常"的判定不能带严重级别和置信档位，否则会被下游当成高危情报展示

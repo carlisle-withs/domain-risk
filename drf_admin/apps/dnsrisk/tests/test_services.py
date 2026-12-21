@@ -22,6 +22,7 @@ from dnsrisk.models import (
     DnsTrustDomain,
     DnsTrustHost,
     DnsTrustRecordBaseline,
+    DnsTrustTldBaseline,
 )
 from dnsrisk.reporting import build_scan_job_report_context
 from dnsrisk.services import (
@@ -67,6 +68,13 @@ class DnsRiskServicesTestCase(TestCase):
             ttl_min=300,
             ttl_max=300,
         )
+        DnsTrustTldBaseline.objects.create(
+            environment="prod",
+            tld="com",
+            ns_names_text=json.dumps(["a.gtld-servers.net", "b.gtld-servers.net"]),
+            glue_ips_text=json.dumps(["198.41.0.4", "199.9.14.201"]),
+            enabled=True,
+        )
 
     def test_evaluate_snapshot_marks_record_deletion(self):
         snapshot = DnsObservationSnapshot.objects.create(
@@ -91,7 +99,7 @@ class DnsRiskServicesTestCase(TestCase):
                 }
             ),
         )
-        evaluate_snapshot(snapshot)
+        evaluate_snapshot(snapshot, allowed_risks=["record_deletion"])
         verdict = DnsRiskVerdictLatest.objects.get(host=self.host, risk_type="record_deletion")
         self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_SUSPICIOUS)
         self.assertEqual(verdict.severity, "medium")
@@ -240,7 +248,7 @@ class DnsRiskServicesTestCase(TestCase):
             ttl=300,
             value_kind="text",
         )
-        evaluate_snapshot(snapshot)
+        evaluate_snapshot(snapshot, allowed_risks=["record_deletion"])
         verdict = DnsRiskVerdictLatest.objects.get(host=apex, risk_type="record_deletion")
         self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
 
@@ -1392,14 +1400,19 @@ class DnsRiskServicesTestCase(TestCase):
                         "query_plan": options["query_plan"],
                         "raw_output": "",
                         "flags": {
-                            "resolutionTrace": {
-                                "status": "failed",
-                                "hops": [
-                                    {"index": 2, "role": "tld", "server": "192.5.6.30", "rcode": "NXDOMAIN", "errorKind": "dns_error"},
-                                    {"index": 2, "role": "tld", "server": "192.5.6.31", "rcode": "NXDOMAIN", "errorKind": "dns_error"},
+                            "tldRootProbe": {
+                                "available": True,
+                                "evaluable": True,
+                                "source": "tldRootProbe",
+                                "serverCount": 2,
+                                "successCount": 0,
+                                "failureCount": 2,
+                                "observedNs": [],
+                                "observedGlueIps": [],
+                                "outcomes": [
+                                    {"server": "198.41.0.4", "success": False, "rcode": "NXDOMAIN", "errorKind": "", "ns": [], "glueIps": []},
+                                    {"server": "199.9.14.201", "success": False, "rcode": "NXDOMAIN", "errorKind": "", "ns": [], "glueIps": []},
                                 ],
-                                "errors": [],
-                                "rawSummary": "tld nxdomain",
                             }
                         },
                         "ns_name_list": [],
@@ -1424,8 +1437,8 @@ class DnsRiskServicesTestCase(TestCase):
         result = DnsBatchScanResult.objects.get(job=job, host=self.host)
         self.assertEqual(job.status, DnsBatchScanJob.STATUS_COMPLETED)
         self.assertEqual(result.status, DnsBatchScanResult.STATUS_SUSPICIOUS)
-        self.assertIn("record_deletion", result.risk_types)
-        self.assertIn("需复核 DNS 异常", result.summary_message)
+        self.assertIn("tld_deleted", result.risk_types)
+        self.assertIn("tld_deleted", result.summary_message)
 
     def _fake_normal_dns_result(self, target, options):
         record = {
@@ -1468,7 +1481,22 @@ class DnsRiskServicesTestCase(TestCase):
                     "error_kind": "",
                     "query_plan": options["query_plan"],
                     "raw_output": "",
-                    "flags": {},
+                    "flags": {
+                        "tldRootProbe": {
+                            "available": True,
+                            "evaluable": True,
+                            "source": "tldRootProbe",
+                            "serverCount": 2,
+                            "successCount": 2,
+                            "failureCount": 0,
+                            "observedNs": ["a.gtld-servers.net", "b.gtld-servers.net"],
+                            "observedGlueIps": ["198.41.0.4", "199.9.14.201"],
+                            "outcomes": [
+                                {"server": "198.41.0.4", "success": True, "rcode": "NOERROR", "errorKind": "", "ns": ["a.gtld-servers.net", "b.gtld-servers.net"], "glueIps": ["198.41.0.4", "199.9.14.201"]},
+                                {"server": "199.9.14.201", "success": True, "rcode": "NOERROR", "errorKind": "", "ns": ["a.gtld-servers.net", "b.gtld-servers.net"], "glueIps": ["198.41.0.4", "199.9.14.201"]},
+                            ],
+                        }
+                    },
                     "records": [record],
                     "unique_ip_set": ["1.1.1.1"],
                     "records_step_outcomes": [],
@@ -1487,10 +1515,10 @@ class DnsRiskServicesTestCase(TestCase):
         result = DnsBatchScanResult.objects.get(job=job, host=self.host)
         self.assertEqual(result.status, DnsBatchScanResult.STATUS_NORMAL)
         verdicts = result.evidence["verdicts"]
-        self.assertEqual(len(verdicts), 7)
+        self.assertEqual(len(verdicts), 6)
         self.assertTrue(all(item["status"] == DnsRiskVerdictLatest.STATUS_NORMAL for item in verdicts))
         self.assertEqual(result.evidence["suspiciousRiskTypes"], [])
-        self.assertEqual(len(result.evidence["normalRiskTypes"]), 7)
+        self.assertEqual(len(result.evidence["normalRiskTypes"]), 6)
 
     def test_run_scan_job_sync_includes_insufficient_verdicts_in_evidence(self):
         missing_domain = DnsTrustDomain.objects.create(domain="missing.example", environment="prod")
@@ -1505,7 +1533,7 @@ class DnsRiskServicesTestCase(TestCase):
         result = DnsBatchScanResult.objects.get(job=job, host=missing_host)
         self.assertEqual(result.status, DnsBatchScanResult.STATUS_INSUFFICIENT_BASELINE)
         verdicts = result.evidence["verdicts"]
-        self.assertEqual(len(verdicts), 7)
+        self.assertEqual(len(verdicts), 6)
         statuses = {item["status"] for item in verdicts}
         self.assertIn(DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE, statuses)
         self.assertIn(DnsRiskVerdictLatest.STATUS_NORMAL, statuses)
@@ -1516,6 +1544,13 @@ class DnsRiskServicesTestCase(TestCase):
         # 判定不能因为按域名查找而记到生产主机上
         lab_domain = DnsTrustDomain.objects.create(domain="example.com", environment="lab")
         lab_host = DnsTrustHost.objects.create(domain=lab_domain, fqdn="www.example.com", baseline_status=DnsTrustHost.STATUS_TRUSTED)
+        DnsTrustTldBaseline.objects.create(
+            environment="lab",
+            tld="com",
+            ns_names_text=json.dumps(["a.gtld-servers.net", "b.gtld-servers.net"]),
+            glue_ips_text=json.dumps(["198.41.0.4", "199.9.14.201"]),
+            enabled=True,
+        )
         DnsTrustRecordBaseline.objects.create(
             host=lab_host,
             section=DnsTrustRecordBaseline.SECTION_ANSWER,
@@ -1554,14 +1589,19 @@ class DnsRiskServicesTestCase(TestCase):
                         "query_plan": options["query_plan"],
                         "raw_output": "",
                         "flags": {
-                            "resolutionTrace": {
-                                "status": "failed",
-                                "hops": [
-                                    {"index": 2, "role": "tld", "server": "192.5.6.30", "rcode": "NXDOMAIN", "errorKind": "dns_error"},
-                                    {"index": 2, "role": "tld", "server": "192.5.6.31", "rcode": "NXDOMAIN", "errorKind": "dns_error"},
+                            "tldRootProbe": {
+                                "available": True,
+                                "evaluable": True,
+                                "source": "tldRootProbe",
+                                "serverCount": 2,
+                                "successCount": 0,
+                                "failureCount": 2,
+                                "observedNs": [],
+                                "observedGlueIps": [],
+                                "outcomes": [
+                                    {"server": "198.41.0.4", "success": False, "rcode": "NXDOMAIN", "errorKind": "", "ns": [], "glueIps": []},
+                                    {"server": "199.9.14.201", "success": False, "rcode": "NXDOMAIN", "errorKind": "", "ns": [], "glueIps": []},
                                 ],
-                                "errors": [],
-                                "rawSummary": "tld nxdomain",
                             }
                         },
                         "ns_name_list": [],
@@ -1586,8 +1626,8 @@ class DnsRiskServicesTestCase(TestCase):
         self.assertEqual(job.status, DnsBatchScanJob.STATUS_COMPLETED)
         result = DnsBatchScanResult.objects.get(job=job, host=lab_host)
         self.assertEqual(result.status, DnsBatchScanResult.STATUS_SUSPICIOUS)
-        self.assertIn("record_deletion", result.risk_types)
-        lab_verdict = DnsRiskVerdictLatest.objects.get(host=lab_host, risk_type="record_deletion")
+        self.assertIn("tld_deleted", result.risk_types)
+        lab_verdict = DnsRiskVerdictLatest.objects.get(host=lab_host, risk_type="tld_deleted")
         self.assertEqual(lab_verdict.status, DnsRiskVerdictLatest.STATUS_SUSPICIOUS)
         # 同名的生产主机不能被写入任何判定和快照
         self.assertEqual(DnsRiskVerdictLatest.objects.filter(host=self.host).count(), 0)
@@ -1747,10 +1787,10 @@ class DnsRiskServicesTestCase(TestCase):
             status=DnsBatchScanResult.STATUS_SUSPICIOUS,
             severity="medium",
             suspicious_count=2,
-            summary_message="发现 record_deletion, empty_answer",
+            summary_message="发现 tld_deleted, tld_tampered",
             rcode="NXDOMAIN",
             error_kind="",
-            risk_types_text='["record_deletion","empty_answer"]',
+            risk_types_text='["tld_deleted","tld_tampered"]',
             evidence_text='{"confidenceTier":"review_required","confidenceLabel":"需复核异常"}',
         )
         DnsBatchScanResult.objects.create(
@@ -1760,10 +1800,10 @@ class DnsRiskServicesTestCase(TestCase):
             status=DnsBatchScanResult.STATUS_SUSPICIOUS,
             severity="medium",
             suspicious_count=1,
-            summary_message="发现 record_deletion",
+            summary_message="发现 tld_deleted",
             rcode="NXDOMAIN",
             error_kind="",
-            risk_types_text='["record_deletion"]',
+            risk_types_text='["tld_deleted"]',
             evidence_text='{"confidenceTier":"review_required","confidenceLabel":"需复核异常"}',
         )
         DnsBatchScanResult.objects.create(
@@ -1790,9 +1830,9 @@ class DnsRiskServicesTestCase(TestCase):
         distribution = {item["riskType"]: item["count"] for item in context["riskDistribution"]}
         groups = {item["riskType"]: item for item in context["riskGroups"]}
 
-        self.assertEqual(distribution["record_deletion"], 2)
-        self.assertEqual(distribution["empty_answer"], 1)
-        self.assertEqual(len(groups["record_deletion"]["samples"]), 1)
+        self.assertEqual(distribution["tld_deleted"], 2)
+        self.assertEqual(distribution["tld_tampered"], 1)
+        self.assertEqual(len(groups["tld_deleted"]["samples"]), 1)
         self.assertEqual(len(context["suspiciousDetails"]), 2)
         self.assertEqual(len(context["errorDetails"]), 1)
         self.assertEqual(context["errorDetails"][0]["hostFqdn"], "err.example.com")

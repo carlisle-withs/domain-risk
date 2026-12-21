@@ -277,6 +277,8 @@ def clean_dns_probe_options(target, options):
         "trace_transport": str(options.get("trace_transport") or "udp").strip().lower() if str(options.get("trace_transport") or "udp").strip().lower() in {"udp", "tcp"} else "udp",
         "capture_delegation_baseline": bool(options.get("capture_delegation_baseline", False)),
         "collect_dnssec_validation": bool(options.get("collect_dnssec_validation", False)),
+        "collect_tld_root_probe": bool(options.get("collect_tld_root_probe", options.get("compare_with_trust", False))),
+        "tld_root_servers": normalize_trace_root_servers(options.get("tld_root_servers") or options.get("trace_root_servers")),
         "dnssec_resolvers": [
             str(item).strip()
             for item in (options.get("dnssec_resolvers") or [])
@@ -800,6 +802,137 @@ def collect_root_service_probe(query_name=".", timeout=3, root_servers=None, tra
     }
 
 
+def collect_tld_root_probe(tld, timeout=3, root_servers=None, transport="udp", max_servers=5):
+    """向多台根服务器查询某个 TLD 的根区委派（<tld> NS/Glue）。
+
+    专门用于检测"根区中顶级域委派被删除/篡改"：不依赖递归缓存和 TLD 服务器本身。
+    """
+    normalized = normalize_dns_name(tld)
+    labels = [item for item in normalized.split(".") if item]
+    tld_name = labels[-1] if labels else ""
+    query_name = ("%s." % tld_name) if tld_name else ""
+    roots = normalize_trace_root_servers(root_servers) or _trace_root_servers(query_name or ".")
+    roots = roots[:max_servers]
+    outcomes = []
+    for server in roots:
+        try:
+            step = run_single_dns_query(
+                query_name=query_name,
+                record_type="NS",
+                resolver_ip=server,
+                timeout=timeout,
+                transport=transport if str(transport or "").lower() in {"udp", "tcp"} else "udp",
+                server_mode="resolver",
+                edns=True,
+                dnssec=False,
+                recursion_desired=False,
+            )
+        except Exception as exc:
+            step = {
+                "rcode": "DNSERROR",
+                "latency_ms": None,
+                "answer": [],
+                "authority": [],
+                "additional": [],
+                "error_kind": "dns_error",
+                "error_message": str(exc),
+                "success": False,
+            }
+        answer = step.get("answer") or []
+        authority = step.get("authority") or []
+        additional = step.get("additional") or []
+        answer_ns = _extract_rr_values(answer, rrtype="NS")
+        authority_ns = _extract_ns_from_authority(authority)
+        ns_values = sorted(
+            {
+                normalize_dns_name(item)
+                for item in list(answer_ns) + list(authority_ns)
+                if normalize_dns_name(item)
+            }
+        )
+        glue_map = _extract_glue_map(additional)
+        glue_ips = sorted(
+            {
+                str(ip).strip()
+                for values in glue_map.values()
+                for ip in values
+                if str(ip or "").strip()
+            }
+        )
+        rcode = str(step.get("rcode") or "").upper()
+        error_kind = str(step.get("error_kind") or "").strip().lower()
+        success = bool(rcode == "NOERROR" and ns_values)
+        outcomes.append(
+            {
+                "server": server,
+                "success": success,
+                "rcode": rcode,
+                "errorKind": error_kind,
+                "latencyMs": step.get("latency_ms"),
+                "ns": ns_values,
+                "glueIps": glue_ips,
+                "answerCount": len(answer),
+                "errorMessage": str(step.get("error_message") or "")[:200],
+            }
+        )
+    server_set = {item["server"] for item in outcomes if item.get("server")}
+    success_count = len([item for item in outcomes if item["success"]])
+    failure_count = len(outcomes) - success_count
+    responded = [
+        item
+        for item in outcomes
+        if item.get("rcode") in {"NOERROR", "NXDOMAIN"} and not item.get("errorKind")
+    ]
+    observed_ns = sorted({name for item in outcomes for name in (item.get("ns") or [])})
+    observed_glue = sorted({ip for item in outcomes for ip in (item.get("glueIps") or [])})
+    failure_kinds = set()
+    for item in outcomes:
+        if item["success"]:
+            continue
+        kind = item.get("errorKind") or ""
+        rcode = str(item.get("rcode") or "").upper()
+        if kind in {"timeout", "timeouterror"} or rcode == "TIMEOUT":
+            failure_kinds.add("timeout")
+        elif rcode == "NXDOMAIN":
+            failure_kinds.add("nxdomain")
+        elif rcode == "REFUSED" or kind == "refused":
+            failure_kinds.add("refused")
+        elif kind in {"servfail", "connection_refused"} or rcode == "SERVFAIL":
+            failure_kinds.add("service_error")
+        else:
+            failure_kinds.add("other")
+    evaluable = bool(len({item["server"] for item in responded}) >= 2)
+    reason = ""
+    if not outcomes:
+        reason = "missing_root_servers"
+    elif not evaluable:
+        reason = "insufficient_root_responses"
+    return {
+        "available": bool(outcomes),
+        "evaluable": evaluable,
+        "source": "tldRootProbe",
+        "reason": reason,
+        "tld": tld_name,
+        "queryName": query_name,
+        "serverCount": len(server_set),
+        "successCount": success_count,
+        "failureCount": failure_count,
+        "respondedCount": len({item["server"] for item in responded}),
+        "observedNs": observed_ns,
+        "observedGlueIps": observed_glue,
+        "failureKinds": sorted(failure_kinds),
+        "outcomes": outcomes,
+        "rawSummary": "tld root probe: tld=%s success=%s failure=%s responded=%s ns=%s glue=%s" % (
+            tld_name,
+            success_count,
+            failure_count,
+            len({item["server"] for item in responded}),
+            ",".join(observed_ns[:6]),
+            ",".join(observed_glue[:6]),
+        ),
+    }
+
+
 def execute_http_probe(target, options, region=None, node=None):
     method = str(options.get("method", "GET")).upper()
     timeout = float(options.get("timeout", 10))
@@ -953,6 +1086,7 @@ def execute_dns_probe(target, options, region=None, node=None):
     axfr_zone_hash = ""
     resolution_trace = None
     root_service_probe = None
+    tld_root_probe = None
     delegation_baseline_payload = None
     dnssec_validation = None
     authority_method_evidence = []
@@ -1176,6 +1310,26 @@ def execute_dns_probe(target, options, region=None, node=None):
             if route_evidence and route_evidence.get("summary"):
                 raw_output_parts.append(";; ROUTE PATH\n%s" % route_evidence["summary"])
 
+    if cleaned.get("collect_tld_root_probe", cleaned.get("compare_with_trust", False)):
+        zone_domain = cleaned.get("zone_domain") or infer_zone_domain(host_target, fallback=host_target)
+        tld_labels = [item for item in normalize_dns_name(zone_domain).split(".") if item]
+        tld_name = tld_labels[-1] if tld_labels else ""
+        if tld_name:
+            roots = cleaned.get("tld_root_servers") or cleaned.get("trace_root_servers") or None
+            transport = cleaned.get("trace_transport") or "udp"
+            cache_key = ("tld_root_probe", tld_name, tuple(roots or []), float(cleaned["timeout"]), transport)
+            tld_root_probe = _get_or_compute_method_evidence(
+                cache_key,
+                lambda: collect_tld_root_probe(
+                    tld_name,
+                    timeout=cleaned["timeout"],
+                    root_servers=roots,
+                    transport=transport,
+                ),
+            )
+            if tld_root_probe.get("rawSummary"):
+                raw_output_parts.append(";; TLD ROOT PROBE\n%s" % tld_root_probe["rawSummary"])
+
     finished_at = timezone_now()
     primary = primary or {
         "rcode": "DNSERROR",
@@ -1295,6 +1449,8 @@ def execute_dns_probe(target, options, region=None, node=None):
         flags["resolutionTrace"] = resolution_trace
     if root_service_probe:
         flags["rootServiceProbe"] = root_service_probe
+    if tld_root_probe:
+        flags["tldRootProbe"] = tld_root_probe
     if result_confirmation_payload:
         flags["resultConfirmation"] = result_confirmation_payload
     if delegation_baseline_payload:

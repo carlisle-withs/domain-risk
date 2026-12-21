@@ -70,6 +70,20 @@ DNS_RISK_META = {
         "severity": "high",
         "confidenceTier": "high_confidence",
     },
+    "tld_deleted": {
+        "label": "顶级域被删除",
+        "description": "根区中该顶级域的委派数据被删除或缺失，顶级域下的服务无法被全球发现和访问。",
+        "recommendation": "核查根区 TLD 委派记录和根服务器返回，确认是否发生单边撤销或异常删除，必要时联系注册局/根区运营方。",
+        "severity": "high",
+        "confidenceTier": "high_confidence",
+    },
+    "tld_tampered": {
+        "label": "顶级域被篡改",
+        "description": "根区中该顶级域的委派 NS/Glue 与可信根区基线不一致，存在被篡改风险。",
+        "recommendation": "核查根区 TLD 委派 NS/Glue 和多根服务器一致性，确认是否被异常改写并及时处置。",
+        "severity": "high",
+        "confidenceTier": "high_confidence",
+    },
     "refused": {
         "label": "DNS 查询被拒绝",
         "description": "目标服务拒绝响应查询，可能是 ACL 策略或权威配置异常。",

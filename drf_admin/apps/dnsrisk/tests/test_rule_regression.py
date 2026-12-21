@@ -9,6 +9,7 @@ from dnsrisk.models import (
     DnsTrustDomain,
     DnsTrustHost,
     DnsTrustRecordBaseline,
+    DnsTrustTldBaseline,
 )
 from dnsrisk.services import get_rule_quality_stats, submit_risk_feedback
 
@@ -35,6 +36,33 @@ class RuleRegressionTests(TestCase):
                 ttl_max=300,
             )
         return host
+
+    def _make_tld_baseline(self, tld="com", env="prod", ns=None, glue=None):
+        return DnsTrustTldBaseline.objects.create(
+            environment=env,
+            tld=tld,
+            ns_names_text=json.dumps(ns or ["a.gtld-servers.net", "b.gtld-servers.net"]),
+            glue_ips_text=json.dumps(glue or ["198.41.0.4", "199.9.14.201"]),
+            egress_version="",
+            enabled=True,
+        )
+
+    def _tld_root_probe(self, outcomes, **extra):
+        payload = {
+            "available": True,
+            "evaluable": True,
+            "source": "tldRootProbe",
+            "tld": "com",
+            "serverCount": len({item.get("server") for item in outcomes if item.get("server")}),
+            "successCount": len([item for item in outcomes if item.get("success")]),
+            "failureCount": len([item for item in outcomes if not item.get("success")]),
+            "observedNs": sorted({name for item in outcomes for name in (item.get("ns") or [])}),
+            "observedGlueIps": sorted({ip for item in outcomes for ip in (item.get("glueIps") or [])}),
+            "outcomes": outcomes,
+            "rawSummary": "tld root probe",
+        }
+        payload.update(extra)
+        return payload
 
     def _make_observation(self, host, records=None, rcode="NOERROR", error_kind="", flags=None, fqdn=None):
         from dnsrisk.services import record_dns_observation
@@ -165,6 +193,138 @@ class RuleRegressionTests(TestCase):
         )
         suspicious = self._suspicious_types(snapshot, ["record_deletion"])
         self.assertEqual(suspicious, {"record_deletion"})
+
+    def test_tld_deleted_scenario_alerts(self):
+        host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
+        self._make_tld_baseline(tld="com")
+        flags = {
+            "tldRootProbe": self._tld_root_probe([
+                {"server": "198.41.0.4", "success": False, "rcode": "NXDOMAIN", "errorKind": "", "ns": [], "glueIps": []},
+                {"server": "199.9.14.201", "success": False, "rcode": "NXDOMAIN", "errorKind": "", "ns": [], "glueIps": []},
+            ]),
+        }
+        snapshot = self._make_observation(host, records=[], rcode="NXDOMAIN", flags=flags)
+        suspicious = self._suspicious_types(snapshot, ["tld_deleted", "tld_tampered"])
+        self.assertEqual(suspicious, {"tld_deleted"})
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="tld_deleted")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_SUSPICIOUS)
+        self.assertEqual(verdict.evidence["rootTldLayer"]["mode"], "tld_deleted")
+        self.assertIn("tld_root_probe", verdict.evidence["supportingSources"])
+
+    def test_tld_tampered_scenario_alerts(self):
+        host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
+        self._make_tld_baseline(tld="com")
+        flags = {
+            "tldRootProbe": self._tld_root_probe([
+                {
+                    "server": "198.41.0.4",
+                    "success": True,
+                    "rcode": "NOERROR",
+                    "errorKind": "",
+                    "ns": ["ns1.evil.example"],
+                    "glueIps": ["9.9.9.9"],
+                },
+                {
+                    "server": "199.9.14.201",
+                    "success": True,
+                    "rcode": "NOERROR",
+                    "errorKind": "",
+                    "ns": ["ns1.evil.example"],
+                    "glueIps": ["9.9.9.9"],
+                },
+            ]),
+        }
+        snapshot = self._make_observation(host, records=[], flags=flags)
+        suspicious = self._suspicious_types(snapshot, ["tld_deleted", "tld_tampered"])
+        self.assertEqual(suspicious, {"tld_tampered"})
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="tld_tampered")
+        self.assertEqual(verdict.evidence["rootTldLayer"]["mode"], "tld_tampered")
+
+    def test_tld_root_normal_delegation_no_alert(self):
+        host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
+        self._make_tld_baseline(tld="com", ns=["a.gtld-servers.net", "b.gtld-servers.net"], glue=["198.41.0.4", "199.9.14.201"])
+        flags = {
+            "tldRootProbe": self._tld_root_probe([
+                {
+                    "server": "198.41.0.4",
+                    "success": True,
+                    "rcode": "NOERROR",
+                    "errorKind": "",
+                    "ns": ["a.gtld-servers.net", "b.gtld-servers.net"],
+                    "glueIps": ["198.41.0.4", "199.9.14.201"],
+                },
+                {
+                    "server": "199.9.14.201",
+                    "success": True,
+                    "rcode": "NOERROR",
+                    "errorKind": "",
+                    "ns": ["a.gtld-servers.net", "b.gtld-servers.net"],
+                    "glueIps": ["198.41.0.4", "199.9.14.201"],
+                },
+            ]),
+        }
+        snapshot = self._make_observation(host, records=[], flags=flags)
+        self.assertEqual(self._suspicious_types(snapshot, ["tld_deleted", "tld_tampered"]), set())
+        self.assertEqual(
+            DnsRiskVerdictLatest.objects.get(host=host, risk_type="tld_deleted").status,
+            DnsRiskVerdictLatest.STATUS_NORMAL,
+        )
+
+    def test_tld_root_baseline_missing_reports_insufficient_baseline(self):
+        host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
+        snapshot = self._make_observation(
+            host,
+            records=[],
+            flags={
+                "tldRootProbe": self._tld_root_probe([
+                    {"server": "198.41.0.4", "success": False, "rcode": "NXDOMAIN", "errorKind": "", "ns": [], "glueIps": []},
+                    {"server": "199.9.14.201", "success": False, "rcode": "NXDOMAIN", "errorKind": "", "ns": [], "glueIps": []},
+                ])
+            },
+        )
+        self.assertEqual(self._suspicious_types(snapshot, ["tld_deleted", "tld_tampered"]), set())
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="tld_deleted")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE)
+        self.assertEqual(verdict.evidence["insufficientReason"], "baseline_missing")
+
+    def test_tld_root_conflicting_responses_are_insufficient_evidence(self):
+        host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
+        self._make_tld_baseline(tld="com")
+        flags = {
+            "tldRootProbe": self._tld_root_probe([
+                {
+                    "server": "198.41.0.4",
+                    "success": True,
+                    "rcode": "NOERROR",
+                    "errorKind": "",
+                    "ns": ["a.gtld-servers.net", "b.gtld-servers.net"],
+                    "glueIps": ["198.41.0.4", "199.9.14.201"],
+                },
+                {"server": "199.9.14.201", "success": False, "rcode": "NXDOMAIN", "errorKind": "", "ns": [], "glueIps": []},
+            ]),
+        }
+        snapshot = self._make_observation(host, records=[], flags=flags)
+        self.assertEqual(self._suspicious_types(snapshot, ["tld_deleted", "tld_tampered"]), set())
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="tld_deleted")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE)
+        self.assertEqual(verdict.evidence["rootTldLayer"]["mode"], "conflicting_root_responses")
+
+    def test_tld_root_requires_two_root_responses(self):
+        host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
+        self._make_tld_baseline(tld="com")
+        snapshot = self._make_observation(
+            host,
+            records=[],
+            flags={
+                "tldRootProbe": self._tld_root_probe([
+                    {"server": "198.41.0.4", "success": False, "rcode": "NXDOMAIN", "errorKind": "", "ns": [], "glueIps": []},
+                ])
+            },
+        )
+        self.assertEqual(self._suspicious_types(snapshot, ["tld_deleted", "tld_tampered"]), set())
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="tld_deleted")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE)
+        self.assertEqual(verdict.evidence["insufficientReason"], "insufficient_root_responses")
 
     def test_ns_name_hijack_scenario_alerts(self):
         host = self._make_host([("regression.example.com", "NS", "ns1.regression.example.com.")])
@@ -641,18 +801,18 @@ class RuleRegressionTests(TestCase):
         suspicious = self._suspicious_types(snapshot, ["unreach", "missing_record", "record_value_drift"])
         self.assertEqual(suspicious, {"unreach"})
 
-    def test_public_batch_scope_only_core_seven_risks(self):
+    def test_public_batch_scope_only_core_risks(self):
         from dnsrisk.risk_rules import CORE_BATCH_RISKS, CORE_RISK_GROUPS, STABLE_BATCH_RISKS, build_method_catalog
 
         self.assertEqual(len(CORE_RISK_GROUPS), 3)
         self.assertEqual(
             STABLE_BATCH_RISKS,
-            ["unreach", "no_service", "record_deletion", "empty_answer", "refused", "ns_name_hijack", "ns_ip_hijack"],
+            ["unreach", "no_service", "tld_deleted", "tld_tampered", "ns_name_hijack", "ns_ip_hijack"],
         )
         self.assertEqual(CORE_BATCH_RISKS, STABLE_BATCH_RISKS)
         self.assertEqual(
             {item["code"] for item in build_method_catalog()},
-            {"availability_baseline_validation", "authority_chain_integrity"},
+            {"root_tld_delegation_validation", "availability_baseline_validation", "authority_chain_integrity"},
         )
 
     def test_default_observation_does_not_create_non_core_verdicts(self):
@@ -682,7 +842,7 @@ class RuleRegressionTests(TestCase):
         )
         verdict_types = set(DnsRiskVerdictLatest.objects.filter(host=host).values_list("risk_type", flat=True))
         self.assertTrue(verdict_types)
-        self.assertTrue(verdict_types.issubset(set(["unreach", "no_service", "record_deletion", "empty_answer", "refused", "ns_name_hijack", "ns_ip_hijack"])))
+        self.assertTrue(verdict_types.issubset(set(["unreach", "no_service", "tld_deleted", "tld_tampered", "ns_name_hijack", "ns_ip_hijack"])))
         self.assertNotIn("missing_record", verdict_types)
         self.assertNotIn("record_value_drift", verdict_types)
 
@@ -695,9 +855,9 @@ class RiskFeedbackTests(TestCase):
         host = DnsTrustHost.objects.create(domain=domain, fqdn="feedback.example.com")
         verdict = DnsRiskVerdictLatest.objects.create(
             host=host,
-            risk_type="record_deletion",
+            risk_type="tld_deleted",
             status=DnsRiskVerdictLatest.STATUS_SUSPICIOUS,
-            severity="medium",
+            severity="high",
             rule_version="test-rules-v1",
         )
         submit_risk_feedback(
@@ -718,13 +878,13 @@ class RiskFeedbackTests(TestCase):
             rule_version="test-rules-v1",
         )
         submit_risk_feedback(verdict_id=second.id, label="confirmed", note="确认迁移被篡改")
-        submit_risk_feedback(host_id=host.id, risk_type="empty_answer", label="false_negative", note="漏报回归样本")
+        submit_risk_feedback(host_id=host.id, risk_type="tld_tampered", label="false_negative", note="漏报回归样本")
 
         stats = get_rule_quality_stats(environment="prod", days=30)
-        self.assertEqual(stats["byRiskType"]["record_deletion"]["falsePositive"], 1)
+        self.assertEqual(stats["byRiskType"]["tld_deleted"]["falsePositive"], 1)
         self.assertEqual(stats["byRiskType"]["ns_name_hijack"]["confirmed"], 1)
         self.assertEqual(stats["byRiskType"]["ns_name_hijack"]["precision"], 1.0)
-        self.assertEqual(stats["byRiskType"]["empty_answer"]["falseNegative"], 1)
+        self.assertEqual(stats["byRiskType"]["tld_tampered"]["falseNegative"], 1)
         self.assertEqual(stats["summary"]["falsePositive"], 1)
         self.assertEqual(stats["summary"]["confirmed"], 1)
         self.assertEqual(stats["summary"]["falseNegative"], 1)

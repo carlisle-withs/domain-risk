@@ -224,6 +224,49 @@ class DnsTrustDelegationBaseline(BaseModel, JsonTextMixin):
         return self.loads(self.glue_ips_text, [])
 
 
+class DnsTrustTldBaseline(BaseModel, JsonTextMixin):
+    """根区中 TLD 委派基线（用于顶级域被删除/篡改风险检测）。
+
+    记录某个顶级域（如 com、cn、test）在根区中的正常 NS 委派和 Glue IP，
+    判定时与多台根服务器对 <tld> NS 的实际响应比对。
+    """
+
+    environment = models.CharField(
+        max_length=16,
+        choices=DnsTrustDomain.ENV_CHOICES,
+        default=DnsTrustDomain.ENV_PROD,
+        verbose_name="环境",
+    )
+    tld = models.CharField(max_length=64, verbose_name="顶级域")
+    ns_names_text = models.TextField(default="[]", verbose_name="根区 TLD 委派 NS 名称")
+    glue_ips_text = models.TextField(default="[]", verbose_name="根区 TLD Glue IP")
+    egress_version = models.CharField(max_length=64, blank=True, default="", verbose_name="采集出口版本")
+    captured_at = models.DateTimeField(null=True, blank=True, verbose_name="采集时间")
+    enabled = models.BooleanField(default=True, verbose_name="启用状态")
+    notes = models.TextField(blank=True, default="", verbose_name="备注")
+
+    class Meta:
+        db_table = "dnsrisk_trust_tld_baseline"
+        verbose_name = "根区 TLD 委派基线"
+        verbose_name_plural = verbose_name
+        ordering = ("environment", "tld")
+        unique_together = ("environment", "tld")
+        indexes = [
+            models.Index(fields=["environment", "enabled"]),
+        ]
+
+    def __str__(self):
+        return "%s.%s" % (self.tld, self.environment)
+
+    @property
+    def ns_names(self):
+        return self.loads(self.ns_names_text, [])
+
+    @property
+    def glue_ips(self):
+        return self.loads(self.glue_ips_text, [])
+
+
 class DnsTrustCandidateBatch(BaseModel, JsonTextMixin):
     SOURCE_MANIFEST = "manifest_import"
     SOURCE_DISCOVERY = "candidate_discovery"

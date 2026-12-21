@@ -54,6 +54,16 @@ RISK_REPORT_META = {
         "description": "DNS 返回 SERVFAIL，通常表示上游权威异常或解析服务状态不稳定。",
         "recommendation": "排查权威解析日志、上游转发配置和服务进程状态，修复后复测。",
     },
+    "tld_deleted": {
+        "title": "根区顶级域被删除",
+        "description": "根区中该顶级域的委派数据被删除或缺失，导致该顶级域下服务无法被全球发现和访问。",
+        "recommendation": "核查根区 TLD 委派记录与根服务器返回，确认是否发生异常删除或单边撤销。",
+    },
+    "tld_tampered": {
+        "title": "根区顶级域被篡改",
+        "description": "根区中该顶级域的委派 NS/Glue 与可信基线不一致，存在被篡改风险。",
+        "recommendation": "核查根区 TLD 委派 NS/Glue 和多根服务器一致性，确认是否被异常改写。",
+    },
     "refused": {
         "title": "顶级域服务器拒绝服务",
         "description": "目标服务拒绝响应查询，可能是 ACL 策略或权威配置异常。",

@@ -33,6 +33,7 @@ from dnsrisk.models import (
     DnsTrustDomain,
     DnsTrustHost,
     DnsTrustRecordBaseline,
+    DnsTrustTldBaseline,
 )
 from dnsrisk.egress import get_dnsrisk_egress_version
 
@@ -68,6 +69,7 @@ from dnsrisk.risk_rules import (  # noqa: F401  —— 再导出：保持 dnsris
     values_from_records,
     _evaluate_risk,
     _is_ns_host,
+    _root_tld_name,
 )
 
 
@@ -1913,6 +1915,7 @@ def _build_scan_probe_options(job, host):
     options["trace_transport"] = str(getattr(settings, "DNSRISK_TRACE_TRANSPORT", "udp") or "udp").strip().lower()
     options["latency_transport"] = str(getattr(settings, "DNSRISK_LATENCY_TRANSPORT", options["trace_transport"]) or options["trace_transport"]).strip().lower()
     options["collect_dnssec_validation"] = True
+    options["collect_tld_root_probe"] = True
     resolver_pool = normalize_resolver_pool(job.resolver_ip, (job.filters or {}).get("resolverPool"))
     options["dnssec_resolvers"] = resolver_pool
     options["confirmation_resolvers"] = resolver_pool
@@ -3854,6 +3857,81 @@ def run_trust_build_job_sync(job_id):
 def _probe_resolver_consensus(host, resolver_pool, timeout_seconds):
     """转发到 risk_rules 的真实探测实现（保留历史 patch 点 dnsrisk.services._probe_resolver_consensus）。"""
     return risk_rules.probe_resolver_consensus(host, resolver_pool, timeout_seconds)
+
+
+def sync_tld_root_baselines(
+    environment=DnsTrustDomain.ENV_PROD,
+    tlds=None,
+    root_servers=None,
+    timeout=3,
+    overwrite=True,
+):
+    """从多台根服务器采集并保存 TLD 根区委派基线。
+
+    只接受至少 2 台根服务器一致返回的 NS/Glue，避免单台根服务器异常时写入错误基线。
+    """
+    from netprobe.services.executors import collect_tld_root_probe
+
+    normalized_environment = str(environment or DnsTrustDomain.ENV_PROD).strip().lower()
+    if normalized_environment not in {DnsTrustDomain.ENV_PROD, DnsTrustDomain.ENV_LAB}:
+        raise ValueError("environment 仅支持 prod/lab")
+    normalized_tlds = []
+    for item in tlds or []:
+        value = normalize_name(item)
+        if value and value not in normalized_tlds:
+            normalized_tlds.append(value)
+    if not normalized_tlds:
+        for domain_value in DnsTrustDomain.objects.filter(environment=normalized_environment).values_list("domain", flat=True):
+            tld_name = _root_tld_name(domain_value)
+            if tld_name and tld_name not in normalized_tlds:
+                normalized_tlds.append(tld_name)
+    egress_version = get_dnsrisk_egress_version()
+    now = timezone.now()
+    results = []
+    for tld_name in normalized_tlds:
+        probe = collect_tld_root_probe(
+            tld_name,
+            timeout=timeout,
+            root_servers=root_servers,
+            transport=str(getattr(settings, "DNSRISK_TRACE_TRANSPORT", "udp") or "udp").strip().lower(),
+        )
+        outcomes = [item for item in (probe.get("outcomes") or []) if isinstance(item, dict)]
+        successful = [item for item in outcomes if item.get("success")]
+        ns_names = sorted({normalize_name(name) for item in successful for name in (item.get("ns") or []) if normalize_name(name)})
+        glue_ips = sorted({str(ip).strip() for item in successful for ip in (item.get("glueIps") or []) if str(ip or "").strip()})
+        distinct_success_servers = {item.get("server") for item in successful if item.get("server")}
+        ok = bool(len(distinct_success_servers) >= 2 and ns_names)
+        if ok:
+            baseline, created = DnsTrustTldBaseline.objects.get_or_create(
+                environment=normalized_environment,
+                tld=tld_name,
+                defaults={
+                    "ns_names_text": json_dumps(ns_names, []),
+                    "glue_ips_text": json_dumps(glue_ips, []),
+                    "egress_version": egress_version,
+                    "captured_at": now,
+                    "enabled": True,
+                },
+            )
+            if not created and overwrite:
+                baseline.ns_names_text = json_dumps(ns_names, [])
+                baseline.glue_ips_text = json_dumps(glue_ips, [])
+                baseline.egress_version = egress_version
+                baseline.captured_at = now
+                baseline.enabled = True
+                baseline.save(update_fields=["ns_names_text", "glue_ips_text", "egress_version", "captured_at", "enabled", "update_time"])
+        results.append(
+            {
+                "tld": tld_name,
+                "environment": normalized_environment,
+                "ok": ok,
+                "nsNames": ns_names,
+                "glueIps": glue_ips,
+                "successServerCount": len(distinct_success_servers),
+                "reason": "" if ok else (probe.get("reason") or "insufficient_root_servers"),
+            }
+        )
+    return {"environment": normalized_environment, "egressVersion": egress_version, "results": results}
 
 
 def submit_risk_feedback(

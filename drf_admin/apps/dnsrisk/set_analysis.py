@@ -25,6 +25,8 @@ CACHE_TTL_SECONDS = 60
 RISK_LABELS = {
     "unreach": "DNS 服务不可达",
     "no_service": "DNS 服务异常",
+    "tld_deleted": "顶级域被删除",
+    "tld_tampered": "顶级域被篡改",
     "refused": "DNS 查询被拒绝",
     "empty_answer": "DNS 空应答",
     "record_deletion": "关键记录缺失",

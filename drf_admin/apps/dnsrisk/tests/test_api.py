@@ -172,10 +172,10 @@ class DnsRiskApiTestCase(APITestCase):
             status="suspicious",
             severity="high",
             suspicious_count=1,
-            summary_message="发现 record_deletion",
+            summary_message="发现 tld_deleted",
             rcode="NXDOMAIN",
             error_kind="",
-            risk_types_text='["record_deletion"]',
+            risk_types_text='["tld_deleted"]',
             evidence_text='{"snapshotId": 1}',
         )
         self.client.force_authenticate(user=self.user)
@@ -204,10 +204,10 @@ class DnsRiskApiTestCase(APITestCase):
             status="suspicious",
             severity="medium",
             suspicious_count=2,
-            summary_message="发现 record_deletion, ns_ip_hijack",
+            summary_message="发现 tld_deleted, ns_ip_hijack",
             rcode="NOERROR",
             error_kind="",
-            risk_types_text='["record_deletion","ns_ip_hijack"]',
+            risk_types_text='["tld_deleted","ns_ip_hijack"]',
             evidence_text='{"confidenceTier":"review_required"}',
         )
         DnsBatchScanResult.objects.create(
@@ -217,10 +217,10 @@ class DnsRiskApiTestCase(APITestCase):
             status="suspicious",
             severity="medium",
             suspicious_count=1,
-            summary_message="发现 record_deletion",
+            summary_message="发现 tld_deleted",
             rcode="NXDOMAIN",
             error_kind="",
-            risk_types_text='["record_deletion"]',
+            risk_types_text='["tld_deleted"]',
             evidence_text='{"confidenceTier":"review_required"}',
         )
         DnsBatchScanResult.objects.create(
@@ -242,7 +242,7 @@ class DnsRiskApiTestCase(APITestCase):
             "/api/netprobe/dns-trust/set-analysis",
             {
                 "job_id": job.id,
-                "risk_types": "record_deletion,ns_ip_hijack",
+                "risk_types": "tld_deleted,ns_ip_hijack",
                 "operation": "intersection",
             },
         )
@@ -269,10 +269,10 @@ class DnsRiskApiTestCase(APITestCase):
             status="suspicious",
             severity="high",
             suspicious_count=1,
-            summary_message="发现 refused",
-            rcode="REFUSED",
+            summary_message="发现 tld_deleted",
+            rcode="NXDOMAIN",
             error_kind="",
-            risk_types_text='["refused"]',
+            risk_types_text='["tld_deleted"]',
             evidence_text='{"confidenceTier":"high_confidence"}',
         )
         DnsBatchScanResult.objects.create(
@@ -309,10 +309,10 @@ class DnsRiskApiTestCase(APITestCase):
             status="suspicious",
             severity="high",
             suspicious_count=1,
-            summary_message="发现 refused",
-            rcode="REFUSED",
+            summary_message="发现 tld_deleted",
+            rcode="NXDOMAIN",
             error_kind="",
-            risk_types_text='["refused"]',
+            risk_types_text='["tld_deleted"]',
             evidence_text='{"confidenceTier":"high_confidence"}',
         )
         cursor = mocked_connections.__getitem__.return_value.cursor.return_value.__enter__.return_value
@@ -325,7 +325,7 @@ class DnsRiskApiTestCase(APITestCase):
             {
                 "sources": "both",
                 "job_id": job.id,
-                "set_codes": "active:refused,passive:gtld error",
+                "set_codes": "active:tld_deleted,passive:gtld error",
                 "operation": "intersection",
             },
         )
@@ -374,10 +374,10 @@ class DnsRiskApiTestCase(APITestCase):
                 status="suspicious",
                 severity="medium",
                 suspicious_count=1,
-                summary_message="发现 refused",
-                rcode="REFUSED",
+                summary_message="发现 tld_deleted",
+                rcode="NXDOMAIN",
                 error_kind="",
-                risk_types_text='["refused"]',
+                risk_types_text='["tld_deleted"]',
                 evidence_text='{"confidenceTier":"high_confidence"}',
             )
 
@@ -386,7 +386,7 @@ class DnsRiskApiTestCase(APITestCase):
             "/api/netprobe/dns-trust/set-analysis",
             {
                 "job_id": job.id,
-                "risk_types": "refused",
+                "risk_types": "tld_deleted",
                 "operation": "union",
                 "page": 2,
                 "page_size": 2,
