@@ -136,6 +136,70 @@ def run_intel_scan_task_sync(task_id):
     return task
 
 
+def _find_prod_trusted_host(fqdn):
+    from dnsrisk.models import DnsTrustDomain, DnsTrustHost
+
+    return (
+        DnsTrustHost.objects.filter(
+            domain__environment=DnsTrustDomain.ENV_PROD,
+            fqdn=fqdn,
+            baseline_status=DnsTrustHost.STATUS_TRUSTED,
+            enabled=True,
+        )
+        .select_related("domain")
+        .order_by("-id")
+        .first()
+    )
+
+
+def _copy_prod_baseline_to_temp_host(temp_host, prod_host):
+    """把生产可信主机的记录基线和委派基线复制到临时 lab 主机；仅用于本次检测，随后随临时主机删除。"""
+    if not temp_host or not prod_host:
+        return False
+    from dnsrisk.models import DnsTrustDelegationBaseline, DnsTrustRecordBaseline
+
+    prod_records = list(DnsTrustRecordBaseline.objects.filter(host=prod_host))
+    prod_delegation = DnsTrustDelegationBaseline.objects.filter(host=prod_host).first()
+    if not prod_records and not prod_delegation:
+        return False
+
+    DnsTrustRecordBaseline.objects.filter(host=temp_host).delete()
+    if prod_records:
+        DnsTrustRecordBaseline.objects.bulk_create(
+            [
+                DnsTrustRecordBaseline(
+                    host=temp_host,
+                    section=record.section,
+                    rrname=record.rrname,
+                    rrtype=record.rrtype,
+                    rrvalue=record.rrvalue,
+                    ttl_min=record.ttl_min,
+                    ttl_max=record.ttl_max,
+                    is_required=record.is_required,
+                    egress_version=record.egress_version or prod_host.baseline_egress_version,
+                )
+                for record in prod_records
+            ],
+            batch_size=200,
+        )
+    if prod_delegation:
+        DnsTrustDelegationBaseline.objects.update_or_create(
+            host=temp_host,
+            defaults={
+                "batch": prod_delegation.batch,
+                "egress_version": prod_delegation.egress_version or prod_host.baseline_egress_version,
+                "ns_names_text": prod_delegation.ns_names_text,
+                "glue_ips_text": prod_delegation.glue_ips_text,
+                "captured_at": prod_delegation.captured_at,
+            },
+        )
+    else:
+        DnsTrustDelegationBaseline.objects.filter(host=temp_host).delete()
+    temp_host.baseline_egress_version = prod_host.baseline_egress_version
+    temp_host.save(update_fields=["baseline_egress_version", "update_time"])
+    return True
+
+
 def _execute_intel_scan_task(task):
     from dnsrisk.models import DnsBatchScanJob, DnsBatchScanResult, DnsTrustDomain, DnsTrustHost
     from dnsrisk.services import create_scan_job, run_scan_job_sync
@@ -160,6 +224,7 @@ def _execute_intel_scan_task(task):
             )
             if domain_created:
                 temp_domain_ids.append(domain_row.id)
+            copied_host_ids = set()
             for row in rows_by_domain[apex]:
                 host_row, host_created = DnsTrustHost.objects.get_or_create(
                     domain=domain_row,
@@ -173,8 +238,35 @@ def _execute_intel_scan_task(task):
                 )
                 if host_created:
                     temp_host_ids.append(host_row.id)
+                if host_created or str(host_row.notes or "").startswith("intel-scan-task="):
+                    prod_host = _find_prod_trusted_host(row.fqdn)
+                    if prod_host and _copy_prod_baseline_to_temp_host(host_row, prod_host):
+                        copied_host_ids.add(host_row.id)
                 host_ids.append(host_row.id)
                 row_by_host_id[host_row.id] = row
+            # zone 级风险（NS 名称/Glue IP）比较依赖 apex 主机的基线；即使没有单独提交 apex，
+            # 也从生产可信 apex 主机复制一份供本次临时判定使用，但不把它加入扫描对象/结果。
+            temp_apex_host = DnsTrustHost.objects.filter(domain=domain_row, fqdn=apex).first()
+            if temp_apex_host is None:
+                prod_apex_host = _find_prod_trusted_host(apex)
+                if prod_apex_host:
+                    temp_apex_host, apex_created = DnsTrustHost.objects.get_or_create(
+                        domain=domain_row,
+                        fqdn=apex,
+                        defaults={
+                            "baseline_status": DnsTrustHost.STATUS_TRUSTED,
+                            "baseline_source": DnsTrustHost.SOURCE_MANUAL,
+                            "enabled": True,
+                            "notes": "intel-scan-task=%s apex-baseline" % task.id,
+                        },
+                    )
+                    if apex_created:
+                        temp_host_ids.append(temp_apex_host.id)
+            if temp_apex_host is not None and temp_apex_host.id not in copied_host_ids:
+                prod_apex_host = _find_prod_trusted_host(apex)
+                if prod_apex_host:
+                    _copy_prod_baseline_to_temp_host(temp_apex_host, prod_apex_host)
+                    copied_host_ids.add(temp_apex_host.id)
         job = None
         try:
             job = create_scan_job(

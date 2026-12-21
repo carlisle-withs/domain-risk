@@ -9,7 +9,15 @@ from dnsrisk.intel_open import (
     normalize_intel_filters,
     serialize_filters,
 )
-from dnsrisk.models import DnsRiskVerdictLatest, DnsTrustDomain, DnsTrustHost, IntelScanTaskDomain
+from dnsrisk.intel_scan import _copy_prod_baseline_to_temp_host
+from dnsrisk.models import (
+    DnsRiskVerdictLatest,
+    DnsTrustDelegationBaseline,
+    DnsTrustDomain,
+    DnsTrustHost,
+    DnsTrustRecordBaseline,
+    IntelScanTaskDomain,
+)
 
 VERDICTS_URL = "/api/netprobe/dns-trust/intel/verdicts"
 EXPORT_JOBS_URL = "/api/netprobe/dns-trust/intel/export-jobs"
@@ -236,3 +244,54 @@ class IntelScanTaskTestCase(APITestCase):
         self.assertEqual(fqdns, ["example.com", "www.example.com", "www.www.example.com"])
         self.assertEqual(fqdns.count("www.example.com"), 1)
         self.assertEqual(response.data["task"]["totalDomains"], 1)
+
+@override_settings(INTEL_OPEN_API_KEYS=["test-intel-key"], INTEL_OPEN_API_KEY_FILE="")
+class IntelScanBaselineCopyTestCase(APITestCase):
+    def test_copy_prod_baseline_to_temp_host(self):
+        prod_domain = DnsTrustDomain.objects.create(domain="xincheping.com", environment="prod")
+        prod_host = DnsTrustHost.objects.create(
+            domain=prod_domain,
+            fqdn="xincheping.com",
+            baseline_status=DnsTrustHost.STATUS_TRUSTED,
+            baseline_egress_version="egress-v1",
+        )
+        DnsTrustRecordBaseline.objects.create(
+            host=prod_host,
+            section="answer",
+            rrname="xincheping.com",
+            rrtype="NS",
+            rrvalue="dns21.hichina.com.",
+            ttl_min=3600,
+            ttl_max=3600,
+            is_required=True,
+            egress_version="egress-v1",
+        )
+        DnsTrustDelegationBaseline.objects.create(
+            host=prod_host,
+            egress_version="egress-v1",
+            ns_names_text='["dns21.hichina.com", "dns22.hichina.com"]',
+            glue_ips_text='["120.76.107.38"]',
+        )
+        lab_domain = DnsTrustDomain.objects.create(domain="xincheping.com", environment="lab")
+        temp_host = DnsTrustHost.objects.create(
+            domain=lab_domain,
+            fqdn="xincheping.com",
+            baseline_status=DnsTrustHost.STATUS_TRUSTED,
+        )
+
+        copied = _copy_prod_baseline_to_temp_host(temp_host, prod_host)
+
+        self.assertTrue(copied)
+        temp_host.refresh_from_db()
+        self.assertEqual(temp_host.baseline_egress_version, "egress-v1")
+        self.assertEqual(
+            list(
+                DnsTrustRecordBaseline.objects.filter(host=temp_host).values_list(
+                    "rrname", "rrtype", "rrvalue", "egress_version"
+                )
+            ),
+            [("xincheping.com", "NS", "dns21.hichina.com.", "egress-v1")],
+        )
+        temp_delegation = DnsTrustDelegationBaseline.objects.get(host=temp_host)
+        self.assertEqual(temp_delegation.ns_names, ["dns21.hichina.com", "dns22.hichina.com"])
+        self.assertEqual(temp_delegation.glue_ips, ["120.76.107.38"])
