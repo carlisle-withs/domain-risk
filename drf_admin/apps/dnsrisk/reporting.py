@@ -284,6 +284,13 @@ def _build_scan_job_report_context_from_job(job, sample_limit=DEFAULT_RISK_SAMPL
         suspicious_hosts = int(job.suspicious_hosts or len(suspicious_rows))
         error_hosts = int(job.error_hosts or len(error_rows))
 
+        try:
+            from dnsrisk.intel_open import build_intel_verdict_report
+
+            extended_report = build_intel_verdict_report({"environment": job.environment or "prod"})
+        except Exception:
+            extended_report = {}
+
         return {
             "title": "DNS 风险检测报告",
             "generatedAt": timezone.now(),
@@ -313,6 +320,7 @@ def _build_scan_job_report_context_from_job(job, sample_limit=DEFAULT_RISK_SAMPL
             "hasSuspicious": bool(suspicious_details),
             "hasErrors": bool(error_rows),
             "sampleLimit": sample_limit,
+            "extendedReport": extended_report,
         }
     except Exception as exc:
         raise DnsRiskReportContextBuildError("报告上下文构建失败: %s" % exc)
@@ -544,6 +552,63 @@ def _reportlab_line_items(context):
                     row["summary_message"] or "--",
                 )
             )
+    extended = context.get("extendedReport") or {}
+    if extended:
+        rows.append("")
+        rows.append("扩展分析报告")
+        catalog = extended.get("methodCatalog") or []
+        rows.append("检测方法目录（%s 种）: %s" % (len(catalog), ", ".join(item.get("label") or item.get("code") or "" for item in catalog)))
+        quality = extended.get("dnsServiceQuality") or {}
+        q_summary = quality.get("summary") or {}
+        rows.append(
+            "解析服务质量: 样本 %s，解析器 %s，平均质量分 %s，高可用 %s，降级 %s"
+            % (
+                quality.get("sampleCount", 0),
+                quality.get("resolverCount", 0),
+                q_summary.get("avgQualityScore", "--"),
+                q_summary.get("highAvailabilityCount", 0),
+                q_summary.get("degradedCount", 0),
+            )
+        )
+        for resolver in (quality.get("resolvers") or [])[:5]:
+            rows.append(
+                "解析器 %s | 成功率 %s | 超时率 %s | 平均延迟 %sms | 质量分 %s | 高可用 %s"
+                % (
+                    resolver.get("resolver", "--"),
+                    resolver.get("successRate", "--"),
+                    resolver.get("timeoutRate", "--"),
+                    resolver.get("avgLatencyMs", "--"),
+                    resolver.get("qualityScore", "--"),
+                    "是" if resolver.get("highAvailability") else "否",
+                )
+            )
+        anomalies = extended.get("dnsTrafficAnomalies") or {}
+        rows.append(
+            "DNS 流量异常: 快照 %s，主机 %s，异常 %s"
+            % (anomalies.get("snapshotCount", 0), anomalies.get("hostCount", 0), anomalies.get("anomalyCount", 0))
+        )
+        for item in (anomalies.get("anomalies") or [])[:5]:
+            rows.append(
+                "异常 %s | %s | 观测 %s | z=%s | %s"
+                % (
+                    item.get("fqdn", "--"),
+                    item.get("metric", "--"),
+                    item.get("observed", "--"),
+                    item.get("zScore", "--"),
+                    item.get("reason", "--"),
+                )
+            )
+        passive = extended.get("passiveMeasurement") or {}
+        p_summary = passive.get("summary") or {}
+        rows.append(
+            "被动测量: 可用 %s，总告警 %s，域名 %s，服务器 %s"
+            % (
+                "是" if passive.get("available") else "否",
+                p_summary.get("totalAlerts", 0),
+                p_summary.get("domainCount", 0),
+                p_summary.get("serverIpCount", 0),
+            )
+        )
     return rows
 
 

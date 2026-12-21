@@ -20,13 +20,15 @@ def _percentile(values, pct):
     return round(ordered[index], 2)
 
 
-def evaluate_dns_service_quality(environment="prod", window_hours=24):
+def evaluate_dns_service_quality(environment="prod", window_hours=24, fqdn=None):
     """基于观测快照评估各解析器/DNS 服务的解析质量与高可用性。"""
     window_hours = max(1, min(int(window_hours or 24), 720))
     since = timezone.now() - timedelta(hours=window_hours)
     queryset = DnsObservationSnapshot.objects.filter(create_time__gte=since)
-    if environment:
+    if environment and environment != "all":
         queryset = queryset.filter(host__domain__environment=environment)
+    if fqdn:
+        queryset = queryset.filter(fqdn__iexact=str(fqdn).strip().lower().rstrip("."))
     rows = list(
         queryset.only(
             "id", "resolver_ip", "status", "rcode", "error_kind", "latency_ms", "node_code", "region_code"
@@ -85,14 +87,16 @@ def evaluate_dns_service_quality(environment="prod", window_hours=24):
     }
 
 
-def detect_dns_traffic_anomalies(environment="prod", window_hours=24, z_threshold=3.0):
+def detect_dns_traffic_anomalies(environment="prod", window_hours=24, z_threshold=3.0, fqdn=None):
     """基于历史统计分布识别 DNS 延迟、错误率等流量异常（统计/机器学习异常检测基础）。"""
     window_hours = max(1, min(int(window_hours or 24), 720))
     z_threshold = max(1.0, float(z_threshold or 3.0))
     since = timezone.now() - timedelta(hours=window_hours)
     queryset = DnsObservationSnapshot.objects.filter(create_time__gte=since)
-    if environment:
+    if environment and environment != "all":
         queryset = queryset.filter(host__domain__environment=environment)
+    if fqdn:
+        queryset = queryset.filter(fqdn__iexact=str(fqdn).strip().lower().rstrip("."))
     snapshots = list(
         queryset.select_related("host", "host__domain").only(
             "id", "host_id", "fqdn", "zone_domain", "status", "rcode", "error_kind", "latency_ms",
@@ -266,5 +270,39 @@ def fuse_distributed_events(events, salt="", max_events=1000):
             "fields": ["clientIp", "serverIp", "domain"],
         },
         "items": fused[:500],
+    }
+
+
+def build_passive_measurement_report(filters=None):
+    """汇总被动测量报告数据（数据库不可用时返回 unavailable，不阻断主报告）。"""
+    filters = dict(filters or {})
+    filters.setdefault("window", "24h")
+    filters.setdefault("page", 1)
+    filters.setdefault("size", 20)
+    try:
+        from netprobe.selectors.passive_alerts import build_passive_alerts_overview
+
+        overview = build_passive_alerts_overview(filters)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "available": False,
+            "message": "被动测量数据暂不可用: %s" % str(exc)[:180],
+            "summary": {},
+            "alertTypes": [],
+            "topDomains": [],
+            "topServerIps": [],
+            "privacyNote": "被动测量融合入口支持 IP/域名哈希脱敏后跨节点汇聚。",
+        }
+    available = bool(overview.get("available", True))
+    message = overview.get("message") or ""
+    return {
+        "available": available,
+        "message": message,
+        "filters": overview.get("filters") or {},
+        "summary": overview.get("summary") or {},
+        "alertTypes": (overview.get("options") or {}).get("alertTypes") or [],
+        "topDomains": ((overview.get("rankings") or {}).get("topDomains") or [])[:10],
+        "topServerIps": ((overview.get("rankings") or {}).get("topServerIps") or [])[:10],
+        "privacyNote": "对外报告仅展示聚合统计，不输出客户端原始 IP；融合接口采用共享盐值哈希脱敏。",
     }
 

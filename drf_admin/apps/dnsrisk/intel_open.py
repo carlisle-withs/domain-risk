@@ -20,6 +20,7 @@ from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
 from dnsrisk.models import DnsRiskVerdictLatest, DnsTrustDomain, IntelExportJob
+from dnsrisk.risk_rules import CORE_RISK_GROUPS, build_method_catalog
 from dnsrisk.services import (
     STABLE_BATCH_RISKS,
     get_method_code_by_risk,
@@ -198,6 +199,58 @@ def intel_verdict_queryset(filters=None):
     return queryset
 
 
+def build_intel_verdict_report(filters=None):
+    """构建对外情报接口的完整分析报告：方法目录 + 解析质量 + 流量异常 + 被动测量汇总。"""
+    filters = filters or {}
+    environment = str(filters.get("environment") or "prod").strip().lower()
+    environment_arg = None if environment == "all" else environment
+    fqdn = str(filters.get("fqdn") or "").strip().lower() or None
+    window_hours = 24
+    method_catalog = build_method_catalog()
+    try:
+        from netprobe.services.advanced import (
+            build_passive_measurement_report,
+            detect_dns_traffic_anomalies,
+            evaluate_dns_service_quality,
+        )
+
+        dns_service_quality = evaluate_dns_service_quality(
+            environment=environment_arg, window_hours=window_hours, fqdn=fqdn
+        )
+        dns_traffic_anomalies = detect_dns_traffic_anomalies(
+            environment=environment_arg, window_hours=window_hours, fqdn=fqdn
+        )
+        passive_measurement = build_passive_measurement_report(
+            {"window": "24h", "keyword": fqdn or "", "page": 1, "size": 20}
+        )
+    except Exception as exc:  # noqa: BLE001
+        dns_service_quality = {"available": False, "message": str(exc)[:200], "resolvers": []}
+        dns_traffic_anomalies = {"available": False, "message": str(exc)[:200], "anomalies": []}
+        passive_measurement = {"available": False, "message": str(exc)[:200]}
+    return {
+        "generatedAt": timezone.now().isoformat(),
+        "environment": environment,
+        "fqdn": fqdn or "",
+        "windowHours": window_hours,
+        "riskScope": {
+            "categories": [
+                {
+                    "code": group.get("code"),
+                    "label": group.get("label"),
+                    "shortLabel": group.get("shortLabel"),
+                    "riskTypes": list(group.get("riskTypes") or []),
+                }
+                for group in CORE_RISK_GROUPS
+            ],
+            "riskTypes": list(STABLE_BATCH_RISKS),
+        },
+        "methodCatalog": method_catalog,
+        "dnsServiceQuality": dns_service_quality,
+        "dnsTrafficAnomalies": dns_traffic_anomalies,
+        "passiveMeasurement": passive_measurement,
+    }
+
+
 def intel_verdicts_payload(filters=None, page=1, page_size=200):
     page = max(int(page or 1), 1)
     page_size = min(max(int(page_size or 200), 1), 1000)
@@ -213,6 +266,7 @@ def intel_verdicts_payload(filters=None, page=1, page_size=200):
         "totalPages": (total + page_size - 1) // page_size if total else 0,
         "serverTime": timezone.now().isoformat(),
         "filters": serialize_filters(filters),
+        "report": build_intel_verdict_report(filters),
     }
 
 
@@ -276,6 +330,7 @@ def run_intel_export_job_sync(job_id):
         file_path = os.path.join(intel_export_dir(), file_name)
         queryset = intel_verdict_queryset(filters)
         total = 0
+        export_report = build_intel_verdict_report(filters) if format_code == IntelExportJob.FORMAT_JSON else None
         with open(file_path, "wb") as handle:
             if format_code == IntelExportJob.FORMAT_CSV:
                 writer = csv.writer(io.TextIOWrapper(handle, encoding="utf-8-sig", newline=""))
@@ -312,7 +367,12 @@ def run_intel_export_job_sync(job_id):
                     first = False
                     total += 1
                 if format_code == IntelExportJob.FORMAT_JSON:
-                    handle.write(('], "total": %d}' % total).encode("utf-8"))
+                    handle.write(
+                        (
+                            '], "total": %d, "report": %s}'
+                            % (total, json.dumps(export_report, ensure_ascii=False, default=str))
+                        ).encode("utf-8")
+                    )
             handle.flush()
         digest = hashlib.sha256()
         with open(file_path, "rb") as handle:

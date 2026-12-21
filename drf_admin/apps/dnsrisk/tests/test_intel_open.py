@@ -134,6 +134,19 @@ class IntelVerdictFeedTestCase(APITestCase):
         self.assertEqual(self._get(updatedSince="yesterday").status_code, 400)
         self.assertEqual(self._get(updated_since="yesterday").status_code, 400)
 
+    def test_verdicts_payload_includes_complete_analysis_report(self):
+        response = self._get(environment="all")
+
+        self.assertEqual(response.status_code, 200)
+        report = response.data["data"]["report"]
+        self.assertIn("methodCatalog", report)
+        self.assertIn("dnsServiceQuality", report)
+        self.assertIn("dnsTrafficAnomalies", report)
+        self.assertIn("passiveMeasurement", report)
+        self.assertEqual(len(report["methodCatalog"]), 13)
+        self.assertEqual(report["environment"], "all")
+        self.assertEqual(len(report["riskScope"]["categories"]), 3)
+
     def test_normal_verdict_carries_no_severity_or_confidence(self):
         response = self._get(risk_type="tld_deleted")
         record = response.data["data"]["results"][0]

@@ -244,6 +244,134 @@
   <div class="empty">未发现异常主机。</div>
   {% endif %}
 
+  {% if extendedReport %}
+  <h2>扩展分析报告</h2>
+  <div class="muted">包含当前环境最近 24 小时解析服务质量、DNS 流量统计异常与被动测量汇总。</div>
+
+  <h3>检测方法目录（{{ extendedReport.methodCatalog|length }} 种）</h3>
+  <table>
+    <thead>
+      <tr>
+        <th>方法编码</th>
+        <th>方法名称</th>
+        <th>说明</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for method in extendedReport.methodCatalog %}
+      <tr>
+        <td>{{ method.code }}</td>
+        <td>{{ method.label }}</td>
+        <td>{{ method.description }}</td>
+      </tr>
+      {% empty %}
+      <tr><td colspan="3">--</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <h3>解析服务质量与高可用评估</h3>
+  {% if extendedReport.dnsServiceQuality %}
+  <div class="muted">
+    样本数 {{ extendedReport.dnsServiceQuality.sampleCount }} ·
+    解析器 {{ extendedReport.dnsServiceQuality.resolverCount }} ·
+    平均质量分 {{ extendedReport.dnsServiceQuality.summary.avgQualityScore|default:"--" }} ·
+    高可用 {{ extendedReport.dnsServiceQuality.summary.highAvailabilityCount }} ·
+    降级 {{ extendedReport.dnsServiceQuality.summary.degradedCount }}
+  </div>
+  <table>
+    <thead>
+      <tr>
+        <th>解析器</th>
+        <th>样本数</th>
+        <th>成功率</th>
+        <th>超时率</th>
+        <th>平均延迟(ms)</th>
+        <th>P95延迟(ms)</th>
+        <th>质量分</th>
+        <th>高可用</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for resolver in extendedReport.dnsServiceQuality.resolvers %}
+      <tr>
+        <td>{{ resolver.resolver }}</td>
+        <td>{{ resolver.sampleCount }}</td>
+        <td>{{ resolver.successRate }}</td>
+        <td>{{ resolver.timeoutRate }}</td>
+        <td>{{ resolver.avgLatencyMs|default:"--" }}</td>
+        <td>{{ resolver.p95LatencyMs|default:"--" }}</td>
+        <td>{{ resolver.qualityScore }}</td>
+        <td>{% if resolver.highAvailability %}是{% else %}否{% endif %}</td>
+      </tr>
+      {% empty %}
+      <tr><td colspan="8">暂无解析质量数据</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  <h3>DNS 流量统计异常检测</h3>
+  {% if extendedReport.dnsTrafficAnomalies %}
+  <div class="muted">
+    快照数 {{ extendedReport.dnsTrafficAnomalies.snapshotCount }} ·
+    主机数 {{ extendedReport.dnsTrafficAnomalies.hostCount }} ·
+    异常数 {{ extendedReport.dnsTrafficAnomalies.anomalyCount }}
+  </div>
+  <table>
+    <thead>
+      <tr>
+        <th>主机</th>
+        <th>指标</th>
+        <th>观测值</th>
+        <th>基线均值</th>
+        <th>z-score</th>
+        <th>级别</th>
+        <th>原因</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for item in extendedReport.dnsTrafficAnomalies.anomalies %}
+      <tr>
+        <td>{{ item.fqdn }}</td>
+        <td>{{ item.metric }}</td>
+        <td>{{ item.observed }}</td>
+        <td>{{ item.baselineMean|default:"--" }}</td>
+        <td>{{ item.zScore|default:"--" }}</td>
+        <td>{{ item.severity }}</td>
+        <td>{{ item.reason }}</td>
+      </tr>
+      {% empty %}
+      <tr><td colspan="7">未发现流量统计异常</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  <h3>被动测量与分布式融合</h3>
+  {% if extendedReport.passiveMeasurement %}
+  <div class="muted">
+    可用状态：{% if extendedReport.passiveMeasurement.available %}可用{% else %}不可用{% endif %} ·
+    告警总数 {{ extendedReport.passiveMeasurement.summary.totalAlerts|default:0 }} ·
+    域名数 {{ extendedReport.passiveMeasurement.summary.domainCount|default:0 }} ·
+    服务器IP数 {{ extendedReport.passiveMeasurement.summary.serverIpCount|default:0 }}
+  </div>
+  <div class="muted">{{ extendedReport.passiveMeasurement.privacyNote }}</div>
+  <table>
+    <thead>
+      <tr><th>告警类型</th><th>数量</th></tr>
+    </thead>
+    <tbody>
+      {% for item in extendedReport.passiveMeasurement.alertTypes %}
+      <tr><td>{{ item.name }}</td><td>{{ item.count }}</td></tr>
+      {% empty %}
+      <tr><td colspan="2">{{ extendedReport.passiveMeasurement.message|default:"暂无可汇总的被动测量数据" }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+  {% endif %}
+
   <div class="page-break"></div>
   <h2>附录 A：全部异常主机明细</h2>
   {% if hasSuspicious %}
