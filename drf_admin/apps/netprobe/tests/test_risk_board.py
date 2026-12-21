@@ -55,10 +55,10 @@ class RiskBoardApiTests(APITestCase):
             status="suspicious",
             severity="high",
             suspicious_count=1,
-            summary_message="发现 refused",
-            rcode="REFUSED",
-            risk_types_text='["refused"]',
-            evidence_text='{"confidenceTier":"high_confidence","verdicts":[{"riskType":"refused","severity":"high","confidenceTier":"high_confidence","confidenceLabel":"高置信异常","summary":"DNS 返回 REFUSED"}]}',
+            summary_message="发现 tld_deleted",
+            rcode="NXDOMAIN",
+            risk_types_text='["tld_deleted"]',
+            evidence_text='{"confidenceTier":"high_confidence","verdicts":[{"riskType":"tld_deleted","severity":"high","confidenceTier":"high_confidence","confidenceLabel":"高置信异常","summary":"根区中顶级域委派被删除"}]}',
         )
 
         task = NetProbeTask.objects.create(
@@ -139,10 +139,10 @@ class RiskBoardApiTests(APITestCase):
         self.assertIn("categories", risk_type_payload)
         self.assertEqual(risk_type_payload["summary"]["eventCount"], 1)
         categories = {item["riskType"]: item for item in risk_type_payload["categories"]}
-        self.assertIn("refused", categories)
-        self.assertEqual(categories["refused"]["count"], 1)
-        self.assertGreater(len(categories["refused"]["samples"]), 0)
-        self.assertTrue(categories["refused"]["samples"][0]["drilldownUrl"])
+        self.assertIn("tld_deleted", categories)
+        self.assertEqual(categories["tld_deleted"]["count"], 1)
+        self.assertGreater(len(categories["tld_deleted"]["samples"]), 0)
+        self.assertTrue(categories["tld_deleted"]["samples"][0]["drilldownUrl"])
         self.assertNotIn("", categories)
 
     @mock.patch("netprobe.selectors.risk_board._lookup_ip_geo", return_value={"ip": "1.1.1.1", "country": "AU", "region": "NSW", "city": "Sydney", "latitude": -33.8, "longitude": 151.2})
