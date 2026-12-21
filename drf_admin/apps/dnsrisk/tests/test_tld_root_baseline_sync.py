@@ -3,6 +3,7 @@
 import json
 from unittest import mock
 
+from django.core.management import call_command
 from django.test import TestCase
 
 from dnsrisk import services as dnsrisk_services
@@ -122,3 +123,30 @@ class TldRootBaselineSyncTests(TestCase):
         baseline = DnsTrustTldBaseline.objects.get(environment="prod", tld="com")
         self.assertEqual(json.loads(baseline.ns_names_text), ["a.gtld-servers.net", "b.gtld-servers.net"])
         self.assertEqual(json.loads(baseline.glue_ips_text), ["192.5.6.30", "192.5.6.31"])
+
+    def test_management_command_accepts_scope_all_options(self):
+        fake_result = {"environment": "prod", "total": 2, "succeeded": 2, "failed": 0, "results": []}
+        with mock.patch(
+            "dnsrisk.management.commands.sync_tld_root_baselines.sync_tld_root_baselines",
+            return_value=fake_result,
+        ) as sync_mock:
+            call_command(
+                "sync_tld_root_baselines",
+                "--environment",
+                "prod",
+                "--scope",
+                "all",
+                "--timeout",
+                "2",
+                "--workers",
+                "4",
+                "--http-timeout",
+                "15",
+            )
+
+        kwargs = sync_mock.call_args.kwargs
+        self.assertTrue(kwargs["include_all_tlds"])
+        self.assertEqual(kwargs["environment"], "prod")
+        self.assertEqual(kwargs["timeout"], 2.0)
+        self.assertEqual(kwargs["max_workers"], 4)
+        self.assertEqual(kwargs["http_timeout"], 15.0)

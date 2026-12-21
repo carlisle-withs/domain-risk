@@ -21,7 +21,7 @@ class Command(BaseCommand):
         parser.add_argument("--root-zone-url", default="", help="覆盖 IANA root.zone URL")
         parser.add_argument("--root-servers", default="", help="逗号分隔的根服务器 IP；留空使用默认根服务器列表")
         parser.add_argument("--timeout", type=float, default=3.0)
-        parser.add_argument("--http-timeout", type=20, default=20.0)
+        parser.add_argument("--http-timeout", type=float, default=20.0)
         parser.add_argument("--workers", type=int, default=None, help="并发探测 TLD 数量；默认读取 DNSRISK_TLD_SYNC_MAX_WORKERS 或 8")
         parser.add_argument("--max-servers", type=int, default=5, help="每个 TLD 最多探测的根服务器数量")
         parser.add_argument("--limit", type=int, default=None, help="只同步前 N 个 TLD（调试/冒烟用）")
