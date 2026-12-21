@@ -958,6 +958,12 @@ class RuleRegressionTests(TestCase):
                 "registration_information_validation",
                 "reverse_dns_validation",
                 "multi_probe_consensus",
+                "ttl_path_hijack_detection",
+                "edns_error_reporting_validation",
+                "root_mirror_identification",
+                "dns_service_quality_evaluation",
+                "dns_traffic_anomaly_detection",
+                "passive_measurement_fusion",
             },
         )
 

@@ -190,6 +190,42 @@ OWNERSHIP_METHOD_CATALOG = [
         "riskTypes": ["unreach", "no_service", "tld_deleted", "tld_tampered", "ns_name_hijack", "ns_ip_hijack", "domain_answer_hijack"],
     },
     {
+        "code": "ttl_path_hijack_detection",
+        "label": "TTL 定制路径劫持检测",
+        "description": "基于定制 TTL 请求包二分探测法检测解析路径劫持节点。",
+        "riskTypes": ["domain_answer_hijack", "ns_ip_hijack"],
+    },
+    {
+        "code": "edns_error_reporting_validation",
+        "label": "EDNS 扩展错误解析",
+        "description": "解析 RFC 8914 EDNS0 扩展错误与 RFC 9567 Report-Channel 选项作为风险证据。",
+        "riskTypes": ["domain_answer_hijack"],
+    },
+    {
+        "code": "root_mirror_identification",
+        "label": "根镜像识别与定位",
+        "description": "通过 EDNS NSID 识别根服务器镜像标识并聚类定位。",
+        "riskTypes": ["unreach", "no_service"],
+    },
+    {
+        "code": "dns_service_quality_evaluation",
+        "label": "解析服务质量与高可用评估",
+        "description": "基于解析成功率、延迟和错误分布评估 DNS 解析服务质量和高可用性。",
+        "riskTypes": ["unreach", "no_service", "domain_answer_hijack"],
+    },
+    {
+        "code": "dns_traffic_anomaly_detection",
+        "label": "DNS 流量统计异常检测",
+        "description": "基于历史统计分布识别 DNS 查询延迟、错误率和记录变化的统计异常。",
+        "riskTypes": ["domain_answer_hijack", "ns_name_hijack", "ns_ip_hijack"],
+    },
+    {
+        "code": "passive_measurement_fusion",
+        "label": "被动测量脱敏与融合",
+        "description": "对被动测量事件做隐私脱敏和分布式特征融合汇聚。",
+        "riskTypes": ["unreach", "no_service", "tld_deleted", "tld_tampered", "domain_answer_hijack"],
+    },
+    {
         "code": "authority_chain_integrity",
         "label": "权威链完整性校验",
         "description": "通过 NS / SOA / Glue / AXFR / 泛解析 等链路特征识别所有权相关权威链异常。",
@@ -2317,7 +2353,13 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
                 "observed": sorted(observed_values),
             }
     registration_tampered = bool(registration_check_evidence.get("tampered"))
-    domain_answer_hijack_hit = bool(answer_mismatch_types or registration_tampered)
+    ttl_path_hijack_evidence = (snapshot.flags or {}).get("ttlPathHijack") if isinstance((snapshot.flags or {}).get("ttlPathHijack"), dict) else {}
+    path_hijack_hit = bool(ttl_path_hijack_evidence.get("hijacked"))
+    edns_options = (snapshot.flags or {}).get("ednsOptions") or []
+    extended_dns_errors = (snapshot.flags or {}).get("extendedDnsErrors") or [item for item in edns_options if isinstance(item, dict) and item.get("optionCode") == 15]
+    report_channels = (snapshot.flags or {}).get("reportChannels") or [item for item in edns_options if isinstance(item, dict) and item.get("optionCode") == 18]
+    root_mirror_info = (snapshot.flags or {}).get("rootMirrorInfo") if isinstance((snapshot.flags or {}).get("rootMirrorInfo"), dict) else {}
+    domain_answer_hijack_hit = bool(answer_mismatch_types or registration_tampered or path_hijack_hit)
     domain_answer_evidence_available = bool(authorized_answer_by_type) or bool(registration_check_evidence.get("observedAvailable"))
     if baseline_insufficient:
         domain_answer_status = DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE
@@ -2325,7 +2367,9 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         domain_answer_insufficient_reason = "baseline_stale" if baseline_stale else "baseline_missing"
     elif domain_answer_hijack_hit:
         domain_answer_status = DnsRiskVerdictLatest.STATUS_SUSPICIOUS
-        if answer_mismatch_types:
+        if path_hijack_hit:
+            domain_answer_summary = "需复核异常：TTL 定制路径探测发现解析路径劫持（跳数=%s）" % ttl_path_hijack_evidence.get("hijackHop")
+        elif answer_mismatch_types:
             domain_answer_summary = "需复核异常：权威应答内容与基线不一致（%s）" % ",".join(sorted(answer_mismatch_types.keys())[:4])
         else:
             domain_answer_summary = "需复核异常：域名注册信息与基线不一致（%s）" % ",".join(registration_check_evidence.get("reasons") or [])
@@ -2357,6 +2401,10 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         "registrationCheck": registration_check_evidence,
         "reverseDnsValidation": reverse_dns_validation_evidence,
         "multiProbeConsensus": multi_probe_consensus,
+        "ttlPathHijack": ttl_path_hijack_evidence,
+        "ednsErrors": extended_dns_errors,
+        "reportChannels": report_channels,
+        "rootMirrorInfo": root_mirror_info,
         "nsLayer": ns_layer_evidence,
     }
     if domain_answer_insufficient_reason:
@@ -2415,6 +2463,7 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         "failureLayer": unreach_failure_layer,
         "rootLayer": root_layer_evidence,
         "tldAvailabilityLayer": tld_availability_evidence if tld_availability_evidence.get("available") else {},
+        "rootMirrorInfo": (snapshot.flags or {}).get("rootMirrorInfo") if isinstance((snapshot.flags or {}).get("rootMirrorInfo"), dict) else {},
     }
     if unreach_insufficient:
         unreach_evidence["insufficientReason"] = root_layer_evidence.get("reason") or "insufficient_root_evidence"
@@ -2490,6 +2539,7 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         "failureLayer": no_service_failure_layer,
         "rootLayer": root_layer_evidence,
         "tldAvailabilityLayer": tld_availability_evidence if tld_availability_evidence.get("available") else {},
+        "rootMirrorInfo": (snapshot.flags or {}).get("rootMirrorInfo") if isinstance((snapshot.flags or {}).get("rootMirrorInfo"), dict) else {},
     }
     if no_service_insufficient:
         no_service_evidence["insufficientReason"] = root_layer_evidence.get("reason") or "insufficient_root_evidence"

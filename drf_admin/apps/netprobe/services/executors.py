@@ -286,6 +286,9 @@ def clean_dns_probe_options(target, options):
         "tld_root_servers": normalize_trace_root_servers(options.get("tld_root_servers") or options.get("trace_root_servers")),
         "collect_registration_info": bool(options.get("collect_registration_info", options.get("compare_with_trust", False))),
         "collect_reverse_dns_validation": bool(options.get("collect_reverse_dns_validation", options.get("compare_with_trust", False))),
+        "collect_ttl_path_hijack": bool(options.get("collect_ttl_path_hijack", options.get("compare_with_trust", False))),
+        "ttl_path_target_ip": str(options.get("ttl_path_target_ip") or "").strip(),
+        "collect_root_mirror_info": bool(options.get("collect_root_mirror_info", options.get("compare_with_trust", False))),
         "dnssec_resolvers": [
             str(item).strip()
             for item in (options.get("dnssec_resolvers") or [])
@@ -1107,6 +1110,189 @@ def collect_reverse_dns_validation(host_target, ips, resolver_ip, timeout=3, max
     return result
 
 
+def _parse_edns_options(response):
+    parsed = []
+    try:
+        options = getattr(response, "options", ()) or ()
+    except Exception:
+        options = ()
+    for option in options:
+        code = getattr(option, "otype", None)
+        if code is None:
+            code = getattr(option, "code", None)
+        try:
+            code = int(code)
+        except Exception:
+            continue
+        try:
+            wire = option.to_wire() if hasattr(option, "to_wire") else b""
+        except Exception:
+            wire = b""
+        if isinstance(wire, str):
+            wire = wire.encode("utf-8", "ignore")
+        item = {
+            "optionCode": code,
+            "dataLength": len(wire or b""),
+            "rawHex": (wire or b"").hex(),
+        }
+        if code == 3:
+            text = (wire or b"").decode("utf-8", "ignore").strip("\x00")
+            item["nsid"] = text or (wire or b"").hex()
+        if code == 15 and len(wire or b"") >= 2:
+            info_code = int.from_bytes(wire[:2], "big")
+            text = wire[2:].decode("utf-8", "ignore")
+            item["infoCode"] = info_code
+            item["text"] = text
+        if code == 18:
+            item["reportChannelRaw"] = (wire or b"").decode("utf-8", "ignore")
+        parsed.append(item)
+    return parsed
+
+
+def _dns_query_with_ip_ttl(query_name, record_type, server_ip, timeout, ttl):
+    import socket
+    query = dns.message.make_query(query_name, dns.rdatatype.from_text(record_type))
+    wire = query.to_wire()
+    server, port = split_dns_server(server_ip)
+    family = socket.AF_INET6 if ":" in str(server) else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_DGRAM)
+    try:
+        sock.settimeout(max(float(timeout or 2), 0.3))
+        if family == socket.AF_INET:
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, max(1, int(ttl)))
+        else:
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_UNICAST_HOPS, max(1, int(ttl)))
+        sock.sendto(wire, (server, port))
+        data, _addr = sock.recvfrom(4096)
+        response = dns.message.from_wire(data)
+        if response.id != query.id:
+            return None
+        return response
+    except Exception:
+        return None
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+def detect_ttl_path_hijack(target_ip, query_name=".", record_type="A", timeout=2, max_ttl=64):
+    """基于定制 TTL 请求包二分探测解析路径劫持。"""
+    result = {
+        "available": False,
+        "targetIp": str(target_ip or ""),
+        "queryName": str(query_name or "."),
+        "recordType": str(record_type or "A").upper(),
+        "realHopCount": None,
+        "responseHopCount": None,
+        "hijacked": False,
+        "hijackHop": None,
+        "probes": [],
+        "reason": "",
+    }
+    if not target_ip or not is_ip(str(target_ip).strip()):
+        result["reason"] = "invalid_target_ip"
+        return result
+    target_ip = str(target_ip).strip()
+    real_hops = None
+    try:
+        system = platform.system().lower()
+        cmd = ["ping", "-c", "1", "-W", str(max(1, int(timeout))), target_ip] if system != "windows" else ["ping", "-n", "1", "-w", str(int(timeout * 1000)), target_ip]
+        completed = subprocess.run(cmd, capture_output=True, text=True, timeout=int(timeout) + 3)
+        match = TTL_RE.search((completed.stdout or "") + "\n" + (completed.stderr or ""))
+        if match:
+            response_ttl = int(match.group(1))
+            max_value = 128 if response_ttl > 64 else 64
+            real_hops = max(1, max_value - response_ttl)
+    except Exception:
+        real_hops = None
+    if not real_hops:
+        real_hops = int(max_ttl or 64)
+    result["realHopCount"] = real_hops
+    result["available"] = True
+    low, high = 1, max(1, real_hops - 1)
+    response_hop = None
+    probes = []
+    while low <= high and len(probes) < 10:
+        mid = (low + high) // 2
+        response = _dns_query_with_ip_ttl(query_name, record_type, target_ip, timeout, mid)
+        received = response is not None
+        probes.append({"sendTtl": mid, "responseReceived": received})
+        if received:
+            response_hop = mid
+            high = mid - 1
+        else:
+            low = mid + 1
+    result["probes"] = probes
+    result["responseHopCount"] = response_hop
+    if response_hop is not None and response_hop < real_hops:
+        result["hijacked"] = True
+        result["hijackHop"] = response_hop
+        result["reason"] = "early_dns_response_before_target"
+    else:
+        result["reason"] = "normal_path"
+    return result
+
+
+def collect_root_mirror_info(root_servers=None, timeout=2, max_servers=5):
+    """通过 EDNS NSID 查询识别根服务器镜像标识并聚类定位线索。"""
+    roots = normalize_trace_root_servers(root_servers) or _trace_root_servers(".")
+    roots = roots[:max_servers]
+    servers = []
+    clusters = {}
+    for server in roots:
+        item = {
+            "server": server,
+            "reachable": False,
+            "nsid": "",
+            "nsidHex": "",
+            "latencyMs": None,
+            "error": "",
+        }
+        try:
+            option_cls = getattr(getattr(dns, "edns", None), "OptionType", None)
+            nsid_code = int(getattr(option_cls, "NSID", 3) or 3)
+            try:
+                option = dns.edns.GenericOption(nsid_code, b"")
+            except Exception:
+                option = None
+            try:
+                query = dns.message.make_query(".", "NS", use_edns=0, options=[option] if option is not None else None)
+            except TypeError:
+                query = dns.message.make_query(".", "NS", use_edns=0)
+                if option is not None:
+                    try:
+                        if hasattr(query, "options") and isinstance(getattr(query, "options"), list):
+                            query.options.append(option)
+                        else:
+                            query.use_edns(0, 0, 1232, options=[option])
+                    except Exception:
+                        pass
+            host, port = split_dns_server(server)
+            started = time.time()
+            response = dns.query.udp(query, host, timeout=max(float(timeout or 2), 0.3), port=port)
+            item["latencyMs"] = round((time.time() - started) * 1000, 2)
+            item["reachable"] = True
+            for option in _parse_edns_options(response):
+                if option.get("optionCode") == 3:
+                    item["nsidHex"] = option.get("rawHex") or ""
+                    item["nsid"] = option.get("nsid") or item["nsidHex"]
+                    break
+        except Exception as exc:
+            item["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:100])
+        servers.append(item)
+        if item["nsid"]:
+            clusters.setdefault(item["nsid"], []).append(server)
+    return {
+        "available": bool(servers),
+        "servers": servers,
+        "clusters": [{"nsid": nsid, "servers": values} for nsid, values in sorted(clusters.items())],
+        "reason": "" if servers else "missing_root_servers",
+        "rawSummary": "root mirror: servers=%s clusters=%s" % (len(servers), len(clusters)),
+    }
+
+
 def execute_http_probe(target, options, region=None, node=None):
     method = str(options.get("method", "GET")).upper()
     timeout = float(options.get("timeout", 10))
@@ -1263,6 +1449,9 @@ def execute_dns_probe(target, options, region=None, node=None):
     tld_root_probe = None
     registration_info = None
     reverse_dns_validation = None
+    ttl_path_hijack = None
+    root_mirror_info = None
+    edns_options = []
     delegation_baseline_payload = None
     dnssec_validation = None
     authority_method_evidence = []
@@ -1283,6 +1472,9 @@ def execute_dns_probe(target, options, region=None, node=None):
                 edns=step["edns"],
                 dnssec=step["dnssec"],
             )
+            for option in step_result.get("edns_options") or []:
+                if option not in edns_options:
+                    edns_options.append(option)
             raw_output_parts.append(step_result["raw_output"])
             step_records = []
             step_records.extend(
@@ -1530,6 +1722,29 @@ def execute_dns_probe(target, options, region=None, node=None):
             if reverse_dns_validation.get("rawSummary"):
                 raw_output_parts.append(";; REVERSE DNS\n%s" % reverse_dns_validation["rawSummary"])
 
+    if cleaned.get("collect_ttl_path_hijack", cleaned.get("compare_with_trust", False)):
+        ttl_target = cleaned.get("ttl_path_target_ip") or (sorted(unique_ip_set)[0] if unique_ip_set else "") or resolver_ip
+        if ttl_target:
+            ttl_path_hijack = detect_ttl_path_hijack(
+                ttl_target,
+                query_name=host_target,
+                record_type=cleaned["record_type"] if cleaned["record_type"] != "AXFR" else "A",
+                timeout=min(float(cleaned["timeout"] or 3), 2.0),
+            )
+            if ttl_path_hijack.get("available"):
+                raw_output_parts.append(";; TTL PATH HIJACK\n%s" % (ttl_path_hijack.get("reason") or ""))
+
+    if cleaned.get("collect_root_mirror_info", cleaned.get("compare_with_trust", False)):
+        root_mirror_info = _get_or_compute_method_evidence(
+            ("root_mirror_info", tuple(cleaned.get("trace_root_servers") or []) or tuple(_trace_root_servers(host_target)), min(float(cleaned["timeout"] or 3), 2.0)),
+            lambda: collect_root_mirror_info(
+                root_servers=cleaned.get("trace_root_servers") or None,
+                timeout=min(float(cleaned["timeout"] or 3), 2.0),
+            ),
+        )
+        if root_mirror_info.get("rawSummary"):
+            raw_output_parts.append(";; ROOT MIRROR\n%s" % root_mirror_info["rawSummary"])
+
     finished_at = timezone_now()
     primary = primary or {
         "rcode": "DNSERROR",
@@ -1655,6 +1870,14 @@ def execute_dns_probe(target, options, region=None, node=None):
         flags["registrationInfo"] = registration_info
     if reverse_dns_validation:
         flags["reverseDnsValidation"] = reverse_dns_validation
+    if ttl_path_hijack:
+        flags["ttlPathHijack"] = ttl_path_hijack
+    if root_mirror_info:
+        flags["rootMirrorInfo"] = root_mirror_info
+    if edns_options:
+        flags["ednsOptions"] = edns_options
+        flags["extendedDnsErrors"] = [item for item in edns_options if item.get("optionCode") == 15]
+        flags["reportChannels"] = [item for item in edns_options if item.get("optionCode") == 18]
     if result_confirmation_payload:
         flags["resultConfirmation"] = result_confirmation_payload
     if delegation_baseline_payload:
@@ -2300,6 +2523,7 @@ def run_single_dns_query(query_name, record_type, resolver_ip, timeout, transpor
             "error_kind": "" if rcode == "NOERROR" else detect_dns_error_kind("", rcode),
             "error_message": "" if rcode == "NOERROR" else rcode,
             "flags": response_flags_dict(response),
+            "edns_options": _parse_edns_options(response),
             "raw_output": format_dns_response_output(response, answer_lines, authority_lines, additional_lines, latency_ms),
             "success": rcode == "NOERROR" and bool(answer_lines),
             "server_mode": server_mode,

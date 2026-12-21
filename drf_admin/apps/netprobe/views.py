@@ -74,6 +74,11 @@ from netprobe.services.batch import (
     replace_batch_task_targets,
 )
 from netprobe.services.executors import clean_dns_probe_options
+from netprobe.services.advanced import (
+    detect_dns_traffic_anomalies,
+    evaluate_dns_service_quality,
+    fuse_distributed_events,
+)
 from netprobe.services.mqtt_bridge import build_agent_register_response
 from netprobe.services.scheduling import (
     build_execution,
@@ -786,3 +791,28 @@ class ProbeAgentDetailAPIView(BaseNetProbeAPIView):
                 node.save()
         agent.save()
         return Response(build_agent_payload(agent))
+
+
+class DnsServiceQualityAPIView(BaseNetProbeAPIView):
+    def get(self, request):
+        environment = str(request.query_params.get("environment") or "prod").strip()
+        window_hours = int(request.query_params.get("window_hours") or 24)
+        return Response(evaluate_dns_service_quality(environment=environment, window_hours=window_hours))
+
+
+class DnsTrafficAnomalyAPIView(BaseNetProbeAPIView):
+    def get(self, request):
+        environment = str(request.query_params.get("environment") or "prod").strip()
+        window_hours = int(request.query_params.get("window_hours") or 24)
+        z_threshold = float(request.query_params.get("z_threshold") or 3.0)
+        return Response(detect_dns_traffic_anomalies(environment=environment, window_hours=window_hours, z_threshold=z_threshold))
+
+
+class PassiveMeasurementFusionAPIView(BaseNetProbeAPIView):
+    def post(self, request):
+        events = request.data.get("events") if isinstance(request.data, dict) else None
+        if not isinstance(events, list):
+            raise ValidationError("events 需为数组")
+        salt = str(request.data.get("salt") or "")
+        max_events = int(request.data.get("max_events") or 1000)
+        return Response(fuse_distributed_events(events, salt=salt, max_events=max_events))
