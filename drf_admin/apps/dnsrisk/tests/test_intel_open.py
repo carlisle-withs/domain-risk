@@ -16,6 +16,7 @@ from dnsrisk.models import (
     DnsTrustDomain,
     DnsTrustHost,
     DnsTrustRecordBaseline,
+    IntelScanTask,
     IntelScanTaskDomain,
 )
 
@@ -308,3 +309,36 @@ class IntelScanBaselineCopyTestCase(APITestCase):
         temp_delegation = DnsTrustDelegationBaseline.objects.get(host=temp_host)
         self.assertEqual(temp_delegation.ns_names, ["dns21.hichina.com", "dns22.hichina.com"])
         self.assertEqual(temp_delegation.glue_ips, ["120.76.107.38"])
+
+
+@override_settings(INTEL_OPEN_API_KEYS=["test-intel-key"], INTEL_OPEN_API_KEY_FILE="")
+class IntelScanTaskStatusTestCase(APITestCase):
+    def test_status_field_accepts_insufficient_states(self):
+        field = IntelScanTaskDomain._meta.get_field("status")
+        self.assertGreaterEqual(field.max_length, len(IntelScanTaskDomain.STATUS_INSUFFICIENT_BASELINE))
+        choices = dict(field.choices)
+        self.assertIn(IntelScanTaskDomain.STATUS_INSUFFICIENT_BASELINE, choices)
+        self.assertIn(IntelScanTaskDomain.STATUS_INSUFFICIENT_EVIDENCE, choices)
+
+        task = IntelScanTask.objects.create(total_domains=1)
+        row = IntelScanTaskDomain.objects.create(
+            task=task,
+            domain="example.com",
+            fqdn="example.com",
+            status=IntelScanTaskDomain.STATUS_INSUFFICIENT_BASELINE,
+        )
+        row.refresh_from_db()
+        self.assertEqual(row.status, IntelScanTaskDomain.STATUS_INSUFFICIENT_BASELINE)
+
+    def test_task_results_keeps_insufficient_status(self):
+        task = IntelScanTask.objects.create(total_domains=1)
+        IntelScanTaskDomain.objects.create(
+            task=task,
+            domain="example.com",
+            fqdn="example.com",
+            status=IntelScanTaskDomain.STATUS_INSUFFICIENT_EVIDENCE,
+        )
+        self.client.credentials(HTTP_X_INTEL_KEY="test-intel-key")
+        response = self.client.get("%s/%s/results" % (SCAN_TASKS_URL, task.id))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["data"]["results"][0]["status"], "insufficient_evidence")

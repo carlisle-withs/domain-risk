@@ -1499,11 +1499,15 @@ class IntelScanTaskDomain(BaseModel, JsonTextMixin):
     STATUS_PENDING = "pending"
     STATUS_NORMAL = "normal"
     STATUS_SUSPICIOUS = "suspicious"
+    STATUS_INSUFFICIENT_BASELINE = "insufficient_baseline"
+    STATUS_INSUFFICIENT_EVIDENCE = "insufficient_evidence"
     STATUS_ERROR = "error"
     STATUS_CHOICES = (
         (STATUS_PENDING, "待检测"),
         (STATUS_NORMAL, "正常"),
         (STATUS_SUSPICIOUS, "异常"),
+        (STATUS_INSUFFICIENT_BASELINE, "基线不足"),
+        (STATUS_INSUFFICIENT_EVIDENCE, "证据不足"),
         (STATUS_ERROR, "错误"),
     )
 
@@ -1515,7 +1519,7 @@ class IntelScanTaskDomain(BaseModel, JsonTextMixin):
     )
     domain = models.CharField(max_length=255, verbose_name="提交主域")
     fqdn = models.CharField(max_length=255, verbose_name="检测对象")
-    status = models.CharField(max_length=16, choices=STATUS_CHOICES, default=STATUS_PENDING, verbose_name="状态")
+    status = models.CharField(max_length=32, choices=STATUS_CHOICES, default=STATUS_PENDING, verbose_name="状态")
     severity = models.CharField(max_length=16, blank=True, default="", verbose_name="严重级别")
     suspicious_count = models.PositiveIntegerField(default=0, verbose_name="异常风险数")
     summary_message = models.CharField(max_length=255, blank=True, default="", verbose_name="摘要")
