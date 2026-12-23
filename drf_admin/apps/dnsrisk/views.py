@@ -51,6 +51,7 @@ from dnsrisk.services import (
     get_trust_build_job,
     import_trust_manifest,
     list_monitor_profiles,
+    probe_tld_root_verdict,
     list_trust_build_jobs,
     list_scan_job_results,
     list_scan_jobs,
@@ -568,6 +569,54 @@ class IntelVerdictListAPIView(BaseIntelOpenAPIView):
         except ValueError as exc:
             raise ValidationError(str(exc))
         return Response(intel_verdicts_payload(filters, page=params.get("page", 1), page_size=params.get("page_size", 200)))
+
+
+class IntelTldProbeAPIView(BaseIntelOpenAPIView):
+    """只针对单个顶级域做根区委派探测，只返回顶级域相关风险（tld_deleted / tld_tampered）。"""
+
+    @staticmethod
+    def _parse_root_servers(value):
+        if value is None:
+            return None
+        if isinstance(value, (list, tuple)):
+            return [str(item).strip() for item in value if str(item or "").strip()][:8]
+        import re
+
+        return [item for item in re.split(r"[\s,;]+", str(value or "").strip()) if item][:8]
+
+    def _handle(self, request, data):
+        tld = data.get("tld") or data.get("domain") or ""
+        if not str(tld or "").strip():
+            raise ValidationError("缺少 tld 参数")
+        environment = data.get("environment") or "prod"
+        try:
+            timeout = float(data.get("timeout") if data.get("timeout") not in (None, "") else 3)
+            max_servers = int(data.get("maxServers") or data.get("max_servers") or 5)
+        except (TypeError, ValueError):
+            raise ValidationError("timeout 或 maxServers 参数格式错误")
+        root_servers = self._parse_root_servers(
+            data.get("rootServers") or data.get("root_servers") or data.get("rootServers")
+        )
+        risk_type = str(data.get("riskType") or data.get("risk_type") or "").strip()
+        risk_types = [risk_type] if risk_type else None
+        try:
+            payload = probe_tld_root_verdict(
+                tld=str(tld).strip(),
+                environment=environment,
+                timeout=timeout,
+                root_servers=root_servers,
+                max_servers=max_servers,
+                risk_types=risk_types,
+            )
+        except ValueError as exc:
+            raise ValidationError(str(exc))
+        return Response(payload)
+
+    def get(self, request):
+        return self._handle(request, request.query_params.dict())
+
+    def post(self, request):
+        return self._handle(request, request.data or {})
 
 
 class IntelExportJobListCreateAPIView(BaseIntelOpenAPIView):

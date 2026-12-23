@@ -4031,6 +4031,196 @@ def _probe_tld_root_baseline(tld_name, timeout=3, root_servers=None, transport="
     }
 
 
+def probe_tld_root_verdict(
+    tld,
+    environment=DnsTrustDomain.ENV_PROD,
+    timeout=3,
+    root_servers=None,
+    transport=None,
+    max_servers=5,
+    risk_types=None,
+):
+    """只针对某个顶级域做根区委派探测并返回 tld_deleted / tld_tampered 结论。
+
+    该函数不依赖可信主机基线，只使用 DnsTrustTldBaseline（根区 TLD 委派基线）
+    与多台根服务器对 <tld> NS 的实际响应做比对。
+    """
+    tld_name = _normalize_tld_name(tld)
+    if not tld_name:
+        raise ValueError("无效的顶级域")
+    normalized_environment = str(environment or DnsTrustDomain.ENV_PROD).strip().lower()
+    if normalized_environment not in {DnsTrustDomain.ENV_PROD, DnsTrustDomain.ENV_LAB}:
+        raise ValueError("environment 仅支持 prod/lab")
+    try:
+        timeout_value = float(timeout if timeout is not None else 3)
+    except (TypeError, ValueError):
+        timeout_value = 3.0
+    timeout_value = max(0.5, min(10.0, timeout_value))
+    try:
+        max_servers_value = int(max_servers if max_servers is not None else 5)
+    except (TypeError, ValueError):
+        max_servers_value = 5
+    max_servers_value = max(2, min(10, max_servers_value))
+    transport_value = str(transport or getattr(settings, "DNSRISK_TRACE_TRANSPORT", "udp") or "udp").strip().lower()
+    if transport_value not in {"udp", "tcp"}:
+        transport_value = "udp"
+    selected_risks = {str(item or "").strip() for item in (risk_types or []) if str(item or "").strip()}
+    invalid_risks = selected_risks - {"tld_deleted", "tld_tampered"}
+    if invalid_risks:
+        raise ValueError("riskType 仅支持 tld_deleted/tld_tampered")
+
+    baseline = DnsTrustTldBaseline.objects.filter(
+        environment=normalized_environment,
+        tld=tld_name,
+    ).first()
+    current_egress_version = get_dnsrisk_egress_version()
+    baseline_missing = baseline is None
+    baseline_stale = bool(
+        baseline
+        and normalized_environment == DnsTrustDomain.ENV_PROD
+        and current_egress_version
+        and str(baseline.egress_version or "") != current_egress_version
+    )
+
+    probe = None
+    if not baseline_missing and not baseline_stale:
+        from netprobe.services.executors import collect_tld_root_probe
+
+        probe = collect_tld_root_probe(
+            tld_name,
+            timeout=timeout_value,
+            root_servers=root_servers,
+            transport=transport_value,
+            max_servers=max_servers_value,
+        )
+
+    class _ProbeSnapshot(object):
+        flags = {"tldRootProbe": probe} if isinstance(probe, dict) else {}
+
+    tld_root_evidence, deleted_hit, tampered_hit = risk_rules._build_tld_root_layer_evidence(
+        _ProbeSnapshot(),
+        tld_name,
+        tld_baseline=baseline,
+        baseline_missing=baseline_missing,
+        baseline_stale=baseline_stale,
+    )
+    if baseline_missing or baseline_stale:
+        overall_status = DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE
+        overall_reason = "baseline_stale" if baseline_stale else "baseline_missing"
+    elif not tld_root_evidence.get("evaluable"):
+        overall_status = DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE
+        overall_reason = tld_root_evidence.get("reason") or "insufficient_tld_root_evidence"
+    elif deleted_hit:
+        overall_status = DnsRiskVerdictLatest.STATUS_SUSPICIOUS
+        overall_reason = ""
+    elif tampered_hit:
+        overall_status = DnsRiskVerdictLatest.STATUS_SUSPICIOUS
+        overall_reason = ""
+    elif str(tld_root_evidence.get("mode") or "") == "delegation_ok":
+        overall_status = DnsRiskVerdictLatest.STATUS_NORMAL
+        overall_reason = ""
+    else:
+        overall_status = DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE
+        overall_reason = tld_root_evidence.get("reason") or "insufficient_tld_root_evidence"
+
+    tld_evidence = {
+        "tld": tld_name,
+        "rootTldLayer": tld_root_evidence,
+        "baselineNs": tld_root_evidence.get("baselineNs") or [],
+        "baselineGlueIps": tld_root_evidence.get("baselineGlueIps") or [],
+        "observedNs": tld_root_evidence.get("observedNs") or [],
+        "observedGlueIps": tld_root_evidence.get("observedGlueIps") or [],
+    }
+    if overall_reason:
+        tld_evidence["insufficientReason"] = overall_reason
+    if overall_status == DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE:
+        tld_evidence["baselineInsufficient"] = True
+
+    specs = [
+        (
+            "tld_deleted",
+            deleted_hit,
+            "未发现顶级域被删除风险",
+            "高置信异常：根区中顶级域 %s 的委派被删除/缺失" % tld_name,
+            "根区 TLD 委派基线缺失或过期，无法判断顶级域是否被删除",
+            "缺少根区 TLD 委派探测证据，无法判断顶级域是否被删除",
+        ),
+        (
+            "tld_tampered",
+            tampered_hit,
+            "未发现顶级域被篡改风险",
+            "高置信异常：根区中顶级域 %s 的委派 NS/Glue 被篡改，与可信基线不一致" % tld_name,
+            "根区 TLD 委派基线缺失或过期，无法判断顶级域是否被篡改",
+            "缺少根区 TLD 委派探测证据，无法判断顶级域是否被篡改",
+        ),
+    ]
+    checked_at = timezone.now().isoformat()
+    results = []
+    for risk_type, hit, normal_summary, hit_summary, baseline_summary, insufficient_summary in specs:
+        if hit:
+            item_status = DnsRiskVerdictLatest.STATUS_SUSPICIOUS
+            summary = hit_summary
+        elif overall_status == DnsRiskVerdictLatest.STATUS_SUSPICIOUS:
+            item_status = DnsRiskVerdictLatest.STATUS_NORMAL
+            summary = normal_summary
+        elif overall_status == DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE:
+            item_status = overall_status
+            summary = baseline_summary
+        elif overall_status == DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE:
+            item_status = overall_status
+            summary = insufficient_summary
+        else:
+            item_status = overall_status
+            summary = normal_summary
+        suspicious = item_status == DnsRiskVerdictLatest.STATUS_SUSPICIOUS
+        method_code = get_method_code_by_risk(risk_type)
+        results.append(
+            {
+                "riskType": risk_type,
+                "methodCode": method_code,
+                "methodLabel": get_method_label_by_code(method_code),
+                "status": item_status,
+                "severity": RISK_SEVERITY.get(risk_type, "") if suspicious else "",
+                "confidenceTier": get_risk_confidence_tier(risk_type) if suspicious else "",
+                "confidenceLabel": get_risk_confidence_label(risk_type) if suspicious else "",
+                "summaryMessage": summary,
+                "evidence": dict(tld_evidence),
+                "checkedAt": checked_at,
+            }
+        )
+    if selected_risks:
+        results = [item for item in results if item["riskType"] in selected_risks]
+    SUSPICIOUS = DnsRiskVerdictLatest.STATUS_SUSPICIOUS
+    INSUFFICIENT_BASELINE = DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE
+    INSUFFICIENT_EVIDENCE = DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE
+    if any(item["status"] == SUSPICIOUS for item in results):
+        response_status = SUSPICIOUS
+    elif any(item["status"] == INSUFFICIENT_BASELINE for item in results):
+        response_status = INSUFFICIENT_BASELINE
+    elif any(item["status"] == INSUFFICIENT_EVIDENCE for item in results):
+        response_status = INSUFFICIENT_EVIDENCE
+    else:
+        response_status = DnsRiskVerdictLatest.STATUS_NORMAL
+    return {
+        "tld": tld_name,
+        "environment": normalized_environment,
+        "checkedAt": checked_at,
+        "status": response_status,
+        "riskTypes": [item["riskType"] for item in results if item["status"] == SUSPICIOUS],
+        "results": results,
+        "rootTldLayer": tld_root_evidence,
+        "baseline": {
+            "available": not baseline_missing,
+            "stale": bool(baseline_stale),
+            "egressVersion": current_egress_version,
+            "baselineEgressVersion": str(getattr(baseline, "egress_version", "") or ""),
+            "capturedAt": baseline.captured_at.isoformat() if baseline and baseline.captured_at else "",
+            "nsNames": tld_evidence["baselineNs"],
+            "glueIps": tld_evidence["baselineGlueIps"],
+        },
+    }
+
+
 def sync_tld_root_baselines(
     environment=DnsTrustDomain.ENV_PROD,
     tlds=None,

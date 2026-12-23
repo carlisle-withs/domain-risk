@@ -12,12 +12,14 @@ from dnsrisk.intel_open import (
     serialize_filters,
 )
 from dnsrisk.intel_scan import _copy_prod_baseline_to_temp_host
+from dnsrisk.services import probe_tld_root_verdict
 from dnsrisk.models import (
     DnsRiskVerdictLatest,
     DnsTrustDelegationBaseline,
     DnsTrustDomain,
     DnsTrustHost,
     DnsTrustRecordBaseline,
+    DnsTrustTldBaseline,
     IntelScanTask,
     IntelScanTaskDomain,
 )
@@ -450,3 +452,127 @@ class IntelScanTaskStatusTestCase(APITestCase):
         response = self.client.get("%s/%s/results" % (SCAN_TASKS_URL, task.id))
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data["data"]["results"][0]["status"], "insufficient_evidence")
+
+
+@override_settings(INTEL_OPEN_API_KEYS=["test-intel-key"], INTEL_OPEN_API_KEY_FILE="", DNSRISK_EGRESS_VERSION="")
+class IntelTldProbeTestCase(APITestCase):
+    def setUp(self):
+        DnsTrustTldBaseline.objects.create(
+            environment="prod",
+            tld="com",
+            ns_names_text='["a.gtld-servers.net", "b.gtld-servers.net"]',
+            glue_ips_text='["192.5.6.30", "192.33.14.30"]',
+            egress_version="",
+            enabled=True,
+        )
+
+    @staticmethod
+    def _outcomes(servers, rcode="NOERROR", ns=None, glue=None, error_kind=""):
+        ns = ns or ["a.gtld-servers.net", "b.gtld-servers.net"]
+        glue = glue or ["192.5.6.30", "192.33.14.30"]
+        return [
+            {
+                "server": server,
+                "success": rcode == "NOERROR" and bool(ns),
+                "rcode": rcode,
+                "errorKind": error_kind,
+                "ns": list(ns),
+                "glueIps": list(glue),
+            }
+            for server in servers
+        ]
+
+    def test_probe_tld_normal(self):
+        outcomes = self._outcomes(["198.41.0.4", "199.9.14.201"])
+        with mock.patch("netprobe.services.executors.collect_tld_root_probe") as probe:
+            probe.return_value = {
+                "available": True,
+                "evaluable": True,
+                "serverCount": 2,
+                "successCount": 2,
+                "failureCount": 0,
+                "observedNs": ["a.gtld-servers.net", "b.gtld-servers.net"],
+                "observedGlueIps": ["192.5.6.30", "192.33.14.30"],
+                "outcomes": outcomes,
+            }
+            payload = probe_tld_root_verdict("com")
+
+        self.assertEqual(payload["tld"], "com")
+        self.assertEqual(payload["status"], "normal")
+        self.assertEqual(payload["riskTypes"], [])
+        self.assertEqual([item["status"] for item in payload["results"]], ["normal", "normal"])
+        self.assertEqual(len(payload["results"]), 2)
+
+    def test_probe_tld_deleted(self):
+        outcomes = self._outcomes(["198.41.0.4", "199.9.14.201"], rcode="NXDOMAIN", ns=[])
+        with mock.patch("netprobe.services.executors.collect_tld_root_probe") as probe:
+            probe.return_value = {
+                "available": True,
+                "evaluable": True,
+                "serverCount": 2,
+                "successCount": 0,
+                "failureCount": 2,
+                "observedNs": [],
+                "observedGlueIps": [],
+                "outcomes": outcomes,
+            }
+            payload = probe_tld_root_verdict("com")
+
+        self.assertEqual(payload["status"], "suspicious")
+        self.assertEqual(payload["riskTypes"], ["tld_deleted"])
+        statuses = {item["riskType"]: item["status"] for item in payload["results"]}
+        self.assertEqual(statuses, {"tld_deleted": "suspicious", "tld_tampered": "normal"})
+
+    def test_probe_tld_tampered(self):
+        outcomes = self._outcomes(
+            ["198.41.0.4", "199.9.14.201"],
+            ns=["evil.example.net"],
+            glue=["203.0.113.9"],
+        )
+        with mock.patch("netprobe.services.executors.collect_tld_root_probe") as probe:
+            probe.return_value = {
+                "available": True,
+                "evaluable": True,
+                "serverCount": 2,
+                "successCount": 2,
+                "failureCount": 0,
+                "observedNs": ["evil.example.net"],
+                "observedGlueIps": ["203.0.113.9"],
+                "outcomes": outcomes,
+            }
+            payload = probe_tld_root_verdict("com")
+
+        self.assertEqual(payload["status"], "suspicious")
+        self.assertEqual(payload["riskTypes"], ["tld_tampered"])
+        statuses = {item["riskType"]: item["status"] for item in payload["results"]}
+        self.assertEqual(statuses, {"tld_deleted": "normal", "tld_tampered": "suspicious"})
+
+    def test_probe_tld_baseline_missing(self):
+        DnsTrustTldBaseline.objects.all().delete()
+        payload = probe_tld_root_verdict("com")
+        self.assertEqual(payload["status"], "insufficient_baseline")
+        self.assertTrue(all(item["status"] == "insufficient_baseline" for item in payload["results"]))
+        self.assertEqual(payload["results"][0]["evidence"]["insufficientReason"], "baseline_missing")
+
+    def test_probe_tld_api_only_returns_tld_results(self):
+        outcomes = self._outcomes(["198.41.0.4", "199.9.14.201"])
+        self.client.credentials(HTTP_X_INTEL_KEY="test-intel-key")
+        with mock.patch("netprobe.services.executors.collect_tld_root_probe") as probe:
+            probe.return_value = {
+                "available": True,
+                "evaluable": True,
+                "serverCount": 2,
+                "successCount": 2,
+                "failureCount": 0,
+                "observedNs": ["a.gtld-servers.net", "b.gtld-servers.net"],
+                "observedGlueIps": ["192.5.6.30", "192.33.14.30"],
+                "outcomes": outcomes,
+            }
+            response = self.client.get(
+                "/api/netprobe/dns-trust/intel/tld-probe",
+                {"tld": "com", "environment": "prod"},
+            )
+        self.assertEqual(response.status_code, 200)
+        data = response.data["data"]
+        self.assertEqual(data["tld"], "com")
+        self.assertEqual([item["riskType"] for item in data["results"]], ["tld_deleted", "tld_tampered"])
