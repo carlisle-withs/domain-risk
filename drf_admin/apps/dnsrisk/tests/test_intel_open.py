@@ -1,6 +1,8 @@
+import json
 from unittest import mock
 
 from django.test import override_settings
+from django.utils import timezone
 from rest_framework.test import APITestCase
 
 from dnsrisk.intel_open import (
@@ -176,6 +178,112 @@ class IntelVerdictFeedTestCase(APITestCase):
         self.assertEqual([(item["fqdn"], item["severity"]) for item in high.data["data"]["results"]], [("www.normal-0001.test", "high")])
         # 库里那条 normal 判定的 severity 是 medium，但它不对外输出，也不应被筛出
         self.assertEqual(medium.data["data"]["total"], 0)
+
+
+@override_settings(INTEL_OPEN_API_KEYS=["test-intel-key"], INTEL_OPEN_API_KEY_FILE="")
+class IntelExactFqdnQueryTestCase(APITestCase):
+    def setUp(self):
+        self.prod_domain = DnsTrustDomain.objects.create(domain="hao123.com", environment="prod")
+        self.apex_host = DnsTrustHost.objects.create(domain=self.prod_domain, fqdn="hao123.com")
+        DnsRiskVerdictLatest.objects.create(
+            host=self.apex_host,
+            risk_type="tld_deleted",
+            status="suspicious",
+            severity="high",
+            summary_message="apex suspicious",
+        )
+        self.task = IntelScanTask.objects.create(
+            status=IntelScanTask.STATUS_COMPLETED,
+            total_domains=1,
+            processed_domains=1,
+            finished_at=timezone.now(),
+        )
+        IntelScanTaskDomain.objects.create(
+            task=self.task,
+            domain="hao123.com",
+            fqdn="www.hao123.com",
+            status="suspicious",
+            severity="high",
+            suspicious_count=1,
+            summary_message="www suspicious",
+            risk_types_text=json.dumps(["tld_deleted"]),
+            evidence_text=json.dumps(
+                {
+                    "verdicts": [
+                        {
+                            "riskType": "tld_deleted",
+                            "methodCode": "availability_baseline_validation",
+                            "methodLabel": "服务可达性与记录基线校验",
+                            "status": "suspicious",
+                            "severity": "high",
+                            "confidenceTier": "high_confidence",
+                            "confidenceLabel": "高置信异常",
+                            "summary": "www root tld deleted",
+                            "detectedAt": timezone.now().isoformat(),
+                            "snapshotId": 123,
+                            "evidence": {"mode": "tld_deleted"},
+                        },
+                        {
+                            "riskType": "unreach",
+                            "methodCode": "availability_baseline_validation",
+                            "methodLabel": "服务可达性与记录基线校验",
+                            "status": "normal",
+                            "summary": "root ok",
+                            "evidence": {},
+                        },
+                    ]
+                }
+            ),
+        )
+
+    def _get(self, **params):
+        self.client.credentials(HTTP_X_INTEL_KEY="test-intel-key")
+        return self.client.get(VERDICTS_URL, params)
+
+    def test_exact_fqdn_includes_latest_completed_scan_task_result(self):
+        response = self._get(fqdn="www.hao123.com", status="suspicious", environment="prod")
+
+        self.assertEqual(response.status_code, 200)
+        data = response.data["data"]
+        self.assertEqual(data["total"], 1)
+        record = data["results"][0]
+        self.assertEqual(record["fqdn"], "www.hao123.com")
+        self.assertEqual(record["riskType"], "tld_deleted")
+        self.assertEqual(record["status"], "suspicious")
+        self.assertEqual(record["source"], "scan_task")
+        self.assertEqual(record["taskId"], self.task.id)
+
+    def test_exact_fqdn_does_not_match_apex_or_other_subdomain(self):
+        apex = self._get(fqdn="hao123.com", environment="prod")
+        missing = self._get(fqdn="m.hao123.com", environment="prod")
+
+        self.assertEqual([item["fqdn"] for item in apex.data["data"]["results"]], ["hao123.com"])
+        self.assertEqual(missing.data["data"]["total"], 0)
+
+    def test_domain_param_is_treated_as_exact_fqdn(self):
+        response = self._get(domain="www.hao123.com", status="suspicious", environment="prod")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["data"]["total"], 1)
+        self.assertEqual(response.data["data"]["results"][0]["fqdn"], "www.hao123.com")
+
+    def test_exact_fqdn_without_status_returns_all_scan_task_verdicts(self):
+        response = self._get(fqdn="www.hao123.com", environment="prod")
+
+        self.assertEqual(response.status_code, 200)
+        risk_types = sorted(item["riskType"] for item in response.data["data"]["results"])
+        self.assertEqual(risk_types, ["tld_deleted", "unreach"])
+
+    def test_scan_task_results_accepts_domain_alias(self):
+        self.client.credentials(HTTP_X_INTEL_KEY="test-intel-key")
+        response = self.client.get(
+            "%s/%s/results" % (SCAN_TASKS_URL, self.task.id),
+            {"domain": "www.hao123.com"},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["data"]["total"], 1)
+        self.assertEqual(response.data["data"]["results"][0]["fqdn"], "www.hao123.com")
 
 
 @override_settings(INTEL_OPEN_API_KEYS=["test-intel-key"], INTEL_OPEN_API_KEY_FILE="")

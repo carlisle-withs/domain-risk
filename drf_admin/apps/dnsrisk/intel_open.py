@@ -157,7 +157,7 @@ def normalize_intel_filters(raw):
         value = str(raw.get(key) or raw.get(_camel_case(key)) or "").strip()
         if value:
             filters[key] = value
-    fqdn_value = str(raw.get("fqdn") or raw.get("host") or "").strip().lower().rstrip(".")
+    fqdn_value = str(raw.get("fqdn") or raw.get("host") or raw.get("domain") or "").strip().lower().rstrip(".")
     if fqdn_value:
         filters["fqdn"] = fqdn_value
     return filters
@@ -251,13 +251,157 @@ def build_intel_verdict_report(filters=None):
     }
 
 
+def _intel_scan_task_records(fqdn):
+    """把一次性检测任务的最新完成结果转成与 intel/verdicts 一致的风险记录。"""
+    from dnsrisk.models import IntelScanTask, IntelScanTaskDomain
+
+    row = (
+        IntelScanTaskDomain.objects.select_related("task")
+        .filter(task__status=IntelScanTask.STATUS_COMPLETED, fqdn__iexact=fqdn)
+        .exclude(status=IntelScanTaskDomain.STATUS_PENDING)
+        .order_by("-task__finished_at", "-task_id", "-id")
+        .first()
+    )
+    if row is None:
+        return []
+    evidence = IntelScanTaskDomain.loads(row.evidence_text, {})
+    verdict_items = evidence.get("verdicts") if isinstance(evidence, dict) else None
+    records = []
+    if isinstance(verdict_items, list):
+        for index, item in enumerate(verdict_items):
+            if not isinstance(item, dict):
+                continue
+            risk_type = str(item.get("riskType") or "").strip()
+            if risk_type not in STABLE_BATCH_RISKS:
+                continue
+            status = str(item.get("status") or "").strip() or row.status
+            suspicious = status == DnsRiskVerdictLatest.STATUS_SUSPICIOUS
+            method_code = str(item.get("methodCode") or get_method_code_by_risk(risk_type) or "")
+            records.append(
+                {
+                    "id": -(row.id * 100 + index + 1),
+                    "fqdn": row.fqdn,
+                    "domain": row.domain,
+                    # 一次性检测任务针对公网域名执行，按 prod 对外提供；environment=lab 时不混入
+                    "environment": DnsTrustDomain.ENV_PROD,
+                    "riskType": risk_type,
+                    "status": status,
+                    "severity": (str(item.get("severity") or "") if suspicious else ""),
+                    "confidenceTier": (str(item.get("confidenceTier") or "") if suspicious else ""),
+                    "confidenceLabel": (str(item.get("confidenceLabel") or "") if suspicious else ""),
+                    "methodCode": method_code,
+                    "methodLabel": str(item.get("methodLabel") or get_method_label_by_code(method_code) or ""),
+                    "summaryMessage": str(item.get("summary") or item.get("summaryMessage") or row.summary_message or ""),
+                    "detectedAt": item.get("detectedAt") or _iso(row.update_time),
+                    "snapshotId": item.get("snapshotId"),
+                    "evidence": item.get("evidence") if isinstance(item.get("evidence"), dict) else {},
+                    "updatedAt": _iso(row.update_time),
+                    "source": "scan_task",
+                    "taskId": row.task_id,
+                }
+            )
+    if not records and row.status == DnsRiskVerdictLatest.STATUS_SUSPICIOUS:
+        risk_types = [
+            str(item).strip()
+            for item in (IntelScanTaskDomain.loads(row.risk_types_text, []) or [])
+            if str(item).strip() in STABLE_BATCH_RISKS
+        ]
+        for index, risk_type in enumerate(risk_types):
+            method_code = str(get_method_code_by_risk(risk_type) or "")
+            records.append(
+                {
+                    "id": -(row.id * 100 + index + 1),
+                    "fqdn": row.fqdn,
+                    "domain": row.domain,
+                    "environment": DnsTrustDomain.ENV_PROD,
+                    "riskType": risk_type,
+                    "status": DnsRiskVerdictLatest.STATUS_SUSPICIOUS,
+                    "severity": row.severity or "",
+                    "confidenceTier": get_risk_confidence_tier(risk_type),
+                    "confidenceLabel": get_risk_confidence_label(risk_type),
+                    "methodCode": method_code,
+                    "methodLabel": get_method_label_by_code(method_code),
+                    "summaryMessage": row.summary_message or "",
+                    "detectedAt": _iso(row.update_time),
+                    "snapshotId": None,
+                    "evidence": {},
+                    "updatedAt": _iso(row.update_time),
+                    "source": "scan_task",
+                    "taskId": row.task_id,
+                }
+            )
+    return records
+
+
+def _intel_record_sort_key(record):
+    return (str(record.get("updatedAt") or record.get("detectedAt") or ""), int(record.get("id") or 0))
+
+
+def _filter_intel_records(records, filters):
+    risk_type = str(filters.get("risk_type") or "")
+    status = str(filters.get("status") or "")
+    severity = str(filters.get("severity") or "")
+    keyword = str(filters.get("keyword") or "").strip().lower()
+    updated_since = filters.get("updated_since")
+    filtered = []
+    for record in records:
+        if risk_type and record.get("riskType") != risk_type:
+            continue
+        if status and record.get("status") != status:
+            continue
+        if severity and (
+            record.get("severity") != severity or record.get("status") != DnsRiskVerdictLatest.STATUS_SUSPICIOUS
+        ):
+            continue
+        if keyword:
+            haystack = ("%s %s" % (record.get("fqdn") or "", record.get("domain") or "")).lower()
+            if keyword not in haystack:
+                continue
+        if updated_since:
+            parsed = parse_updated_since(record.get("updatedAt") or record.get("detectedAt") or "")
+            if parsed is None or parsed < updated_since:
+                continue
+        filtered.append(record)
+    return filtered
+
+
+def _exact_fqdn_intel_records(filters):
+    """精确 fqdn 查询：合并持续监测判定与最新一次一次性检测任务结果。"""
+    fqdn = filters.get("fqdn")
+    environment = str(filters.get("environment") or DnsTrustDomain.ENV_PROD).strip().lower()
+    persistent = [
+        build_intel_verdict_record(item)
+        for item in intel_verdict_queryset({"environment": environment, "fqdn": fqdn})
+    ]
+    records = list(persistent)
+    if environment in (DnsTrustDomain.ENV_PROD, "all"):
+        records.extend(_intel_scan_task_records(fqdn))
+    # 同一 fqdn + riskType 只保留最新一条（扫描任务新结果覆盖旧的持续监测结论）
+    latest_by_risk = {}
+    for record in records:
+        key = str(record.get("riskType") or "")
+        current = latest_by_risk.get(key)
+        if current is None or _intel_record_sort_key(record) >= _intel_record_sort_key(current):
+            latest_by_risk[key] = record
+    merged = _filter_intel_records(list(latest_by_risk.values()), filters)
+    merged.sort(key=_intel_record_sort_key, reverse=True)
+    return merged
+
+
 def intel_verdicts_payload(filters=None, page=1, page_size=200):
+    filters = filters or {}
     page = max(int(page or 1), 1)
     page_size = min(max(int(page_size or 200), 1), 1000)
-    queryset = intel_verdict_queryset(filters)
-    total = queryset.count()
-    offset = (page - 1) * page_size
-    rows = [build_intel_verdict_record(item) for item in queryset[offset : offset + page_size]]
+    if filters.get("fqdn"):
+        records = _exact_fqdn_intel_records(filters)
+        total = len(records)
+        offset = (page - 1) * page_size
+        rows = records[offset : offset + page_size]
+    else:
+        queryset = intel_verdict_queryset(filters)
+        total = queryset.count()
+        offset = (page - 1) * page_size
+        rows = [build_intel_verdict_record(item) for item in queryset[offset : offset + page_size]]
     return {
         "results": rows,
         "total": total,
