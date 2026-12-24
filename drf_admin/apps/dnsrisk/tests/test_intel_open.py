@@ -572,6 +572,48 @@ class IntelScanTaskStatusTestCase(APITestCase):
         self.assertEqual(response.data["data"]["results"][0]["status"], "insufficient_evidence")
 
 
+@override_settings(INTEL_OPEN_API_KEYS=["test-intel-key"], INTEL_OPEN_API_KEY_FILE="")
+class IntelMetadataTestCase(APITestCase):
+    def test_metadata_requires_credentials(self):
+        response = self.client.get("/api/netprobe/dns-trust/intel/meta")
+        self.assertEqual(response.status_code, 401)
+
+    def test_metadata_contains_risk_status_and_export_catalogs(self):
+        self.client.credentials(HTTP_X_INTEL_KEY="test-intel-key")
+        response = self.client.get("/api/netprobe/dns-trust/intel/meta")
+        self.assertEqual(response.status_code, 200)
+        data = response.data["data"]
+
+        risk_codes = {item["code"] for item in data["riskTypes"]}
+        self.assertEqual(
+            risk_codes,
+            {"unreach", "no_service", "tld_deleted", "tld_tampered", "ns_name_hijack", "ns_ip_hijack", "domain_answer_hijack"},
+        )
+        status_codes = {item["code"] for item in data["statuses"]}
+        self.assertEqual(
+            status_codes,
+            {"normal", "suspicious", "insufficient_baseline", "insufficient_evidence", "error"},
+        )
+        for item in data["riskTypes"]:
+            self.assertTrue(item["label"])
+            self.assertTrue(item["shortLabel"])
+            self.assertTrue(item["groupCode"])
+            self.assertTrue(item["methodCode"])
+        for item in data["statuses"]:
+            self.assertTrue(item["label"])
+            self.assertTrue(item["color"])
+        self.assertIn("pending", {item["code"] for item in data["targetStatuses"]})
+        self.assertIn("completed", {item["code"] for item in data["taskStatuses"]})
+        self.assertIn("failed", {item["code"] for item in data["exportStatuses"]})
+        self.assertEqual({item["code"] for item in data["exportFormats"]}, {"json", "ndjson", "csv"})
+        self.assertTrue(data["methods"])
+        self.assertTrue(data["ruleVersion"])
+
+        post_response = self.client.post("/api/netprobe/dns-trust/intel/meta", {}, format="json")
+        self.assertEqual(post_response.status_code, 200)
+        self.assertEqual({item["code"] for item in post_response.data["data"]["riskTypes"]}, risk_codes)
+
+
 @override_settings(INTEL_OPEN_API_KEYS=["test-intel-key"], INTEL_OPEN_API_KEY_FILE="", DNSRISK_EGRESS_VERSION="")
 class IntelTldProbeTestCase(APITestCase):
     def setUp(self):

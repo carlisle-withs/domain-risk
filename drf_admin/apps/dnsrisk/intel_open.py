@@ -20,7 +20,7 @@ from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
 from dnsrisk.models import DnsRiskVerdictLatest, DnsTrustDomain, IntelExportJob
-from dnsrisk.risk_rules import CORE_RISK_GROUPS, build_method_catalog
+from dnsrisk.risk_rules import CORE_RISK_GROUPS, RISK_SEVERITY, build_method_catalog
 from dnsrisk.services import (
     STABLE_BATCH_RISKS,
     get_method_code_by_risk,
@@ -55,6 +55,190 @@ _CSV_FIELDS = (
     ("updatedAt", "updated_at"),
     ("evidence", "evidence"),
 )
+
+
+# 风险类型对外元数据；label 为正式名称，shortLabel 用于列表/筛选项等紧凑展示。
+CORE_RISK_TYPE_META = {
+    "unreach": {
+        "label": "根服务器网络不可达",
+        "shortLabel": "解析服务不可达",
+        "description": "根服务器网络不可达，解析链路最上游出现网络故障",
+    },
+    "no_service": {
+        "label": "根服务器服务不可用",
+        "shortLabel": "解析服务不可用",
+        "description": "根服务器可访问但 DNS 服务返回异常",
+    },
+    "tld_deleted": {
+        "label": "根区顶级域被删除",
+        "shortLabel": "顶级域被删除",
+        "description": "根区中该顶级域的委派被删除/缺失",
+    },
+    "tld_tampered": {
+        "label": "根区顶级域被篡改",
+        "shortLabel": "顶级域被篡改",
+        "description": "根区中该顶级域的委派 NS/Glue 被篡改",
+    },
+    "ns_name_hijack": {
+        "label": "重要域服务器篡改 NS 记录名",
+        "shortLabel": "NS 名称劫持",
+        "description": "重要域服务器篡改 NS 记录名",
+    },
+    "ns_ip_hijack": {
+        "label": "重要域服务器篡改 NS 地址",
+        "shortLabel": "NS 地址劫持",
+        "description": "重要域服务器篡改 NS 地址",
+    },
+    "domain_answer_hijack": {
+        "label": "重要域名权威应答内容/注册信息被篡改",
+        "shortLabel": "应答内容/注册信息篡改",
+        "description": "重要域名权威应答记录或注册信息与基线不一致",
+    },
+}
+
+VERDICT_STATUS_META = [
+    {
+        "code": DnsRiskVerdictLatest.STATUS_NORMAL,
+        "label": "正常",
+        "color": "green",
+        "isRisk": False,
+        "description": "本次未命中风险",
+    },
+    {
+        "code": DnsRiskVerdictLatest.STATUS_SUSPICIOUS,
+        "label": "异常",
+        "color": "red",
+        "isRisk": True,
+        "description": "命中风险，需要关注或人工复核",
+    },
+    {
+        "code": DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE,
+        "label": "基线不足",
+        "color": "orange",
+        "isRisk": False,
+        "description": "没有当前出口的有效基线，无法判断",
+    },
+    {
+        "code": DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE,
+        "label": "证据不足",
+        "color": "orange",
+        "isRisk": False,
+        "description": "关键探测证据缺失或结果冲突，无法判断",
+    },
+    {
+        "code": DnsRiskVerdictLatest.STATUS_ERROR,
+        "label": "错误",
+        "color": "orange",
+        "isRisk": False,
+        "description": "探测/环境/任务错误",
+    },
+]
+
+SEVERITY_META = [
+    {"code": "critical", "label": "严重", "color": "red"},
+    {"code": "high", "label": "高危", "color": "red"},
+    {"code": "medium", "label": "中危", "color": "orange"},
+    {"code": "low", "label": "低危", "color": "blue"},
+    {"code": "info", "label": "提示", "color": "gray"},
+]
+
+TASK_STATUS_META = [
+    {"code": "pending", "label": "待执行", "color": "gray"},
+    {"code": "running", "label": "执行中", "color": "blue"},
+    {"code": "completed", "label": "已完成", "color": "green"},
+    {"code": "failed", "label": "失败", "color": "red"},
+]
+
+EXPORT_STATUS_META = [
+    {"code": "pending", "label": "待执行", "color": "gray"},
+    {"code": "running", "label": "执行中", "color": "blue"},
+    {"code": "completed", "label": "已完成", "color": "green"},
+    {"code": "failed", "label": "失败", "color": "red"},
+]
+
+EXPORT_FORMAT_META = [
+    {"code": IntelExportJob.FORMAT_JSON, "label": "JSON", "hint": "保留完整数据结构"},
+    {"code": IntelExportJob.FORMAT_NDJSON, "label": "NDJSON", "hint": "逐行处理大批量记录"},
+    {"code": IntelExportJob.FORMAT_CSV, "label": "CSV", "hint": "使用表格软件查看"},
+]
+
+ENVIRONMENT_META = [
+    {"code": DnsTrustDomain.ENV_PROD, "label": "生产环境"},
+    {"code": DnsTrustDomain.ENV_LAB, "label": "实验环境"},
+    {"code": "all", "label": "全部环境"},
+]
+
+CONFIDENCE_TIER_META = [
+    {"code": "high_confidence", "label": "高置信异常", "color": "red"},
+    {"code": "review_required", "label": "需复核异常", "color": "orange"},
+]
+
+
+def build_intel_metadata_payload():
+    """返回风险/状态/严重级别/方法等元数据，供第三方平台动态渲染筛选与标签。"""
+    group_by_risk = {}
+    risk_groups = []
+    for group in CORE_RISK_GROUPS:
+        risk_groups.append(
+            {
+                "code": group.get("code"),
+                "label": group.get("label"),
+                "shortLabel": group.get("shortLabel"),
+                "riskTypes": list(group.get("riskTypes") or []),
+            }
+        )
+        for risk_type in group.get("riskTypes") or []:
+            group_by_risk[risk_type] = group
+
+    severity_labels = {item["code"]: item["label"] for item in SEVERITY_META}
+    risk_types = []
+    for risk_type in STABLE_BATCH_RISKS:
+        meta = CORE_RISK_TYPE_META.get(risk_type) or {}
+        group = group_by_risk.get(risk_type) or {}
+        method_code = get_method_code_by_risk(risk_type)
+        severity = RISK_SEVERITY.get(risk_type, "")
+        confidence_tier = get_risk_confidence_tier(risk_type)
+        risk_types.append(
+            {
+                "code": risk_type,
+                "label": meta.get("label") or risk_type,
+                "shortLabel": meta.get("shortLabel") or meta.get("label") or risk_type,
+                "description": meta.get("description") or "",
+                "groupCode": group.get("code") or "",
+                "groupLabel": group.get("label") or "",
+                "groupShortLabel": group.get("shortLabel") or "",
+                "severity": severity,
+                "severityLabel": severity_labels.get(severity, severity),
+                "confidenceTier": confidence_tier,
+                "confidenceLabel": get_risk_confidence_label(risk_type),
+                "methodCode": method_code,
+                "methodLabel": get_method_label_by_code(method_code),
+            }
+        )
+
+    target_statuses = [{"code": "pending", "label": "待检测", "color": "gray", "isRisk": False, "description": "尚未检测"}]
+    target_statuses.extend(dict(item) for item in VERDICT_STATUS_META)
+
+    return {
+        "apiVersion": "v1",
+        "ruleVersion": str(getattr(settings, "DNSRISK_RULE_VERSION", "") or ""),
+        "generatedAt": timezone.now().isoformat(),
+        "riskScope": {
+            "categories": risk_groups,
+            "riskTypes": list(STABLE_BATCH_RISKS),
+        },
+        "riskGroups": risk_groups,
+        "riskTypes": risk_types,
+        "statuses": [dict(item) for item in VERDICT_STATUS_META],
+        "severities": [dict(item) for item in SEVERITY_META],
+        "confidenceTiers": [dict(item) for item in CONFIDENCE_TIER_META],
+        "environments": [dict(item) for item in ENVIRONMENT_META],
+        "methods": build_method_catalog(),
+        "taskStatuses": [dict(item) for item in TASK_STATUS_META],
+        "targetStatuses": target_statuses,
+        "exportStatuses": [dict(item) for item in EXPORT_STATUS_META],
+        "exportFormats": [dict(item) for item in EXPORT_FORMAT_META],
+    }
 
 
 def _iso(value):

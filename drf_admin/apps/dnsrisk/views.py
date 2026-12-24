@@ -520,6 +520,7 @@ from rest_framework.exceptions import NotAuthenticated  # noqa: E402
 from rest_framework.permissions import AllowAny  # noqa: E402
 
 from dnsrisk.intel_open import (  # noqa: E402
+    build_intel_metadata_payload,
     create_intel_export_job,
     intel_api_key_ok,
     intel_export_dir,
@@ -569,6 +570,16 @@ class IntelVerdictListAPIView(BaseIntelOpenAPIView):
         except ValueError as exc:
             raise ValidationError(str(exc))
         return Response(intel_verdicts_payload(filters, page=params.get("page", 1), page_size=params.get("page_size", 200)))
+
+
+class IntelMetadataAPIView(BaseIntelOpenAPIView):
+    """开放情报元数据：风险类型、判定状态、严重级别、检测方法、任务/导出状态等。"""
+
+    def get(self, request):
+        return Response(build_intel_metadata_payload())
+
+    def post(self, request):
+        return Response(build_intel_metadata_payload())
 
 
 class IntelTldProbeAPIView(BaseIntelOpenAPIView):

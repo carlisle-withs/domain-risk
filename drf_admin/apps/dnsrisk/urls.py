@@ -4,6 +4,7 @@ from dnsrisk import views
 
 
 urlpatterns = [
+    path("intel/meta", views.IntelMetadataAPIView.as_view()),
     path("intel/verdicts", views.IntelVerdictListAPIView.as_view()),
     path("intel/tld-probe", views.IntelTldProbeAPIView.as_view()),
     path("intel/export-jobs", views.IntelExportJobListCreateAPIView.as_view()),
