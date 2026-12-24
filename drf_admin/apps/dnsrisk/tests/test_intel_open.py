@@ -1,4 +1,5 @@
 import json
+from datetime import timedelta
 from unittest import mock
 
 from django.test import override_settings
@@ -14,6 +15,7 @@ from dnsrisk.intel_open import (
 from dnsrisk.intel_scan import _copy_prod_baseline_to_temp_host
 from dnsrisk.services import probe_tld_root_verdict
 from dnsrisk.models import (
+    DnsObservationSnapshot,
     DnsRiskVerdictLatest,
     DnsTrustDelegationBaseline,
     DnsTrustDomain,
@@ -85,6 +87,32 @@ class IntelVerdictFeedTestCase(APITestCase):
         self.assertEqual(serialize_filters(normalize_intel_filters({}))["environment"], "prod")
         with self.assertRaises(ValueError):
             normalize_intel_filters({"environment": "staging"})
+
+    def test_verdicts_server_time_is_captured_before_query(self):
+        import dnsrisk.intel_open as intel_open
+
+        before = timezone.now().replace(microsecond=123456)
+        after = before + timedelta(seconds=5)
+        calls = []
+
+        def fake_now():
+            calls.append(1)
+            return before if len(calls) == 1 else after
+
+        class FakeQuerySet(object):
+            def count(self):
+                intel_open.timezone.now()
+                return 0
+
+            def __getitem__(self, item):
+                return []
+
+        with mock.patch.object(intel_open.timezone, "now", side_effect=fake_now), mock.patch.object(
+            intel_open, "intel_verdict_queryset", return_value=FakeQuerySet()
+        ):
+            payload = intel_open.intel_verdicts_payload({})
+
+        self.assertEqual(payload["serverTime"], before.isoformat())
 
     def test_export_job_stores_environment_filter(self):
         self.client.credentials(HTTP_X_INTEL_KEY="test-intel-key")
@@ -419,6 +447,96 @@ class IntelScanBaselineCopyTestCase(APITestCase):
         temp_delegation = DnsTrustDelegationBaseline.objects.get(host=temp_host)
         self.assertEqual(temp_delegation.ns_names, ["dns21.hichina.com", "dns22.hichina.com"])
         self.assertEqual(temp_delegation.glue_ips, ["120.76.107.38"])
+
+
+@override_settings(INTEL_OPEN_API_KEYS=["test-intel-key"], INTEL_OPEN_API_KEY_FILE="")
+class IntelScanExecutionTestCase(APITestCase):
+    @staticmethod
+    def _fake_probe_result(target, options):
+        record = {
+            "step_index": 1,
+            "repeat_index": 1,
+            "query_name": target,
+            "query_type": "A",
+            "transport": "udp",
+            "server_mode": "resolver",
+            "section": "answer",
+            "rrname": target,
+            "rrtype": "A",
+            "rrvalue": "1.1.1.1",
+            "ttl": 300,
+            "value_kind": "ip",
+            "ip_class": "public",
+            "raw_line": "%s 300 IN A 1.1.1.1" % target,
+        }
+        return {
+            "success": True,
+            "status": "success",
+            "resolved_target": "1.1.1.1",
+            "latency_ms": 5.0,
+            "error_code": "",
+            "error_message": "",
+            "raw_payload": {},
+            "detail": {
+                "observation_payload": {
+                    "fqdn": target,
+                    "host_id": options.get("hostId"),
+                    "zone_domain": "nobaseline.example",
+                    "resolver_ip": "8.8.8.8",
+                    "server_mode": "resolver",
+                    "compare_with_trust": True,
+                    "status": "success",
+                    "summary_message": "NOERROR / answers=1",
+                    "latency_ms": 5.0,
+                    "rcode": "NOERROR",
+                    "error_code": "",
+                    "error_kind": "",
+                    "query_plan": options["query_plan"],
+                    "raw_output": "",
+                    "flags": {},
+                    "records": [record],
+                    "unique_ip_set": ["1.1.1.1"],
+                }
+            },
+        }
+
+    def test_unknown_domain_without_prod_baseline_returns_insufficient_baseline_and_cleans_temp_assets(self):
+        from dnsrisk.intel_scan import run_intel_scan_task_sync
+
+        lab_domain = DnsTrustDomain.objects.create(
+            domain="nobaseline.example",
+            environment="lab",
+            notes="intel-scan-task=stale",
+        )
+        DnsTrustHost.objects.create(
+            domain=lab_domain,
+            fqdn="www.nobaseline.example",
+            baseline_status=DnsTrustHost.STATUS_TRUSTED,
+            notes="intel-scan-task=stale",
+        )
+        task = IntelScanTask.objects.create(total_domains=1)
+        row = IntelScanTaskDomain.objects.create(
+            task=task,
+            domain="nobaseline.example",
+            fqdn="www.nobaseline.example",
+            status=IntelScanTaskDomain.STATUS_PENDING,
+        )
+
+        with mock.patch("dnsrisk.intel_scan._find_prod_trusted_host", return_value=None), mock.patch(
+            "netprobe.services.executors.execute_dns_probe",
+            side_effect=lambda target, options, region=None, node=None: self._fake_probe_result(target, options),
+        ):
+            run_intel_scan_task_sync(task.id)
+
+        task.refresh_from_db()
+        row.refresh_from_db()
+        self.assertEqual(task.status, IntelScanTask.STATUS_COMPLETED)
+        self.assertEqual(row.status, IntelScanTaskDomain.STATUS_INSUFFICIENT_BASELINE)
+        self.assertFalse(DnsTrustDomain.objects.filter(environment="lab", domain="nobaseline.example").exists())
+        self.assertFalse(DnsTrustHost.objects.filter(domain__environment="lab", fqdn="www.nobaseline.example").exists())
+        self.assertFalse(
+            DnsObservationSnapshot.objects.filter(fqdn="www.nobaseline.example").exists()
+        )
 
 
 @override_settings(INTEL_OPEN_API_KEYS=["test-intel-key"], INTEL_OPEN_API_KEY_FILE="")

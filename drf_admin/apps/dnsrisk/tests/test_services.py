@@ -1482,6 +1482,24 @@ class DnsRiskServicesTestCase(TestCase):
                     "query_plan": options["query_plan"],
                     "raw_output": "",
                     "flags": {
+                        "resolutionTrace": {
+                            "status": "complete",
+                            "hops": [
+                                {
+                                    "index": 3,
+                                    "role": "auth",
+                                    "server": "1.1.1.53",
+                                    "rcode": "NOERROR",
+                                    "errorKind": "",
+                                    "flags": {"aa": True},
+                                    "answer": ["%s. 300 IN A 1.1.1.1" % target],
+                                    "ns": [],
+                                    "glueIps": [],
+                                }
+                            ],
+                            "errors": [],
+                            "rawSummary": "auth normal",
+                        },
                         "tldRootProbe": {
                             "available": True,
                             "evaluable": True,

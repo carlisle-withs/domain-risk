@@ -930,6 +930,33 @@ class RuleRegressionTests(TestCase):
             self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE)
             self.assertTrue(verdict.evidence.get("baselineInsufficient"))
 
+    def test_lab_missing_baseline_reports_insufficient_baseline_not_normal(self):
+        host = self._make_host([], env="lab")
+        snapshot = self._make_observation(
+            host,
+            records=[self._record(1, host.fqdn, "A", host.fqdn, "A", "1.2.3.4")],
+        )
+        from dnsrisk.risk_rules import evaluate_snapshot
+
+        evaluate_snapshot(snapshot, allowed_risks=["unreach", "no_service", "ns_name_hijack", "ns_ip_hijack", "domain_answer_hijack"])
+        for risk_type in ("unreach", "no_service", "ns_name_hijack", "ns_ip_hijack", "domain_answer_hijack"):
+            verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type=risk_type)
+            self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE)
+            self.assertTrue(verdict.evidence.get("baselineInsufficient"))
+
+    def test_missing_trace_marks_domain_answer_hijack_insufficient_evidence(self):
+        host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
+        snapshot = self._make_observation(
+            host,
+            records=[self._record(1, host.fqdn, "A", host.fqdn, "A", "1.2.3.4")],
+        )
+        from dnsrisk.risk_rules import evaluate_snapshot
+
+        evaluate_snapshot(snapshot, allowed_risks=["domain_answer_hijack"])
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="domain_answer_hijack")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE)
+        self.assertEqual(verdict.evidence.get("insufficientReason"), "missing_resolution_trace")
+
     def test_timeout_does_not_also_trigger_missing_record(self):
         host = self._make_host([("regression.example.com", "A", "1.2.3.4"), ("regression.example.com", "MX", "10 mail.regression.example.com")])
         snapshot = self._make_observation(

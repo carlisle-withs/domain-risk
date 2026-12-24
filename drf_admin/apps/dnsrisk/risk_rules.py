@@ -1940,7 +1940,9 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
     zone_domain = normalize_name(snapshot.zone_domain or host.domain.domain)
     zone_records = get_zone_related_baseline_records(zone_host, zone_domain) if zone_host else host_records
     is_prod_environment = str(getattr(getattr(host, "domain", None), "environment", "")) == "prod"
-    baseline_missing = bool(is_prod_environment and not original_host_records)
+    # 基线缺失不应按环境豁免：靶场/临时情报主机没有基线时同样必须返回 insufficient_baseline，
+    # 否则情报检测任务对生产库中不存在的域名会把“无法判断”误报成 normal。
+    baseline_missing = bool(not original_host_records)
     baseline_stale = False
     if current_egress_version:
         for candidate_host in {item.id: item for item in (host, zone_host) if item is not None}.values():
@@ -2068,7 +2070,7 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
     latency_distribution_hit, latency_distribution_evidence, latency_distribution_summary = _evaluate_latency_distribution_evidence(snapshot)
     route_path_hit, route_path_evidence, route_path_summary = _evaluate_route_path_evidence(snapshot)
 
-    baseline_insufficient = bool(is_prod_environment and (baseline_stale or baseline_missing))
+    baseline_insufficient = bool(baseline_stale or baseline_missing)
     root_layer_evidence, root_unreachable, root_no_service = _build_root_layer_evidence(snapshot)
     root_evidence_evaluable = bool(root_layer_evidence.get("evaluable"))
     tld_layer_evidence = _build_tld_layer_evidence(snapshot)
@@ -2374,10 +2376,13 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         else:
             domain_answer_summary = "需复核异常：域名注册信息与基线不一致（%s）" % ",".join(registration_check_evidence.get("reasons") or [])
         domain_answer_insufficient_reason = ""
-    elif expected_answer_by_type and trace_available and not authorized_answer_by_type:
+    elif expected_answer_by_type and (not trace_available or not authorized_answer_by_type):
+        # 快速模式/追踪失败时没有权威链路证据，不能把“未采集到证据”当成 normal。
         domain_answer_status = DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE
         domain_answer_summary = "缺少权威链路应答内容证据，无法判断重要域名应答是否被篡改"
-        domain_answer_insufficient_reason = "missing_authority_answer"
+        domain_answer_insufficient_reason = (
+            "missing_authority_answer" if trace_available else "missing_resolution_trace"
+        )
     else:
         domain_answer_status = DnsRiskVerdictLatest.STATUS_NORMAL
         domain_answer_summary = "未发现重要域名应答内容或注册信息篡改"
@@ -2409,6 +2414,8 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
     }
     if domain_answer_insufficient_reason:
         domain_answer_evidence["insufficientReason"] = domain_answer_insufficient_reason
+    if domain_answer_status == DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE:
+        domain_answer_evidence["baselineInsufficient"] = True
     if registration_tampered:
         domain_answer_evidence["registrationTamperReasons"] = registration_check_evidence.get("reasons") or []
 
@@ -2808,7 +2815,7 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         {"allowAxfr": zone_host.allow_axfr, "axfrSuccess": snapshot.axfr_success, "axfrRecordCount": snapshot.axfr_record_count, "axfrZoneHash": snapshot.axfr_zone_hash},
     )
 
-    baseline_insufficient = bool(is_prod_environment and (baseline_stale or baseline_missing))
+    baseline_insufficient = bool(baseline_stale or baseline_missing)
     path_delegation_insufficient = bool(
         strict_external_delegation
         and not (delegation_ns_names or delegation_ns_glue)

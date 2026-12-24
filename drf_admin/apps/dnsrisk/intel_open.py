@@ -390,6 +390,9 @@ def _exact_fqdn_intel_records(filters):
 
 def intel_verdicts_payload(filters=None, page=1, page_size=200):
     filters = filters or {}
+    # 游标必须在查询之前确定：若在查询之后取 now()，查询期间发生的更新既不在本次结果里，
+    # 又因为 update_time < serverTime 被下一次 updatedSince 跳过，造成永久漏报。
+    server_time = timezone.now()
     page = max(int(page or 1), 1)
     page_size = min(max(int(page_size or 200), 1), 1000)
     if filters.get("fqdn"):
@@ -408,7 +411,7 @@ def intel_verdicts_payload(filters=None, page=1, page_size=200):
         "page": page,
         "pageSize": page_size,
         "totalPages": (total + page_size - 1) // page_size if total else 0,
-        "serverTime": timezone.now().isoformat(),
+        "serverTime": server_time.isoformat(),
         "filters": serialize_filters(filters),
         "report": build_intel_verdict_report(filters),
     }

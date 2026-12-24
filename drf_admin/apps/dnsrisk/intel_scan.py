@@ -14,9 +14,10 @@
 """
 import re
 import threading
+from contextlib import contextmanager
 
 from django.conf import settings
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Count, Q
 from django.utils import timezone
 
@@ -25,7 +26,56 @@ from dnsrisk.models import IntelScanTask, IntelScanTaskDomain
 from dnsrisk.risk_rules import infer_zone_domain
 
 _INTEL_SCAN_LOCK = threading.Lock()
+_INTEL_SCAN_DB_LOCK_NAME = "dnsrisk_intel_scan_task"
+INTEL_SCAN_TEMP_NOTES_PREFIX = "intel-scan-task="
 INTEL_SCAN_DOMAIN_CHUNK = 25
+
+
+def _is_intel_temp_notes(notes):
+    return str(notes or "").startswith(INTEL_SCAN_TEMP_NOTES_PREFIX)
+
+
+@contextmanager
+def _intel_scan_execution_lock():
+    """跨进程串行执行情报检测任务。
+
+    情报检测复用 lab 环境的临时可信主机；多 Celery worker 同时运行同名临时资产会互相
+    覆盖/删除，因此进程内锁之外再用 MySQL GET_LOCK 做跨进程互斥。其他数据库退回进程锁。
+    """
+    with _INTEL_SCAN_LOCK:
+        db_lock_acquired = False
+        lock_name = ""
+        if connection.vendor == "mysql":
+            lock_name = str(getattr(settings, "INTEL_SCAN_DB_LOCK_NAME", _INTEL_SCAN_DB_LOCK_NAME) or _INTEL_SCAN_DB_LOCK_NAME)
+            timeout_seconds = max(1, int(getattr(settings, "INTEL_SCAN_LOCK_TIMEOUT_SECONDS", 600)))
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT GET_LOCK(%s, %s)", [lock_name, timeout_seconds])
+                row = cursor.fetchone()
+            if not row or int(row[0] or 0) != 1:
+                raise RuntimeError("等待情报扫描任务锁超时，请稍后重试")
+            db_lock_acquired = True
+        try:
+            yield
+        finally:
+            if db_lock_acquired:
+                try:
+                    with connection.cursor() as cursor:
+                        cursor.execute("SELECT RELEASE_LOCK(%s)", [lock_name])
+                except Exception:  # noqa: BLE001
+                    pass
+
+
+def _purge_stale_intel_temp_assets():
+    """清理上一次异常/中断遗留的情报临时 lab 资产（调用方必须已持有执行锁）。"""
+    from dnsrisk.models import DnsObservationSnapshot, DnsTrustDomain, DnsTrustHost
+
+    stale_host_ids = list(
+        DnsTrustHost.objects.filter(notes__startswith=INTEL_SCAN_TEMP_NOTES_PREFIX).values_list("id", flat=True)
+    )
+    if stale_host_ids:
+        DnsObservationSnapshot.objects.filter(host_id__in=stale_host_ids).delete()
+        DnsTrustHost.objects.filter(id__in=stale_host_ids).delete()
+    DnsTrustDomain.objects.filter(notes__startswith=INTEL_SCAN_TEMP_NOTES_PREFIX).delete()
 
 _DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(?!-)([a-z0-9-]{1,63}\.)+[a-z0-9-]{2,63}$")
 _PREFIX_RE = re.compile(r"^[a-z0-9-]{1,30}$")
@@ -122,7 +172,7 @@ def run_intel_scan_task_sync(task_id):
     task = IntelScanTask.objects.filter(pk=task_id).first()
     if not task or task.status in (IntelScanTask.STATUS_COMPLETED, IntelScanTask.STATUS_FAILED):
         return task
-    with _INTEL_SCAN_LOCK:
+    with _intel_scan_execution_lock():
         task = IntelScanTask.objects.filter(pk=task_id).first()
         if not task or task.status in (IntelScanTask.STATUS_COMPLETED, IntelScanTask.STATUS_FAILED):
             return task
@@ -205,9 +255,16 @@ def _copy_prod_baseline_to_temp_host(temp_host, prod_host):
 
 
 def _execute_intel_scan_task(task):
-    from dnsrisk.models import DnsBatchScanJob, DnsBatchScanResult, DnsTrustDomain, DnsTrustHost
+    from dnsrisk.models import (
+        DnsBatchScanJob,
+        DnsBatchScanResult,
+        DnsObservationSnapshot,
+        DnsTrustDomain,
+        DnsTrustHost,
+    )
     from dnsrisk.services import create_scan_job, run_scan_job_sync
 
+    _purge_stale_intel_temp_assets()
     rows = list(task.domains.all().order_by("id"))
     rows_by_domain = {}
     for row in rows:
@@ -226,8 +283,12 @@ def _execute_intel_scan_task(task):
                 environment=DnsTrustDomain.ENV_LAB,
                 defaults={"enabled": True, "notes": "intel-scan-task=%s" % task.id},
             )
-            if domain_created:
-                temp_domain_ids.append(domain_row.id)
+            if domain_created or _is_intel_temp_notes(domain_row.notes):
+                if not domain_created and domain_row.notes != "intel-scan-task=%s" % task.id:
+                    domain_row.notes = "intel-scan-task=%s" % task.id
+                    domain_row.save(update_fields=["notes", "update_time"])
+                if domain_row.id not in temp_domain_ids:
+                    temp_domain_ids.append(domain_row.id)
             copied_host_ids = set()
             for row in rows_by_domain[apex]:
                 host_row, host_created = DnsTrustHost.objects.get_or_create(
@@ -240,9 +301,12 @@ def _execute_intel_scan_task(task):
                         "notes": "intel-scan-task=%s" % task.id,
                     },
                 )
-                if host_created:
-                    temp_host_ids.append(host_row.id)
-                if host_created or str(host_row.notes or "").startswith("intel-scan-task="):
+                if host_created or _is_intel_temp_notes(host_row.notes):
+                    if not host_created and host_row.notes != "intel-scan-task=%s" % task.id:
+                        host_row.notes = "intel-scan-task=%s" % task.id
+                        host_row.save(update_fields=["notes", "update_time"])
+                    if host_row.id not in temp_host_ids:
+                        temp_host_ids.append(host_row.id)
                     prod_host = _find_prod_trusted_host(row.fqdn)
                     if prod_host and _copy_prod_baseline_to_temp_host(host_row, prod_host):
                         copied_host_ids.add(host_row.id)
@@ -264,13 +328,18 @@ def _execute_intel_scan_task(task):
                             "notes": "intel-scan-task=%s apex-baseline" % task.id,
                         },
                     )
-                    if apex_created:
+                    if apex_created and temp_apex_host.id not in temp_host_ids:
                         temp_host_ids.append(temp_apex_host.id)
-            if temp_apex_host is not None and temp_apex_host.id not in copied_host_ids:
-                prod_apex_host = _find_prod_trusted_host(apex)
-                if prod_apex_host:
-                    _copy_prod_baseline_to_temp_host(temp_apex_host, prod_apex_host)
-                    copied_host_ids.add(temp_apex_host.id)
+            if temp_apex_host is not None and _is_intel_temp_notes(temp_apex_host.notes):
+                if temp_apex_host.id not in temp_host_ids:
+                    temp_apex_host.notes = "intel-scan-task=%s apex-baseline" % task.id
+                    temp_apex_host.save(update_fields=["notes", "update_time"])
+                    temp_host_ids.append(temp_apex_host.id)
+                if temp_apex_host.id not in copied_host_ids:
+                    prod_apex_host = _find_prod_trusted_host(apex)
+                    if prod_apex_host:
+                        _copy_prod_baseline_to_temp_host(temp_apex_host, prod_apex_host)
+                        copied_host_ids.add(temp_apex_host.id)
         job = None
         try:
             job = create_scan_job(
@@ -316,10 +385,16 @@ def _execute_intel_scan_task(task):
                 )
         finally:
             if job is not None:
+                DnsObservationSnapshot.objects.filter(scan_job_id=job.id).delete()
+            if temp_host_ids:
+                DnsObservationSnapshot.objects.filter(host_id__in=temp_host_ids).delete()
+            if job is not None:
                 DnsBatchScanResult.objects.filter(job=job).delete()
                 job.delete()
-            DnsTrustHost.objects.filter(id__in=temp_host_ids).delete()
-            DnsTrustDomain.objects.filter(id__in=temp_domain_ids).delete()
+            if temp_host_ids:
+                DnsTrustHost.objects.filter(id__in=temp_host_ids).delete()
+            if temp_domain_ids:
+                DnsTrustDomain.objects.filter(id__in=temp_domain_ids).delete()
         processed += len(chunk)
         IntelScanTask.objects.filter(pk=task.id).update(
             processed_domains=processed,
