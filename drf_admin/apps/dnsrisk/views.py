@@ -554,15 +554,23 @@ class IntelVerdictListAPIView(BaseIntelOpenAPIView):
         updated_since = parse_updated_since(updated_since_raw)
         if updated_since_raw and updated_since is None:
             raise ValidationError("updated_since 需为 ISO8601 时间, 如 2026-09-01T00:00:00")
+        updated_until_raw = params.get("updated_until", params.get("updatedUntil", ""))
+        updated_until = parse_updated_since(updated_until_raw)
+        if updated_until_raw and updated_until is None:
+            raise ValidationError("updated_until 需为 ISO8601 时间, 如 2026-09-01T23:59:59")
         try:
             # 第三方平台传的是驼峰写法（riskType），两种写法都要认
             filters = normalize_intel_filters(
                 {
                     "updated_since": updated_since.isoformat() if updated_since else "",
+                    "updated_until": updated_until.isoformat() if updated_until else "",
                     "environment": params.get("environment", params.get("env", "")),
                     "risk_type": params.get("risk_type", params.get("riskType", "")),
+                    "risk_group": params.get("risk_group", params.get("riskGroup", "")),
                     "status": params.get("status", ""),
                     "severity": params.get("severity", ""),
+                    "confidence_tier": params.get("confidence_tier", params.get("confidenceTier", "")),
+                    "method_code": params.get("method_code", params.get("methodCode", "")),
                     "keyword": params.get("keyword", ""),
                     "fqdn": params.get("fqdn") or params.get("host") or params.get("domain") or "",
                 }

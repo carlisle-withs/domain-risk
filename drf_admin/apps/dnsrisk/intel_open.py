@@ -218,6 +218,80 @@ def build_intel_metadata_payload():
 
     target_statuses = [{"code": "pending", "label": "待检测", "color": "gray", "isRisk": False, "description": "尚未检测"}]
     target_statuses.extend(dict(item) for item in VERDICT_STATUS_META)
+    method_catalog = build_method_catalog()
+    verdict_filters = [
+        {
+            "param": "environment",
+            "aliases": ["environment", "env"],
+            "label": "环境",
+            "type": "enum",
+            "options": [dict(item) for item in ENVIRONMENT_META],
+        },
+        {
+            "param": "riskGroup",
+            "aliases": ["riskGroup", "risk_group"],
+            "label": "风险分组",
+            "type": "enum",
+            "options": [
+                {"code": item["code"], "label": item["label"], "shortLabel": item["shortLabel"]}
+                for item in risk_groups
+            ],
+        },
+        {
+            "param": "riskType",
+            "aliases": ["riskType", "risk_type"],
+            "label": "风险类型",
+            "type": "enum",
+            "options": [
+                {"code": item["code"], "label": item["label"], "shortLabel": item["shortLabel"]}
+                for item in risk_types
+            ],
+        },
+        {
+            "param": "status",
+            "aliases": ["status"],
+            "label": "判定状态",
+            "type": "enum",
+            "options": [
+                {"code": item["code"], "label": item["label"], "color": item.get("color", "")}
+                for item in VERDICT_STATUS_META
+            ],
+        },
+        {
+            "param": "severity",
+            "aliases": ["severity"],
+            "label": "严重级别",
+            "type": "enum",
+            "options": [dict(item) for item in SEVERITY_META],
+        },
+        {
+            "param": "confidenceTier",
+            "aliases": ["confidenceTier", "confidence_tier"],
+            "label": "置信级别",
+            "type": "enum",
+            "options": [dict(item) for item in CONFIDENCE_TIER_META],
+        },
+        {
+            "param": "methodCode",
+            "aliases": ["methodCode", "method_code"],
+            "label": "检测方法",
+            "type": "enum",
+            "options": [
+                {
+                    "code": item.get("code"),
+                    "label": item.get("label"),
+                    "riskTypes": list(item.get("riskTypes") or []),
+                }
+                for item in method_catalog
+            ],
+        },
+        {"param": "keyword", "aliases": ["keyword"], "label": "域名关键词", "type": "string"},
+        {"param": "fqdn", "aliases": ["fqdn", "host", "domain"], "label": "精确 FQDN", "type": "string"},
+        {"param": "updatedSince", "aliases": ["updatedSince", "updated_since"], "label": "更新时间起", "type": "datetime"},
+        {"param": "updatedUntil", "aliases": ["updatedUntil", "updated_until"], "label": "更新时间止", "type": "datetime"},
+        {"param": "page", "aliases": ["page"], "label": "页码", "type": "integer"},
+        {"param": "page_size", "aliases": ["page_size"], "label": "每页条数", "type": "integer"},
+    ]
 
     return {
         "apiVersion": "v1",
@@ -233,7 +307,8 @@ def build_intel_metadata_payload():
         "severities": [dict(item) for item in SEVERITY_META],
         "confidenceTiers": [dict(item) for item in CONFIDENCE_TIER_META],
         "environments": [dict(item) for item in ENVIRONMENT_META],
-        "methods": build_method_catalog(),
+        "methods": method_catalog,
+        "verdictFilters": verdict_filters,
         "taskStatuses": [dict(item) for item in TASK_STATUS_META],
         "targetStatuses": target_statuses,
         "exportStatuses": [dict(item) for item in EXPORT_STATUS_META],
@@ -333,10 +408,13 @@ def normalize_intel_filters(raw):
     updated_since = parse_updated_since(raw.get("updated_since") or raw.get("updatedSince") or "")
     if updated_since:
         filters["updated_since"] = updated_since
+    updated_until = parse_updated_since(raw.get("updated_until") or raw.get("updatedUntil") or "")
+    if updated_until:
+        filters["updated_until"] = updated_until
     filters["environment"] = normalize_intel_environment(
         raw.get("environment") if raw.get("environment") is not None else raw.get("env")
     )
-    for key in ("risk_type", "status", "severity", "keyword"):
+    for key in ("risk_type", "risk_group", "status", "severity", "confidence_tier", "method_code", "keyword"):
         # 同时接受下划线和驼峰两种写法，第三方平台传的是 riskType
         value = str(raw.get(key) or raw.get(_camel_case(key)) or "").strip()
         if value:
@@ -350,13 +428,46 @@ def normalize_intel_filters(raw):
 def serialize_filters(filters):
     return {
         "updatedSince": _iso(filters.get("updated_since")) or "",
+        "updatedUntil": _iso(filters.get("updated_until")) or "",
         "environment": filters.get("environment") or "all",
         "riskType": filters.get("risk_type", ""),
+        "riskGroup": filters.get("risk_group", ""),
         "status": filters.get("status", ""),
         "severity": filters.get("severity", ""),
+        "confidenceTier": filters.get("confidence_tier", ""),
+        "methodCode": filters.get("method_code", ""),
         "keyword": filters.get("keyword", ""),
         "fqdn": filters.get("fqdn", ""),
     }
+
+
+def _risk_types_for_group(group_code):
+    normalized = str(group_code or "").strip()
+    for group in CORE_RISK_GROUPS:
+        if str(group.get("code") or "") == normalized:
+            return list(group.get("riskTypes") or [])
+    return []
+
+
+def _risk_types_for_confidence_tier(tier):
+    normalized = str(tier or "").strip()
+    if not normalized:
+        return []
+    return [risk_type for risk_type in STABLE_BATCH_RISKS if get_risk_confidence_tier(risk_type) == normalized]
+
+
+def _risk_types_for_method(method_code):
+    normalized = str(method_code or "").strip()
+    if not normalized:
+        return []
+    for item in build_method_catalog():
+        if str(item.get("code") or "") == normalized:
+            return [risk_type for risk_type in item.get("riskTypes") or [] if risk_type in STABLE_BATCH_RISKS]
+    return []
+
+
+def _method_code_for_risk(risk_type):
+    return get_method_code_by_risk(risk_type)
 
 
 def intel_verdict_queryset(filters=None):
@@ -367,8 +478,23 @@ def intel_verdict_queryset(filters=None):
         queryset = queryset.filter(host__domain__environment=environment)
     if filters.get("updated_since"):
         queryset = queryset.filter(update_time__gte=filters["updated_since"])
+    if filters.get("updated_until"):
+        queryset = queryset.filter(update_time__lte=filters["updated_until"])
     if filters.get("risk_type"):
         queryset = queryset.filter(risk_type=filters["risk_type"])
+    if filters.get("risk_group"):
+        group_risks = _risk_types_for_group(filters["risk_group"])
+        queryset = queryset.filter(risk_type__in=group_risks) if group_risks else queryset.none()
+    if filters.get("method_code"):
+        method_risks = _risk_types_for_method(filters["method_code"])
+        queryset = queryset.filter(risk_type__in=method_risks) if method_risks else queryset.none()
+    if filters.get("confidence_tier"):
+        tier_risks = _risk_types_for_confidence_tier(filters["confidence_tier"])
+        queryset = (
+            queryset.filter(risk_type__in=tier_risks, status=DnsRiskVerdictLatest.STATUS_SUSPICIOUS)
+            if tier_risks
+            else queryset.none()
+        )
     if filters.get("status"):
         queryset = queryset.filter(status=filters["status"])
     if filters.get("severity"):
@@ -523,13 +649,23 @@ def _intel_record_sort_key(record):
 
 def _filter_intel_records(records, filters):
     risk_type = str(filters.get("risk_type") or "")
+    risk_group = str(filters.get("risk_group") or "")
     status = str(filters.get("status") or "")
     severity = str(filters.get("severity") or "")
+    confidence_tier = str(filters.get("confidence_tier") or "")
+    method_code = str(filters.get("method_code") or "")
     keyword = str(filters.get("keyword") or "").strip().lower()
     updated_since = filters.get("updated_since")
+    updated_until = filters.get("updated_until")
+    group_risks = set(_risk_types_for_group(risk_group)) if risk_group else set()
+    tier_risks = set(_risk_types_for_confidence_tier(confidence_tier)) if confidence_tier else set()
+    method_risks = set(_risk_types_for_method(method_code)) if method_code else set()
     filtered = []
     for record in records:
-        if risk_type and record.get("riskType") != risk_type:
+        current_risk = str(record.get("riskType") or "")
+        if risk_type and current_risk != risk_type:
+            continue
+        if risk_group and current_risk not in group_risks:
             continue
         if status and record.get("status") != status:
             continue
@@ -537,13 +673,29 @@ def _filter_intel_records(records, filters):
             record.get("severity") != severity or record.get("status") != DnsRiskVerdictLatest.STATUS_SUSPICIOUS
         ):
             continue
+        if confidence_tier:
+            record_tier = record.get("confidenceTier") or get_risk_confidence_tier(current_risk)
+            if (
+                record.get("status") != DnsRiskVerdictLatest.STATUS_SUSPICIOUS
+                or current_risk not in tier_risks
+                or record_tier != confidence_tier
+            ):
+                continue
+        if method_code:
+            record_method = record.get("methodCode") or _method_code_for_risk(current_risk)
+            if current_risk not in method_risks or record_method != method_code:
+                continue
         if keyword:
             haystack = ("%s %s" % (record.get("fqdn") or "", record.get("domain") or "")).lower()
             if keyword not in haystack:
                 continue
-        if updated_since:
+        if updated_since or updated_until:
             parsed = parse_updated_since(record.get("updatedAt") or record.get("detectedAt") or "")
-            if parsed is None or parsed < updated_since:
+            if parsed is None:
+                continue
+            if updated_since and parsed < updated_since:
+                continue
+            if updated_until and parsed > updated_until:
                 continue
         filtered.append(record)
     return filtered

@@ -209,6 +209,45 @@ class IntelVerdictFeedTestCase(APITestCase):
         # 库里那条 normal 判定的 severity 是 medium，但它不对外输出，也不应被筛出
         self.assertEqual(medium.data["data"]["total"], 0)
 
+    def test_risk_group_filter(self):
+        group = self._get(environment="all", riskGroup="tld_disappearance")
+        other = self._get(environment="all", risk_group="root_isolation_blinding")
+        unknown = self._get(environment="all", riskGroup="not-a-group")
+
+        self.assertEqual(self._fqdns(group), ["www.example.com"])
+        self.assertEqual(self._fqdns(other), ["www.normal-0001.test"])
+        self.assertEqual(unknown.data["data"]["total"], 0)
+        self.assertEqual(group.data["data"]["filters"]["riskGroup"], "tld_disappearance")
+
+    def test_confidence_tier_filter_returns_only_suspicious_matching_tier(self):
+        high = self._get(environment="all", confidenceTier="high_confidence")
+        review = self._get(environment="all", confidence_tier="review_required")
+        unknown = self._get(environment="all", confidenceTier="unknown")
+
+        self.assertEqual(self._fqdns(high), ["www.normal-0001.test"])
+        self.assertEqual(review.data["data"]["total"], 0)
+        self.assertEqual(unknown.data["data"]["total"], 0)
+        self.assertEqual(high.data["data"]["filters"]["confidenceTier"], "high_confidence")
+
+    def test_method_code_filter(self):
+        tld = self._get(environment="all", methodCode="root_tld_delegation_validation")
+        avail = self._get(environment="all", method_code="availability_baseline_validation")
+        unknown = self._get(environment="all", methodCode="not-a-method")
+
+        self.assertEqual(self._fqdns(tld), ["www.example.com"])
+        self.assertEqual(self._fqdns(avail), ["www.normal-0001.test"])
+        self.assertEqual(unknown.data["data"]["total"], 0)
+        self.assertEqual(tld.data["data"]["filters"]["methodCode"], "root_tld_delegation_validation")
+
+    def test_updated_until_filter(self):
+        past = self._get(environment="all", updatedUntil="2020-01-01T00:00:00")
+        future = self._get(environment="all", updated_until="2030-01-01T00:00:00")
+        invalid = self._get(updatedUntil="tomorrow")
+
+        self.assertEqual(past.data["data"]["total"], 0)
+        self.assertEqual(future.data["data"]["total"], 2)
+        self.assertEqual(invalid.status_code, 400)
+
 
 @override_settings(INTEL_OPEN_API_KEYS=["test-intel-key"], INTEL_OPEN_API_KEY_FILE="")
 class IntelExactFqdnQueryTestCase(APITestCase):
@@ -608,6 +647,11 @@ class IntelMetadataTestCase(APITestCase):
         self.assertEqual({item["code"] for item in data["exportFormats"]}, {"json", "ndjson", "csv"})
         self.assertTrue(data["methods"])
         self.assertTrue(data["ruleVersion"])
+        filter_params = {item["param"] for item in data["verdictFilters"]}
+        self.assertTrue({"environment", "riskGroup", "riskType", "status", "severity", "confidenceTier", "methodCode", "keyword", "fqdn", "updatedSince", "updatedUntil"}.issubset(filter_params))
+        for item in data["verdictFilters"]:
+            self.assertTrue(item["label"])
+            self.assertEqual(bool(item.get("options")), item["type"] == "enum")
 
         post_response = self.client.post("/api/netprobe/dns-trust/intel/meta", {}, format="json")
         self.assertEqual(post_response.status_code, 200)
