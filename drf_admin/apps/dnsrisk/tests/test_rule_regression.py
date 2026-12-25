@@ -307,9 +307,9 @@ class RuleRegressionTests(TestCase):
             ]),
         }
         snapshot = self._make_observation(host, records=[], flags=flags)
-        self.assertEqual(self._suspicious_types(snapshot, ["tld_deleted", "tld_tampered"]), set())
-        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="tld_deleted")
-        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE)
+        self.assertEqual(self._suspicious_types(snapshot, ["tld_deleted", "tld_tampered"]), {"tld_tampered"})
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="tld_tampered")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_SUSPICIOUS)
         self.assertEqual(verdict.evidence["rootTldLayer"]["mode"], "conflicting_root_responses")
 
     def test_tld_root_requires_two_root_responses(self):
@@ -326,8 +326,8 @@ class RuleRegressionTests(TestCase):
         )
         self.assertEqual(self._suspicious_types(snapshot, ["tld_deleted", "tld_tampered"]), set())
         verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="tld_deleted")
-        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE)
-        self.assertEqual(verdict.evidence["insufficientReason"], "insufficient_root_responses")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
+        self.assertEqual(verdict.evidence["rootTldLayer"]["reason"], "insufficient_root_responses")
 
     def test_tld_server_unreach_attributed_to_first_category(self):
         host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
@@ -510,16 +510,16 @@ class RuleRegressionTests(TestCase):
         self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
         self.assertEqual(verdict.evidence["nsLayer"]["traceTerminalNs"], ["ns1.regression.example.com"])
 
-    def test_ns_name_hijack_requires_trace_evidence(self):
+    def test_ns_name_hijack_falls_back_to_recursive_ns_when_trace_missing(self):
         host = self._make_host([("regression.example.com", "NS", "ns1.regression.example.com.")])
         snapshot = self._make_observation(
             host,
             records=[self._record(1, host.domain.domain, "NS", host.domain.domain, "NS", "ns1.evil.example.")],
         )
-        self.assertEqual(self._suspicious_types(snapshot, ["ns_name_hijack"]), set())
+        self.assertEqual(self._suspicious_types(snapshot, ["ns_name_hijack"]), {"ns_name_hijack"})
         verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="ns_name_hijack")
-        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE)
-        self.assertEqual(verdict.evidence["insufficientReason"], "missing_ns_trace")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_SUSPICIOUS)
+        self.assertIn("递归返回的 NS 名称", verdict.summary_message)
 
     def test_ns_ip_hijack_scenario_alerts(self):
         host = self._make_host([
@@ -575,7 +575,7 @@ class RuleRegressionTests(TestCase):
         self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
         self.assertEqual(verdict.evidence["nsLayer"]["traceTerminalIps"], ["1.1.1.1"])
 
-    def test_ns_ip_hijack_requires_trace_evidence(self):
+    def test_ns_ip_hijack_falls_back_to_recursive_glue_when_trace_missing(self):
         host = self._make_host([
             ("regression.example.com", "NS", "ns1.regression.example.com."),
             ("ns1.regression.example.com", "A", "1.1.1.1"),
@@ -587,9 +587,10 @@ class RuleRegressionTests(TestCase):
                 self._record(2, "ns1.regression.example.com", "A", "ns1.regression.example.com", "A", "2.2.2.2", section="additional"),
             ],
         )
-        self.assertEqual(self._suspicious_types(snapshot, ["ns_ip_hijack"]), set())
+        self.assertEqual(self._suspicious_types(snapshot, ["ns_ip_hijack"]), {"ns_ip_hijack"})
         verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="ns_ip_hijack")
-        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE)
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_SUSPICIOUS)
+        self.assertIn("递归返回的 NS 地址", verdict.summary_message)
 
     def test_refused_scenario_alerts(self):
         host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
@@ -751,13 +752,13 @@ class RuleRegressionTests(TestCase):
         self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
         self.assertEqual(verdict.evidence["rootLayer"]["rootSuccessCount"], 1)
 
-    def test_root_risk_requires_root_trace_evidence(self):
+    def test_root_risk_without_root_trace_falls_back_to_normal(self):
         host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
         snapshot = self._make_observation(host, records=[], rcode="TIMEOUT", error_kind="timeout")
         self.assertEqual(self._suspicious_types(snapshot, ["unreach"]), set())
         verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="unreach")
-        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE)
-        self.assertEqual(verdict.evidence["insufficientReason"], "missing_root_trace")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
+        self.assertEqual(verdict.evidence["fallbackReason"], "missing_root_trace")
 
     def test_root_risk_requires_multiple_root_servers_failed(self):
         host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
@@ -772,8 +773,8 @@ class RuleRegressionTests(TestCase):
         snapshot = self._make_observation(host, records=[], rcode="TIMEOUT", error_kind="timeout", flags=flags)
         self.assertEqual(self._suspicious_types(snapshot, ["unreach"]), set())
         verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="unreach")
-        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE)
-        self.assertEqual(verdict.evidence["insufficientReason"], "insufficient_root_servers")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
+        self.assertEqual(verdict.evidence["fallbackReason"], "insufficient_root_servers")
 
     def test_root_service_probe_detects_root_failure_even_if_primary_succeeds(self):
         host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
@@ -1124,15 +1125,15 @@ class RuleRegressionTests(TestCase):
         self.assertIn("recursive_answer_vs_baseline", verdict.evidence.get("fallbackMethods") or [])
         self.assertEqual(verdict.evidence.get("recursiveBaselineMismatchTypes"), {})
 
-    def test_missing_trace_and_recursive_answer_is_still_insufficient_evidence(self):
+    def test_missing_trace_and_missing_recursive_record_marks_answer_hijack(self):
         host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
         snapshot = self._make_observation(host, records=[])
         from dnsrisk.risk_rules import evaluate_snapshot
 
         evaluate_snapshot(snapshot, allowed_risks=["domain_answer_hijack"])
         verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="domain_answer_hijack")
-        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE)
-        self.assertEqual(verdict.evidence.get("insufficientReason"), "missing_recursive_answer")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_SUSPICIOUS)
+        self.assertIn("__missing__", verdict.evidence.get("recursiveBaselineMismatchTypes"))
 
     def test_missing_trace_recursive_answer_mismatch_with_baseline_is_hijack(self):
         host = self._make_host([("regression.example.com", "A", "1.2.3.4")])

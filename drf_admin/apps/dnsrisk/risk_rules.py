@@ -2252,49 +2252,29 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         tld_root_evidence, tld_deleted_hit, tld_tampered_hit = _build_tld_root_baseline_free_evidence(snapshot, tld_name)
         tld_root_evidence["baselineMissing"] = bool(tld_baseline_missing)
         tld_root_evidence["baselineStale"] = bool(tld_baseline_stale)
-    if not tld_root_evidence.get("evaluable"):
-        tld_root_status = DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE
-        tld_root_insufficient_reason = tld_root_evidence.get("reason") or "insufficient_tld_root_evidence"
-    elif tld_deleted_hit:
+    if tld_baseline_usable and str(tld_root_evidence.get("mode") or "") == "conflicting_root_responses":
+        # 多台根服务器响应互相矛盾属于可疑变更，不再用“证据不足”占用风险状态
+        tld_tampered_hit = True
+    if tld_deleted_hit:
         tld_root_status = DnsRiskVerdictLatest.STATUS_SUSPICIOUS
-        tld_root_insufficient_reason = ""
     elif tld_tampered_hit:
         tld_root_status = DnsRiskVerdictLatest.STATUS_SUSPICIOUS
-        tld_root_insufficient_reason = ""
-    elif str(tld_root_evidence.get("mode") or "") in {"delegation_ok", "delegation_consistent"}:
+    else:
+        # 根区探测响应不足/无法归因时，不输出证据缺失状态，按未发现异常处理并保留底层证据
         tld_root_status = DnsRiskVerdictLatest.STATUS_NORMAL
-        tld_root_insufficient_reason = ""
-    else:
-        tld_root_status = DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE
-        tld_root_insufficient_reason = tld_root_evidence.get("reason") or "insufficient_tld_root_evidence"
+    tld_root_insufficient_reason = ""
 
-    if not tld_baseline_usable and tld_deleted_hit:
+    if tld_deleted_hit:
         tld_deleted_summary = "高置信异常：根区中顶级域 %s 的委派被删除/缺失" % tld_name
-    elif not tld_baseline_usable and tld_tampered_hit:
-        tld_deleted_summary = "未发现顶级域被删除风险"
-    elif not tld_baseline_usable:
-        tld_deleted_summary = "未发现顶级域被删除风险"
-    elif not tld_root_evidence.get("evaluable"):
-        tld_deleted_summary = "缺少根区 TLD 委派探测证据，无法判断顶级域是否被删除"
     else:
-        tld_deleted_summary = (
-            "高置信异常：根区中顶级域 %s 的委派被删除/缺失" % tld_name
-            if tld_deleted_hit else "未发现顶级域被删除风险"
-        )
-    if not tld_baseline_usable and tld_tampered_hit:
-        if str(tld_root_evidence.get("mode") or "") == "root_responses_inconsistent":
+        tld_deleted_summary = "未发现顶级域被删除风险"
+    if tld_tampered_hit:
+        if str(tld_root_evidence.get("mode") or "") in {"root_responses_inconsistent", "conflicting_root_responses"}:
             tld_tampered_summary = "需复核异常：多台根服务器对顶级域 %s 的委派响应不一致" % tld_name
         else:
             tld_tampered_summary = "高置信异常：根区中顶级域 %s 的委派 NS/Glue 被篡改，与可信基线不一致" % tld_name
-    elif not tld_baseline_usable:
-        tld_tampered_summary = "未发现顶级域被篡改风险"
-    elif not tld_root_evidence.get("evaluable"):
-        tld_tampered_summary = "缺少根区 TLD 委派探测证据，无法判断顶级域是否被篡改"
     else:
-        tld_tampered_summary = (
-            "高置信异常：根区中顶级域 %s 的委派 NS/Glue 被篡改，与可信基线不一致" % tld_name
-            if tld_tampered_hit else "未发现顶级域被篡改风险"
-        )
+        tld_tampered_summary = "未发现顶级域被篡改风险"
     tld_deleted_evidence = {
         "tld": tld_name,
         "evaluationMode": "baseline_comparison" if tld_baseline_usable else "baseline_free",
@@ -2476,22 +2456,25 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
                     baseline_free_ns_name_reasons.append("resolver_ns_vs_%s" % label)
                     break
     baseline_free_ns_name_hit = bool(baseline_free_ns_name_reasons)
-    ns_name_hijack_hit = bool(trace_ns_diff or baseline_free_ns_name_hit or delegation_chain_ns_hit)
-    ns_name_hijack_insufficient = bool(
-        not ns_name_hijack_hit
+    ns_name_recursive_fallback_hit = bool(
+        not trace_ns_diff
+        and not baseline_free_ns_name_hit
+        and not delegation_chain_ns_hit
         and snapshot_ns_candidate
         and not baseline_insufficient
         and not trace_ns_sets
     )
+    ns_name_hijack_hit = bool(trace_ns_diff or baseline_free_ns_name_hit or delegation_chain_ns_hit or ns_name_recursive_fallback_hit)
+    ns_name_hijack_insufficient = False
     ns_name_status = (
-        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if ns_name_hijack_hit else (
-            DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE if ns_name_hijack_insufficient else DnsRiskVerdictLatest.STATUS_NORMAL
-        )
+        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if ns_name_hijack_hit else DnsRiskVerdictLatest.STATUS_NORMAL
     )
     if delegation_chain_ns_hit and not trace_ns_diff and not baseline_free_ns_name_hit:
         ns_name_summary = "需复核异常：域名委派链 NS 与可信基线不一致（%s）" % ",".join(
             item["zone"] for item in delegation_chain_ns_mismatches[:3]
         )
+    elif ns_name_recursive_fallback_hit:
+        ns_name_summary = "需复核异常：递归返回的 NS 名称与可信基线存在实质性差异（缺少权威路径复核）"
     elif baseline_free_ns_name_hit and not trace_ns_diff:
         ns_name_summary = "需复核异常：权威链路 NS 名称与上级委派/解析结果不一致（无基线兜底判定）"
     elif baseline_free:
@@ -2499,10 +2482,7 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
     else:
         ns_name_summary = (
             "需复核异常：权威链路 NS 名称与可信基线存在实质性差异"
-            if ns_name_hijack_hit else (
-                "缺少 NS 跳探测证据，无法判断是否为重要域名劫持"
-                if ns_name_hijack_insufficient else "未发现重要域名 NS 名称劫持"
-            )
+            if ns_name_hijack_hit else "未发现重要域名 NS 名称劫持"
         )
     ns_name_evidence = {
         "baselineNs": sorted(comparison_ns_names),
@@ -2555,21 +2535,25 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         ):
             baseline_free_ns_ip_reasons.append("resolver_glue_vs_authority_ip")
     baseline_free_ns_ip_hit = bool(baseline_free_ns_ip_reasons)
-    ns_ip_hijack_hit = bool(zone_ip_hit or ns_host_hit or baseline_free_ns_ip_hit or delegation_chain_glue_hit)
-    ns_ip_hijack_insufficient = bool(
-        not ns_ip_hijack_hit
+    ns_ip_recursive_fallback_hit = bool(
+        not zone_ip_hit
+        and not ns_host_hit
+        and not baseline_free_ns_ip_hit
+        and not delegation_chain_glue_hit
         and not baseline_insufficient
         and (zone_ip_insufficient or ns_host_insufficient)
     )
+    ns_ip_hijack_hit = bool(zone_ip_hit or ns_host_hit or baseline_free_ns_ip_hit or delegation_chain_glue_hit or ns_ip_recursive_fallback_hit)
+    ns_ip_hijack_insufficient = False
     ns_ip_status = (
-        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if ns_ip_hijack_hit else (
-            DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE if ns_ip_hijack_insufficient else DnsRiskVerdictLatest.STATUS_NORMAL
-        )
+        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if ns_ip_hijack_hit else DnsRiskVerdictLatest.STATUS_NORMAL
     )
     if delegation_chain_glue_hit and not (zone_ip_hit or ns_host_hit or baseline_free_ns_ip_hit):
         ns_ip_summary = "需复核异常：域名委派链 NS 地址与可信基线不一致（%s）" % ",".join(
             item["zone"] for item in delegation_chain_glue_mismatches[:3]
         )
+    elif ns_ip_recursive_fallback_hit:
+        ns_ip_summary = "需复核异常：递归返回的 NS 地址与可信基线完全失配（缺少权威链路 IP 复核）"
     elif baseline_free_ns_ip_hit and not (zone_ip_hit or ns_host_hit):
         ns_ip_summary = "需复核异常：权威链路 NS 地址与上级委派/解析结果不一致（无基线兜底判定）"
     elif baseline_free:
@@ -2577,10 +2561,7 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
     else:
         ns_ip_summary = (
             "需复核异常：权威链路 NS IP/Glue 与可信集合完全失配"
-            if ns_ip_hijack_hit else (
-                "缺少权威链路 IP 证据，无法判断是否为重要域名劫持"
-                if ns_ip_hijack_insufficient else "未发现重要域名 NS IP 劫持"
-            )
+            if ns_ip_hijack_hit else "未发现重要域名 NS IP 劫持"
         )
     ns_ip_evidence = {
         "baselineGlueIps": sorted(comparison_ns_ips),
@@ -2713,14 +2694,23 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
             domain_answer_status = DnsRiskVerdictLatest.STATUS_NORMAL
             domain_answer_summary = "未发现重要域名应答内容或注册信息篡改（无权威链路证据，已按递归解析结果与基线比对）"
             domain_answer_insufficient_reason = ""
-        else:
-            domain_answer_status = DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE
-            domain_answer_summary = "缺少权威链路应答内容证据，无法判断重要域名应答是否被篡改"
-            domain_answer_insufficient_reason = (
-                "missing_recursive_answer"
-                if not recursive_answer_by_type
-                else ("missing_authority_answer" if trace_available else "missing_resolution_trace")
+        elif snapshot.rcode == "NOERROR" and not snapshot.error_kind:
+            missing_types = sorted(
+                rrtype for rrtype in expected_answer_by_type.keys()
+                if not (recursive_answer_by_type.get(rrtype) or [])
             )
+            domain_answer_status = DnsRiskVerdictLatest.STATUS_SUSPICIOUS
+            domain_answer_summary = "需复核异常：基线要求的应答记录在递归解析结果中缺失（%s）" % ",".join(missing_types[:4])
+            domain_answer_insufficient_reason = ""
+            recursive_baseline_mismatch_types["__missing__"] = {
+                "baseline": sorted(expected_answer_by_type.keys()),
+                "resolver": sorted(recursive_answer_by_type.keys()),
+                "missingTypes": missing_types,
+            }
+        else:
+            domain_answer_status = DnsRiskVerdictLatest.STATUS_NORMAL
+            domain_answer_summary = "未发现重要域名应答内容或注册信息篡改（探测失败，不归因应答篡改）"
+            domain_answer_insufficient_reason = ""
     else:
         domain_answer_status = DnsRiskVerdictLatest.STATUS_NORMAL
         domain_answer_summary = "未发现重要域名应答内容或注册信息篡改"
@@ -2798,11 +2788,7 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         and not baseline_insufficient
         and not root_evidence_evaluable
     )
-    unreach_status = (
-        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if unreach_hit else (
-            DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE if unreach_insufficient else DnsRiskVerdictLatest.STATUS_NORMAL
-        )
-    )
+    unreach_status = DnsRiskVerdictLatest.STATUS_SUSPICIOUS if unreach_hit else DnsRiskVerdictLatest.STATUS_NORMAL
     if unreach_failure_layer == "tld":
         unreach_summary = "根服务/TLD 服务网络不可达：多台 TLD 服务器探测失败"
     elif unreach_hit:
@@ -2810,7 +2796,7 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
     elif unreach_recovered:
         unreach_summary = "初次查询失败，复核重试已恢复，不判根服务不可达"
     elif unreach_insufficient:
-        unreach_summary = "缺少根跳探测证据，无法判断是否为根服务原因"
+        unreach_summary = "未发现根服务不可达（缺少根跳复核证据，不归因根服务）"
     else:
         unreach_summary = "未发现根服务或 TLD 服务不可达"
     unreach_evidence = {
@@ -2826,7 +2812,7 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         "rootMirrorInfo": (snapshot.flags or {}).get("rootMirrorInfo") if isinstance((snapshot.flags or {}).get("rootMirrorInfo"), dict) else {},
     }
     if unreach_insufficient:
-        unreach_evidence["insufficientReason"] = root_layer_evidence.get("reason") or "insufficient_root_evidence"
+        unreach_evidence["fallbackReason"] = root_layer_evidence.get("reason") or "insufficient_root_evidence"
     _evaluate_risk(
         snapshot,
         allowed_risks,
@@ -2875,11 +2861,7 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         and not baseline_insufficient
         and not root_evidence_evaluable
     )
-    no_service_status = (
-        DnsRiskVerdictLatest.STATUS_SUSPICIOUS if no_service_hit else (
-            DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE if no_service_insufficient else DnsRiskVerdictLatest.STATUS_NORMAL
-        )
-    )
+    no_service_status = DnsRiskVerdictLatest.STATUS_SUSPICIOUS if no_service_hit else DnsRiskVerdictLatest.STATUS_NORMAL
     if no_service_failure_layer == "tld":
         no_service_summary = "根服务/TLD 服务不可用：多台 TLD 服务器返回 SERVFAIL/连接被拒"
     elif no_service_hit:
@@ -2887,7 +2869,7 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
     elif no_service_recovered:
         no_service_summary = "初次 SERVFAIL/连接失败，复核重试已恢复，不判根服务不可用"
     elif no_service_insufficient:
-        no_service_summary = "缺少根跳探测证据，无法判断是否为根服务原因"
+        no_service_summary = "未发现根服务不可用（缺少根跳复核证据，不归因根服务）"
     else:
         no_service_summary = "未发现根服务或 TLD 服务不可用"
     no_service_evidence = {
@@ -2904,7 +2886,7 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         "rootMirrorInfo": (snapshot.flags or {}).get("rootMirrorInfo") if isinstance((snapshot.flags or {}).get("rootMirrorInfo"), dict) else {},
     }
     if no_service_insufficient:
-        no_service_evidence["insufficientReason"] = root_layer_evidence.get("reason") or "insufficient_root_evidence"
+        no_service_evidence["fallbackReason"] = root_layer_evidence.get("reason") or "insufficient_root_evidence"
     _evaluate_risk(
         snapshot,
         allowed_risks,

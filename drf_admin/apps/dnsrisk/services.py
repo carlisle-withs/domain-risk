@@ -1882,14 +1882,8 @@ def _build_scan_result_defaults(job, host, snapshot, result_payload, suspicious_
             item.risk_type,
         )
     )
-    insufficient_baseline_verdicts = [
-        item for item in insufficient_verdicts
-        if item.status == DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE
-    ]
-    insufficient_evidence_verdicts = [
-        item for item in insufficient_verdicts
-        if item.status == DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE
-    ]
+    insufficient_baseline_verdicts = []
+    insufficient_evidence_verdicts = []
     method_codes = sorted({get_method_code_by_risk(item) for item in suspicious_risk_types if get_method_code_by_risk(item)})
     confidence_tier = get_highest_confidence_tier(suspicious_risk_types)
     confidence_label = (
@@ -1903,13 +1897,8 @@ def _build_scan_result_defaults(job, host, snapshot, result_payload, suspicious_
     elif snapshot and snapshot.error_kind == "environment_fake_ip":
         status = DnsBatchScanResult.STATUS_ERROR
         summary_message = snapshot.summary_message or "检测到 fake-IP 解析结果，已跳过风险判定"
-    elif insufficient_baseline_verdicts:
-        status = DnsBatchScanResult.STATUS_INSUFFICIENT_BASELINE
-        summary_message = "基线缺失、过期或样本不足，%s 类基线判定无法完成" % len(insufficient_baseline_verdicts)
-    elif insufficient_evidence_verdicts:
-        status = DnsBatchScanResult.STATUS_INSUFFICIENT_EVIDENCE
-        summary_message = "方法证据未采集或采集失败，%s 类判定无法完成" % len(insufficient_evidence_verdicts)
     elif snapshot:
+        # 统一口径：核心风险不再输出基线不足/证据不足；无异常证据时按 normal 聚合
         status = DnsBatchScanResult.STATUS_NORMAL
         summary_message = snapshot.summary_message or "扫描完成，未发现 DNS 异常"
     else:
@@ -4165,21 +4154,16 @@ def probe_tld_root_verdict(
         tld_root_evidence["baselineMissing"] = bool(baseline_missing)
         tld_root_evidence["baselineStale"] = bool(baseline_stale)
 
-    if not tld_root_evidence.get("evaluable"):
-        overall_status = DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE
-        overall_reason = tld_root_evidence.get("reason") or "insufficient_tld_root_evidence"
-    elif deleted_hit:
+    if deleted_hit:
         overall_status = DnsRiskVerdictLatest.STATUS_SUSPICIOUS
         overall_reason = ""
     elif tampered_hit:
         overall_status = DnsRiskVerdictLatest.STATUS_SUSPICIOUS
         overall_reason = ""
-    elif str(tld_root_evidence.get("mode") or "") in {"delegation_ok", "delegation_consistent"}:
+    else:
+        # 根区探测响应不足时不再返回证据不足状态，按未发现异常处理并保留探测证据
         overall_status = DnsRiskVerdictLatest.STATUS_NORMAL
         overall_reason = ""
-    else:
-        overall_status = DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE
-        overall_reason = tld_root_evidence.get("reason") or "insufficient_tld_root_evidence"
 
     tld_evidence = {
         "tld": tld_name,
@@ -4221,9 +4205,6 @@ def probe_tld_root_verdict(
         elif overall_status == DnsRiskVerdictLatest.STATUS_SUSPICIOUS:
             item_status = DnsRiskVerdictLatest.STATUS_NORMAL
             summary = normal_summary
-        elif overall_status == DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE:
-            item_status = overall_status
-            summary = insufficient_summary
         else:
             item_status = DnsRiskVerdictLatest.STATUS_NORMAL
             summary = normal_summary + ("（无基线兜底判定）" if not baseline_usable else "")
