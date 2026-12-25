@@ -993,6 +993,9 @@ def collect_tld_root_probe(tld, timeout=3, root_servers=None, transport="udp", m
         )
         rcode = str(step.get("rcode") or "").upper()
         error_kind = str(step.get("error_kind") or "").strip().lower()
+        if rcode in {"NOERROR", "NXDOMAIN"}:
+            # NXDOMAIN 是根服务器对不存在/已删除 TLD 的正常权威应答，不应当作传输错误
+            error_kind = ""
         success = bool(rcode == "NOERROR" and ns_values)
         outcomes.append(
             {

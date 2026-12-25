@@ -290,6 +290,38 @@ class RuleRegressionTests(TestCase):
         self.assertEqual(verdict.evidence["rootTldLayer"]["mode"], "tld_deleted")
         self.assertTrue(verdict.evidence["rootTldLayer"]["baselineFree"])
 
+    def test_tld_root_baseline_free_nxdomain_with_dns_error_kind_alerts_deleted(self):
+        host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
+        snapshot = self._make_observation(
+            host,
+            records=[],
+            flags={
+                "tldRootProbe": self._tld_root_probe([
+                    {"server": "198.41.0.4", "success": False, "rcode": "NXDOMAIN", "errorKind": "dns_error", "ns": [], "glueIps": []},
+                    {"server": "199.9.14.201", "success": False, "rcode": "NXDOMAIN", "errorKind": "dns_error", "ns": [], "glueIps": []},
+                ])
+            },
+        )
+        self.assertEqual(self._suspicious_types(snapshot, ["tld_deleted"]), {"tld_deleted"})
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="tld_deleted")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_SUSPICIOUS)
+        self.assertEqual(verdict.evidence["rootTldLayer"]["mode"], "tld_deleted")
+
+    def test_tld_root_with_baseline_nxdomain_with_dns_error_kind_alerts_deleted(self):
+        host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
+        self._make_tld_baseline(tld="com")
+        snapshot = self._make_observation(
+            host,
+            records=[],
+            flags={
+                "tldRootProbe": self._tld_root_probe([
+                    {"server": "198.41.0.4", "success": False, "rcode": "NXDOMAIN", "errorKind": "dns_error", "ns": [], "glueIps": []},
+                    {"server": "199.9.14.201", "success": False, "rcode": "NXDOMAIN", "errorKind": "dns_error", "ns": [], "glueIps": []},
+                ])
+            },
+        )
+        self.assertEqual(self._suspicious_types(snapshot, ["tld_deleted"]), {"tld_deleted"})
+
     def test_tld_root_conflicting_responses_are_insufficient_evidence(self):
         host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
         self._make_tld_baseline(tld="com")

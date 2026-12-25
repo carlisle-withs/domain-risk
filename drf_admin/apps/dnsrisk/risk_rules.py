@@ -1909,7 +1909,7 @@ def _build_tld_root_layer_evidence(snapshot, zone_domain, tld_baseline=None, bas
         glue_set = {str(item or "").strip() for item in (outcome.get("glueIps") or outcome.get("glue_ips") or []) if str(item or "").strip()}
         kind = "failed"
         detail = outcome
-        if not error_kind and rcode in {"NOERROR", "NXDOMAIN"}:
+        if rcode in {"NOERROR", "NXDOMAIN"} and (not error_kind or rcode == "NXDOMAIN"):
             responded_count += 1
             responded_servers.add(server)
             if rcode == "NXDOMAIN":
@@ -2023,7 +2023,7 @@ def _build_tld_root_baseline_free_evidence(snapshot, tld_name):
         detail = dict(outcome)
         detail["observedNs"] = sorted(ns_set)
         detail["observedGlueIps"] = sorted(glue_set)
-        if not error_kind and rcode in {"NOERROR", "NXDOMAIN"}:
+        if rcode in {"NOERROR", "NXDOMAIN"} and (not error_kind or rcode == "NXDOMAIN"):
             responded_servers.add(server)
             if rcode == "NXDOMAIN" or not ns_set:
                 deleted_count += 1
