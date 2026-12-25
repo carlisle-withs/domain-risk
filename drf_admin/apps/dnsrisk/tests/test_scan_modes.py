@@ -550,7 +550,7 @@ class EgressVersionAndDelegationTests(TestCase):
         with override_settings(DNSRISK_EGRESS_VERSION="wg-v2"):
             evaluate_snapshot(snapshot, allowed_risks=["resolution_path_anomaly"])
         verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="resolution_path_anomaly")
-        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE)
+        self.assertNotEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE)
         self.assertTrue(verdict.evidence.get("baselineEgressStale"))
         self.assertEqual(verdict.evidence["traceMismatchReasons"], [])
 

@@ -24,7 +24,7 @@
 - 判定时对比“基线”和“本次探测结果”，并结合解析路径 trace 归因到具体层级；
 - 超时/SERVFAIL/连接被拒/REFUSED 首次出现时不立即告警，探针会用解析器池中另一台解析器及本解析器各重试一次；任意一次成功则不告警，全部失败才确认异常；
 - 多视角/变化容忍：根服务优先使用独立 Root 探测；TLD 删除/空应答/拒绝用多解析器复核；NS/Glue 变化允许近 30 天正常扫描中出现过的历史变化值；
-- 输出状态：`normal`、`suspicious`、`insufficient_baseline`、`insufficient_evidence`、`error`；高置信风险为 `unreach`、`no_service`、`tld_deleted`、`tld_tampered`，其余 3 类为 `review_required`。
+- 输出状态：`normal`、`suspicious`、`insufficient_evidence`、`error`；无可用基线时不再输出 `insufficient_baseline`，改用无基线兜底判定（`insufficient_baseline` 仅作为历史兼容状态保留）；高置信风险为 `unreach`、`no_service`、`tld_deleted`、`tld_tampered`，其余 3 类为 `review_required`。
 
 ### 1. 根服务孤立/致盲风险（孤立/致盲）
 
@@ -39,7 +39,7 @@
   2. **优先**使用独立 Root 服务探测：至少 2 台不同根服务器全部返回 SERVFAIL/连接被拒绝（根服务器 REFUSED 按服务异常处理）；
   3. 回退到 trace 的 Root 跳时：目标主查询错误为 SERVFAIL/连接被拒绝，若记录了 stepOutcomes，失败类型要与基线要求的记录类型有交集，且失败确认重试全部失败。
 
-不归因根服务的情况：根服务探测或 Root 跳有任一成功；缺少根跳证据或失败根服务器不足 2 台（此时若主查询失败，返回 `insufficient_evidence`）；基线缺失/过期返回 `insufficient_baseline`。
+不归因根服务的情况：根服务探测或 Root 跳有任一成功；缺少根跳证据或失败根服务器不足 2 台（此时若主查询失败，返回 `insufficient_evidence`）；基线缺失/过期时不再返回基线不足，直接使用独立根服务探测/Root 跳多根服务器证据做无基线兜底判定。
 
 ### 2. 顶级域被删除风险（消失）
 
@@ -55,7 +55,7 @@
   2. 至少 2 台根服务器返回的 TLD NS 集合与基线不一致，或 Glue IP 与基线完全不相交；
   3. 多根服务器一致判为篡改时输出 `tld_tampered`。
 
-不归因顶级域的情况：根服务器返回正常委派 `delegation_ok`；根服务器结果冲突或证据不足；根区 TLD 基线缺失/过期返回 `insufficient_baseline`。根服务器本身超时/SERVFAIL 属于第一类 `unreach` / `no_service`。
+不归因顶级域的情况：根服务器返回正常委派 `delegation_ok`；根服务器结果冲突或证据不足；根区 TLD 基线缺失/过期时不再返回基线不足，改用多台根服务器响应一致性做无基线兜底判定（根服务器一致返回 NXDOMAIN/无委派 → 删除；根服务器之间委派不一致 → 篡改；一致返回正常委派 → 正常）。根服务器本身超时/SERVFAIL 属于第一类 `unreach` / `no_service`。
 
 ### 3. 重要域名劫持风险（劫持）
 
@@ -70,7 +70,17 @@
   1. 主域 NS Glue 场景：基线 NS Glue IP（递归基线 Glue ∪ 已批准委派基线 Glue ∪ 近 30 天正常历史 Glue）与 trace 观测权威 Glue IP（优先 TLD 委派 Glue，其次 trace 终端权威 IP）都非空且完全不相交；
   2. NS 主机场景：当前主机是 NS 主机，基线主记录 IP 与 trace 权威应答 IP 完全不相交。
 
-不归因劫持的情况：递归返回出现 NS/IP 差异，但 trace 权威链路与基线一致；命中历史正常变化值；缺少 trace 权威 NS/IP 证据时返回 `insufficient_evidence`（NS 主机场景在递归候选差异但无权威应答 IP 时同样返回 `insufficient_evidence`）；基线缺失/过期返回 `insufficient_baseline`。
+不归因劫持的情况：递归返回出现 NS/IP 差异，但 trace 权威链路与基线一致；命中历史正常变化值；缺少 trace 权威 NS/IP 证据时返回 `insufficient_evidence`（NS 主机场景在递归候选差异但无权威应答 IP 时同样返回 `insufficient_evidence`）；基线缺失/过期时不再返回基线不足，改用上级委派 NS 与权威 NS 自洽性、委派 Glue 与权威地址一致性、递归应答与权威应答一致性、注册状态与 TTL 路径劫持等无基线信号做兜底判定。
+
+### 无基线兜底判定
+
+当可信库里没有可用宿主基线（缺失或出口版本过期）时，判定不再输出 `insufficient_baseline`，而是启用无基线兜底：
+
+- 根服务层：直接使用独立多根服务器探测/Root 跳证据判断 `unreach` / `no_service`；
+- TLD 层：复用生产 TLD 基线；仍不可用时，用多台根服务器对 `<tld> NS` 的响应一致性判断删除/篡改；
+- NS 名称/地址：用“上级委派 NS vs 权威自报 NS”“TLD Glue vs 权威实际 IP”“递归 Glue vs 权威 IP”的自洽性判断；
+- 应答内容/注册信息：用“递归解析结果 vs 权威链路应答”的一致性、注册状态（hold/pendingDelete/redemption）和 TTL 路径劫持检测判断；
+- 证据中会带 `evaluationMode: baseline_free` 和 `fallbackMethods/fallbackReasons`，便于区分兜底判定与基线比对。
 
 ### 关键证据字段
 

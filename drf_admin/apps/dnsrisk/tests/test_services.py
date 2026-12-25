@@ -1538,7 +1538,7 @@ class DnsRiskServicesTestCase(TestCase):
         self.assertEqual(result.evidence["suspiciousRiskTypes"], [])
         self.assertEqual(len(result.evidence["normalRiskTypes"]), 7)
 
-    def test_run_scan_job_sync_includes_insufficient_verdicts_in_evidence(self):
+    def test_run_scan_job_sync_uses_baseline_free_verdicts_without_baseline(self):
         missing_domain = DnsTrustDomain.objects.create(domain="missing.example", environment="prod")
         missing_host = DnsTrustHost.objects.create(domain=missing_domain, fqdn="www.missing.example")
         job = create_scan_job(environment="prod", host_ids=[missing_host.id], auto_start=False)
@@ -1549,11 +1549,11 @@ class DnsRiskServicesTestCase(TestCase):
             run_scan_job_sync(job.id)
 
         result = DnsBatchScanResult.objects.get(job=job, host=missing_host)
-        self.assertEqual(result.status, DnsBatchScanResult.STATUS_INSUFFICIENT_BASELINE)
+        self.assertNotEqual(result.status, DnsBatchScanResult.STATUS_INSUFFICIENT_BASELINE)
         verdicts = result.evidence["verdicts"]
         self.assertEqual(len(verdicts), 7)
         statuses = {item["status"] for item in verdicts}
-        self.assertIn(DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE, statuses)
+        self.assertNotIn(DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE, statuses)
         self.assertIn(DnsRiskVerdictLatest.STATUS_NORMAL, statuses)
         self.assertTrue(any(item["summary"] for item in verdicts))
 

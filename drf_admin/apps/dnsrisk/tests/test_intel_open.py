@@ -532,14 +532,32 @@ class IntelScanExecutionTestCase(APITestCase):
                     "error_kind": "",
                     "query_plan": options["query_plan"],
                     "raw_output": "",
-                    "flags": {},
+                    "flags": {
+                        "rootServiceProbe": {
+                            "available": True, "evaluable": True, "source": "rootServiceProbe",
+                            "serverCount": 2, "successCount": 2, "failureCount": 0,
+                            "allFailed": False, "failureMode": "",
+                            "outcomes": [
+                                {"server": "198.41.0.4", "success": True, "rcode": "NOERROR", "errorKind": ""},
+                                {"server": "199.9.14.201", "success": True, "rcode": "NOERROR", "errorKind": ""},
+                            ],
+                        },
+                        "tldRootProbe": {
+                            "available": True, "evaluable": True, "source": "tldRootProbe",
+                            "serverCount": 2, "successCount": 2, "failureCount": 0,
+                            "outcomes": [
+                                {"server": "198.41.0.4", "success": True, "rcode": "NOERROR", "errorKind": "", "ns": ["a.nic.example", "b.nic.example"], "glueIps": []},
+                                {"server": "199.9.14.201", "success": True, "rcode": "NOERROR", "errorKind": "", "ns": ["a.nic.example", "b.nic.example"], "glueIps": []},
+                            ],
+                        },
+                    },
                     "records": [record],
                     "unique_ip_set": ["1.1.1.1"],
                 }
             },
         }
 
-    def test_unknown_domain_without_prod_baseline_returns_insufficient_baseline_and_cleans_temp_assets(self):
+    def test_unknown_domain_without_prod_baseline_uses_baseline_free_and_cleans_temp_assets(self):
         from dnsrisk.intel_scan import run_intel_scan_task_sync
 
         lab_domain = DnsTrustDomain.objects.create(
@@ -570,7 +588,7 @@ class IntelScanExecutionTestCase(APITestCase):
         task.refresh_from_db()
         row.refresh_from_db()
         self.assertEqual(task.status, IntelScanTask.STATUS_COMPLETED)
-        self.assertEqual(row.status, IntelScanTaskDomain.STATUS_INSUFFICIENT_BASELINE)
+        self.assertEqual(row.status, IntelScanTaskDomain.STATUS_NORMAL)
         self.assertFalse(DnsTrustDomain.objects.filter(environment="lab", domain="nobaseline.example").exists())
         self.assertFalse(DnsTrustHost.objects.filter(domain__environment="lab", fqdn="www.nobaseline.example").exists())
         self.assertFalse(
@@ -751,12 +769,26 @@ class IntelTldProbeTestCase(APITestCase):
         statuses = {item["riskType"]: item["status"] for item in payload["results"]}
         self.assertEqual(statuses, {"tld_deleted": "normal", "tld_tampered": "suspicious"})
 
-    def test_probe_tld_baseline_missing(self):
+    def test_probe_tld_baseline_missing_uses_baseline_free_consensus(self):
         DnsTrustTldBaseline.objects.all().delete()
-        payload = probe_tld_root_verdict("com")
-        self.assertEqual(payload["status"], "insufficient_baseline")
-        self.assertTrue(all(item["status"] == "insufficient_baseline" for item in payload["results"]))
-        self.assertEqual(payload["results"][0]["evidence"]["insufficientReason"], "baseline_missing")
+        outcomes = self._outcomes(["198.41.0.4", "199.9.14.201"])
+        with mock.patch("netprobe.services.executors.collect_tld_root_probe") as probe:
+            probe.return_value = {
+                "available": True,
+                "evaluable": True,
+                "serverCount": 2,
+                "successCount": 2,
+                "failureCount": 0,
+                "observedNs": ["a.gtld-servers.net", "b.gtld-servers.net"],
+                "observedGlueIps": ["192.5.6.30", "192.33.14.30"],
+                "outcomes": outcomes,
+            }
+            payload = probe_tld_root_verdict("com")
+        self.assertEqual(payload["status"], "normal")
+        self.assertEqual(payload["evaluationMode"], "baseline_free")
+        self.assertTrue(all(item["status"] == "normal" for item in payload["results"]))
+        self.assertEqual(payload["results"][0]["evidence"]["evaluationMode"], "baseline_free")
+        self.assertEqual(payload["results"][0]["evidence"]["rootTldLayer"]["mode"], "delegation_consistent")
 
     def test_probe_tld_api_only_returns_tld_results(self):
         outcomes = self._outcomes(["198.41.0.4", "199.9.14.201"])

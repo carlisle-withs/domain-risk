@@ -271,7 +271,7 @@ class RuleRegressionTests(TestCase):
             DnsRiskVerdictLatest.STATUS_NORMAL,
         )
 
-    def test_tld_root_baseline_missing_reports_insufficient_baseline(self):
+    def test_tld_root_baseline_missing_uses_multi_root_consensus(self):
         host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
         snapshot = self._make_observation(
             host,
@@ -283,10 +283,12 @@ class RuleRegressionTests(TestCase):
                 ])
             },
         )
-        self.assertEqual(self._suspicious_types(snapshot, ["tld_deleted", "tld_tampered"]), set())
+        self.assertEqual(self._suspicious_types(snapshot, ["tld_deleted", "tld_tampered"]), {"tld_deleted"})
         verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="tld_deleted")
-        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE)
-        self.assertEqual(verdict.evidence["insufficientReason"], "baseline_missing")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_SUSPICIOUS)
+        self.assertEqual(verdict.evidence["evaluationMode"], "baseline_free")
+        self.assertEqual(verdict.evidence["rootTldLayer"]["mode"], "tld_deleted")
+        self.assertTrue(verdict.evidence["rootTldLayer"]["baselineFree"])
 
     def test_tld_root_conflicting_responses_are_insufficient_evidence(self):
         host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
@@ -910,7 +912,7 @@ class RuleRegressionTests(TestCase):
         self.assertEqual(verdict.evidence["dnssecValidation"]["status"], "invalid")
         self.assertIn("dnssec", verdict.evidence["supportingSources"])
 
-    def test_missing_baseline_reports_insufficient_baseline_not_normal(self):
+    def test_missing_baseline_uses_baseline_free_judgement_not_insufficient_baseline(self):
         host = self._make_host([])
         snapshot = self._make_observation(
             host,
@@ -927,10 +929,10 @@ class RuleRegressionTests(TestCase):
         verdicts = list(DnsRiskVerdictLatest.objects.filter(host=host, risk_type__in=baseline_dependent_risks))
         self.assertTrue(verdicts)
         for verdict in verdicts:
-            self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE)
-            self.assertTrue(verdict.evidence.get("baselineInsufficient"))
+            self.assertNotEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE)
+            self.assertFalse(verdict.evidence.get("baselineInsufficient"))
 
-    def test_lab_missing_baseline_reports_insufficient_baseline_not_normal(self):
+    def test_lab_missing_baseline_uses_baseline_free_judgement_not_insufficient_baseline(self):
         host = self._make_host([], env="lab")
         snapshot = self._make_observation(
             host,
@@ -941,8 +943,92 @@ class RuleRegressionTests(TestCase):
         evaluate_snapshot(snapshot, allowed_risks=["unreach", "no_service", "ns_name_hijack", "ns_ip_hijack", "domain_answer_hijack"])
         for risk_type in ("unreach", "no_service", "ns_name_hijack", "ns_ip_hijack", "domain_answer_hijack"):
             verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type=risk_type)
-            self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE)
-            self.assertTrue(verdict.evidence.get("baselineInsufficient"))
+            self.assertNotEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE)
+            self.assertFalse(verdict.evidence.get("baselineInsufficient"))
+            self.assertEqual(verdict.evidence.get("evaluationMode"), "baseline_free")
+
+    def _baseline_free_trace(self, tld_ns=None, auth_ns=None, auth_ip="2.2.2.2", auth_answer_ip=None):
+        tld_ns = tld_ns or ["ns1.good.example"]
+        auth_ns = auth_ns or tld_ns
+        answer = ["regression.example.com. 300 IN A %s" % (auth_answer_ip or auth_ip)]
+        return {
+            "status": "complete",
+            "hops": [
+                {"index": 1, "role": "root", "server": "198.41.0.4", "rcode": "NOERROR", "errorKind": "", "ns": ["a.gtld-servers.net"], "glueIps": ["192.5.6.30"]},
+                {"index": 2, "role": "tld", "server": "192.5.6.30", "rcode": "NOERROR", "errorKind": "", "ns": list(tld_ns), "glueIps": ["1.1.1.53"]},
+                {"index": 3, "role": "auth", "server": auth_ip, "rcode": "NOERROR", "errorKind": "", "answerNs": list(auth_ns), "answer": answer, "flags": {"aa": True}},
+            ],
+            "terminalNs": list(auth_ns),
+            "terminalIps": [auth_ip],
+            "errors": [],
+            "rawSummary": "baseline free trace",
+        }
+
+    def test_baseline_free_root_unreach_and_no_service_detected_by_root_probe(self):
+        host = self._make_host([])
+        unreach_flags = {
+            "rootServiceProbe": {
+                "available": True, "evaluable": True, "source": "rootServiceProbe",
+                "serverCount": 2, "successCount": 0, "failureCount": 2,
+                "allFailed": True, "failureMode": "timeout",
+                "outcomes": [
+                    {"server": "198.41.0.4", "success": False, "errorKind": "timeout", "rcode": "TIMEOUT"},
+                    {"server": "199.9.14.201", "success": False, "errorKind": "timeout", "rcode": "TIMEOUT"},
+                ],
+            }
+        }
+        snapshot = self._make_observation(
+            host,
+            records=[self._record(1, host.fqdn, "A", host.fqdn, "A", "1.2.3.4")],
+            flags=unreach_flags,
+        )
+        self.assertEqual(self._suspicious_types(snapshot, ["unreach", "no_service"]), {"unreach"})
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="unreach")
+        self.assertEqual(verdict.evidence["evaluationMode"], "baseline_free")
+
+        host2 = self._make_host([], fqdn="noservice.example.com")
+        service_flags = {
+            "rootServiceProbe": {
+                "available": True, "evaluable": True, "source": "rootServiceProbe",
+                "serverCount": 2, "successCount": 0, "failureCount": 2,
+                "allFailed": True, "failureMode": "service_error",
+                "outcomes": [
+                    {"server": "198.41.0.4", "success": False, "errorKind": "servfail", "rcode": "SERVFAIL"},
+                    {"server": "199.9.14.201", "success": False, "errorKind": "servfail", "rcode": "SERVFAIL"},
+                ],
+            }
+        }
+        snapshot2 = self._make_observation(
+            host2,
+            records=[self._record(1, host2.fqdn, "A", host2.fqdn, "A", "1.2.3.4")],
+            rcode="SERVFAIL", error_kind="servfail", flags=service_flags,
+        )
+        self.assertEqual(self._suspicious_types(snapshot2, ["unreach", "no_service"]), {"no_service"})
+
+    def test_baseline_free_ns_and_answer_consistency_checks(self):
+        host = self._make_host([])
+        # 上级委派 NS 与权威自报 NS 不一致 -> 无基线 NS 名称劫持兜底判定
+        snapshot = self._make_observation(
+            host,
+            records=[self._record(1, host.fqdn, "A", host.fqdn, "A", "1.2.3.4")],
+            flags={"resolutionTrace": self._baseline_free_trace(tld_ns=["ns1.good.example"], auth_ns=["ns1.evil.example"], auth_ip="2.2.2.2")},
+        )
+        suspicious = self._suspicious_types(snapshot, ["ns_name_hijack", "ns_ip_hijack", "domain_answer_hijack"])
+        self.assertIn("ns_name_hijack", suspicious)
+
+    def test_baseline_free_answer_mismatch_between_resolver_and_authority_is_hijack(self):
+        host = self._make_host([])
+        trace = self._baseline_free_trace(auth_ip="2.2.2.2", auth_answer_ip="5.6.7.8")
+        snapshot = self._make_observation(
+            host,
+            records=[self._record(1, host.fqdn, "A", host.fqdn, "A", "1.2.3.4")],
+            flags={"resolutionTrace": trace},
+        )
+        suspicious = self._suspicious_types(snapshot, ["domain_answer_hijack"])
+        self.assertEqual(suspicious, {"domain_answer_hijack"})
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="domain_answer_hijack")
+        self.assertEqual(verdict.evidence["evaluationMode"], "baseline_free")
+        self.assertIn("A", verdict.evidence["baselineFreeAnswerMismatchTypes"])
 
     def test_missing_trace_marks_domain_answer_hijack_insufficient_evidence(self):
         host = self._make_host([("regression.example.com", "A", "1.2.3.4")])

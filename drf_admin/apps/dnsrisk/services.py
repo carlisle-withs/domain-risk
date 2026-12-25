@@ -4042,8 +4042,8 @@ def probe_tld_root_verdict(
 ):
     """只针对某个顶级域做根区委派探测并返回 tld_deleted / tld_tampered 结论。
 
-    该函数不依赖可信主机基线，只使用 DnsTrustTldBaseline（根区 TLD 委派基线）
-    与多台根服务器对 <tld> NS 的实际响应做比对。
+    有可用 TLD 基线时与基线比对；没有可用基线时不再返回基线不足，
+    改用多台根服务器响应一致性做无基线兜底判定。
     """
     tld_name = _normalize_tld_name(tld)
     if not tld_name:
@@ -4073,41 +4073,52 @@ def probe_tld_root_verdict(
         environment=normalized_environment,
         tld=tld_name,
     ).first()
+    baseline_from_prod_fallback = False
+    if baseline is None and normalized_environment != DnsTrustDomain.ENV_PROD:
+        baseline = DnsTrustTldBaseline.objects.filter(
+            environment=DnsTrustDomain.ENV_PROD,
+            tld=tld_name,
+        ).first()
+        baseline_from_prod_fallback = baseline is not None
     current_egress_version = get_dnsrisk_egress_version()
     baseline_missing = baseline is None
     baseline_stale = bool(
         baseline
-        and normalized_environment == DnsTrustDomain.ENV_PROD
         and current_egress_version
+        and (normalized_environment == DnsTrustDomain.ENV_PROD or baseline_from_prod_fallback)
         and str(baseline.egress_version or "") != current_egress_version
     )
+    baseline_usable = not (baseline_missing or baseline_stale)
 
-    probe = None
-    if not baseline_missing and not baseline_stale:
-        from netprobe.services.executors import collect_tld_root_probe
+    from netprobe.services.executors import collect_tld_root_probe
 
-        probe = collect_tld_root_probe(
-            tld_name,
-            timeout=timeout_value,
-            root_servers=root_servers,
-            transport=transport_value,
-            max_servers=max_servers_value,
-        )
+    probe = collect_tld_root_probe(
+        tld_name,
+        timeout=timeout_value,
+        root_servers=root_servers,
+        transport=transport_value,
+        max_servers=max_servers_value,
+    )
 
     class _ProbeSnapshot(object):
         flags = {"tldRootProbe": probe} if isinstance(probe, dict) else {}
 
-    tld_root_evidence, deleted_hit, tampered_hit = risk_rules._build_tld_root_layer_evidence(
-        _ProbeSnapshot(),
-        tld_name,
-        tld_baseline=baseline,
-        baseline_missing=baseline_missing,
-        baseline_stale=baseline_stale,
-    )
-    if baseline_missing or baseline_stale:
-        overall_status = DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE
-        overall_reason = "baseline_stale" if baseline_stale else "baseline_missing"
-    elif not tld_root_evidence.get("evaluable"):
+    if baseline_usable:
+        tld_root_evidence, deleted_hit, tampered_hit = risk_rules._build_tld_root_layer_evidence(
+            _ProbeSnapshot(),
+            tld_name,
+            tld_baseline=baseline,
+            baseline_missing=False,
+            baseline_stale=False,
+        )
+    else:
+        tld_root_evidence, deleted_hit, tampered_hit = risk_rules._build_tld_root_baseline_free_evidence(
+            _ProbeSnapshot(), tld_name
+        )
+        tld_root_evidence["baselineMissing"] = bool(baseline_missing)
+        tld_root_evidence["baselineStale"] = bool(baseline_stale)
+
+    if not tld_root_evidence.get("evaluable"):
         overall_status = DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE
         overall_reason = tld_root_evidence.get("reason") or "insufficient_tld_root_evidence"
     elif deleted_hit:
@@ -4116,7 +4127,7 @@ def probe_tld_root_verdict(
     elif tampered_hit:
         overall_status = DnsRiskVerdictLatest.STATUS_SUSPICIOUS
         overall_reason = ""
-    elif str(tld_root_evidence.get("mode") or "") == "delegation_ok":
+    elif str(tld_root_evidence.get("mode") or "") in {"delegation_ok", "delegation_consistent"}:
         overall_status = DnsRiskVerdictLatest.STATUS_NORMAL
         overall_reason = ""
     else:
@@ -4125,16 +4136,17 @@ def probe_tld_root_verdict(
 
     tld_evidence = {
         "tld": tld_name,
+        "evaluationMode": "baseline_comparison" if baseline_usable else "baseline_free",
         "rootTldLayer": tld_root_evidence,
         "baselineNs": tld_root_evidence.get("baselineNs") or [],
         "baselineGlueIps": tld_root_evidence.get("baselineGlueIps") or [],
         "observedNs": tld_root_evidence.get("observedNs") or [],
         "observedGlueIps": tld_root_evidence.get("observedGlueIps") or [],
     }
+    if baseline_from_prod_fallback:
+        tld_evidence["baselineSourceEnvironment"] = DnsTrustDomain.ENV_PROD
     if overall_reason:
         tld_evidence["insufficientReason"] = overall_reason
-    if overall_status == DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE:
-        tld_evidence["baselineInsufficient"] = True
 
     specs = [
         (
@@ -4142,36 +4154,32 @@ def probe_tld_root_verdict(
             deleted_hit,
             "未发现顶级域被删除风险",
             "高置信异常：根区中顶级域 %s 的委派被删除/缺失" % tld_name,
-            "根区 TLD 委派基线缺失或过期，无法判断顶级域是否被删除",
             "缺少根区 TLD 委派探测证据，无法判断顶级域是否被删除",
         ),
         (
             "tld_tampered",
             tampered_hit,
             "未发现顶级域被篡改风险",
-            "高置信异常：根区中顶级域 %s 的委派 NS/Glue 被篡改，与可信基线不一致" % tld_name,
-            "根区 TLD 委派基线缺失或过期，无法判断顶级域是否被篡改",
+            "高置信异常：根区中顶级域 %s 的委派 NS/Glue 被篡改，与可信基线不一致" % tld_name
+            if baseline_usable else "需复核异常：多台根服务器对顶级域 %s 的委派响应不一致" % tld_name,
             "缺少根区 TLD 委派探测证据，无法判断顶级域是否被篡改",
         ),
     ]
     checked_at = timezone.now().isoformat()
     results = []
-    for risk_type, hit, normal_summary, hit_summary, baseline_summary, insufficient_summary in specs:
+    for risk_type, hit, normal_summary, hit_summary, insufficient_summary in specs:
         if hit:
             item_status = DnsRiskVerdictLatest.STATUS_SUSPICIOUS
             summary = hit_summary
         elif overall_status == DnsRiskVerdictLatest.STATUS_SUSPICIOUS:
             item_status = DnsRiskVerdictLatest.STATUS_NORMAL
             summary = normal_summary
-        elif overall_status == DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE:
-            item_status = overall_status
-            summary = baseline_summary
         elif overall_status == DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE:
             item_status = overall_status
             summary = insufficient_summary
         else:
-            item_status = overall_status
-            summary = normal_summary
+            item_status = DnsRiskVerdictLatest.STATUS_NORMAL
+            summary = normal_summary + ("（无基线兜底判定）" if not baseline_usable else "")
         suspicious = item_status == DnsRiskVerdictLatest.STATUS_SUSPICIOUS
         method_code = get_method_code_by_risk(risk_type)
         results.append(
@@ -4191,12 +4199,9 @@ def probe_tld_root_verdict(
     if selected_risks:
         results = [item for item in results if item["riskType"] in selected_risks]
     SUSPICIOUS = DnsRiskVerdictLatest.STATUS_SUSPICIOUS
-    INSUFFICIENT_BASELINE = DnsRiskVerdictLatest.STATUS_INSUFFICIENT_BASELINE
     INSUFFICIENT_EVIDENCE = DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE
     if any(item["status"] == SUSPICIOUS for item in results):
         response_status = SUSPICIOUS
-    elif any(item["status"] == INSUFFICIENT_BASELINE for item in results):
-        response_status = INSUFFICIENT_BASELINE
     elif any(item["status"] == INSUFFICIENT_EVIDENCE for item in results):
         response_status = INSUFFICIENT_EVIDENCE
     else:
@@ -4206,12 +4211,15 @@ def probe_tld_root_verdict(
         "environment": normalized_environment,
         "checkedAt": checked_at,
         "status": response_status,
+        "evaluationMode": "baseline_comparison" if baseline_usable else "baseline_free",
         "riskTypes": [item["riskType"] for item in results if item["status"] == SUSPICIOUS],
         "results": results,
         "rootTldLayer": tld_root_evidence,
         "baseline": {
             "available": not baseline_missing,
             "stale": bool(baseline_stale),
+            "usable": bool(baseline_usable),
+            "fallbackFromProd": bool(baseline_from_prod_fallback),
             "egressVersion": current_egress_version,
             "baselineEgressVersion": str(getattr(baseline, "egress_version", "") or ""),
             "capturedAt": baseline.captured_at.isoformat() if baseline and baseline.captured_at else "",

@@ -110,7 +110,7 @@ python manage.py sync_tld_root_baselines --environment prod --scope all --timeou
 |---|---|---|
 | 正常 | 本次未命中该风险 | 无需处理 |
 | 异常 | 命中风险，需要关注或人工复核 | 结合业务变更确认 |
-| 基线不足 | 没有当前出口的有效基线，无法判断 | 补采/刷新基线后重测 |
+| 基线不足（历史兼容） | 旧版本输出状态；新版本没有可用基线时改用无基线兜底判定，不再输出该状态 | 无需处理，可按新版本重新检测 |
 | 证据不足 | 关键探测证据缺失、采集失败或结果冲突 | 重测或补探针证据 |
 | 错误 | 探测失败、环境异常（如 fake-IP）或任务错误 | 排查探测环境 |
 
@@ -157,7 +157,7 @@ python manage.py sync_tld_root_baselines --environment prod --scope all --timeou
 - **会先排除**：
   - 根服务器结果冲突（部分正常、部分删除 → 证据不足）；
   - 有效响应根服务器不足 2 台 → 证据不足；
-  - 根区 TLD 基线缺失或过期 → 基线不足；
+  - 根区 TLD 基线缺失或过期 → 改用多台根服务器响应一致性兜底：一致 NXDOMAIN/无委派判删除；响应冲突判篡改；一致正常委派判正常；
   - 根服务器本身超时/SERVFAIL → 第一类根服务风险，而不是 TLD 删除。
 
 ### 4.4 根区顶级域被篡改（tld_tampered）
@@ -169,7 +169,7 @@ python manage.py sync_tld_root_baselines --environment prod --scope all --timeou
 - **会先排除**：
   - 根服务器返回与基线一致的正常委派；
   - 结果冲突或不足 → 证据不足；
-  - 根区 TLD 基线缺失/过期 → 基线不足。
+  - 根区 TLD 基线缺失/过期 → 用多根服务器委派一致性兜底判定，不再返回基线不足。
 
 ### 4.5 重要域服务器篡改 NS 记录名
 
@@ -217,12 +217,16 @@ python manage.py sync_tld_root_baselines --environment prod --scope all --timeou
 - 结果一致 → 继续判断；
 - 结果冲突（比如一个说不存在，另一个说正常）→ 返回证据不足，不硬判。
 
-### 5.3 基线不足不当作正常
+### 5.3 无基线兜底判定
 
 生产环境中：
 
-- 没有基线，或基线采集出口已经过期 → 输出“基线不足”；
-- 依赖基线的场景包括：根不可达、根服务不可用、根区 TLD 被删除、根区 TLD 被篡改、NS 名称篡改、NS 地址篡改、权威应答/注册信息篡改；
+- 没有宿主基线，或宿主基线采集出口已经过期 → 不再输出“基线不足”，改用无基线兜底方法；
+- 根服务层：独立多根服务器探测/Root 跳证据；
+- TLD 层：优先复用生产 TLD 基线；仍不可用时用多台根服务器响应一致性判断；
+- NS 名称/地址：上级委派 NS 与权威自报 NS、TLD Glue 与权威实际 IP、递归 Glue 与权威 IP 的自洽性；
+- 权威应答/注册信息：递归结果与权威应答一致性、注册状态 hold/pendingDelete/redemption、TTL 路径劫持证据；
+- 证据字段 `evaluationMode=baseline_free`、`fallbackMethods`、`fallbackReasons` 标识无基线兜底判定；
 
 ### 5.4 fake-IP 环境跳过
 
@@ -268,14 +272,16 @@ python manage.py sync_tld_root_baselines --environment prod --scope all --timeou
 
 - `normal`：未命中
 - `suspicious`：命中
-- `insufficient_baseline`：基线不足
+- `insufficient_baseline`：历史兼容状态；新版本无可用基线时不再输出，改用无基线兜底判定
 - `insufficient_evidence`：证据不足
 - `error`：探测/环境/任务错误
 
 批量结果状态优先级：
 
 ```
-suspicious > fake-IP error > insufficient_baseline > insufficient_evidence > normal > error（无快照）
+suspicious > fake-IP error > insufficient_evidence > normal > error（无快照）
+
+> `insufficient_baseline` 仅用于兼容历史数据。
 ```
 
 ### A.3 关键证据字段
