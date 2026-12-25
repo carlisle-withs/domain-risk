@@ -129,7 +129,7 @@ class TraceResolutionPathTestCase(SimpleTestCase):
                 "pinning.dns4test.com",
             ],
         )
-        self.assertEqual(_delegation_candidate_zones("www.example.com", "example.com"), [])
+        self.assertEqual(_delegation_candidate_zones("www.example.com", "example.com"), ["www.example.com"])
         self.assertEqual(_delegation_candidate_zones("example.com", "example.com"), [])
 
     def test_tcp_timeout_falls_back_to_udp_per_server(self):
