@@ -322,6 +322,24 @@ class RuleRegressionTests(TestCase):
         )
         self.assertEqual(self._suspicious_types(snapshot, ["tld_deleted"]), {"tld_deleted"})
 
+    def test_tld_root_unknown_tld_not_reported_as_deleted(self):
+        host = self._make_host([("www.rutld", "A", "1.2.3.4")], fqdn="www.rutld")
+        snapshot = self._make_observation(
+            host,
+            records=[],
+            flags={
+                "tldRootProbe": self._tld_root_probe([
+                    {"server": "198.41.0.4", "success": False, "rcode": "NXDOMAIN", "errorKind": "dns_error", "ns": [], "glueIps": []},
+                    {"server": "199.9.14.201", "success": False, "rcode": "NXDOMAIN", "errorKind": "dns_error", "ns": [], "glueIps": []},
+                ])
+            },
+        )
+        self.assertEqual(self._suspicious_types(snapshot, ["tld_deleted", "tld_tampered"]), set())
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="tld_deleted")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
+        self.assertEqual(verdict.evidence["rootTldLayer"]["mode"], "unknown_tld")
+        self.assertIn("不属于顶级域消失风险", verdict.summary_message)
+
     def test_tld_root_conflicting_responses_are_insufficient_evidence(self):
         host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
         self._make_tld_baseline(tld="com")

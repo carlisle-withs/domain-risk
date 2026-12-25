@@ -4125,6 +4125,7 @@ def probe_tld_root_verdict(
         and str(baseline.egress_version or "") != current_egress_version
     )
     baseline_usable = not (baseline_missing or baseline_stale)
+    tld_known = bool(baseline is not None or risk_rules.is_known_tld_name(tld_name))
 
     from netprobe.services.executors import collect_tld_root_probe
 
@@ -4149,7 +4150,7 @@ def probe_tld_root_verdict(
         )
     else:
         tld_root_evidence, deleted_hit, tampered_hit = risk_rules._build_tld_root_baseline_free_evidence(
-            _ProbeSnapshot(), tld_name
+            _ProbeSnapshot(), tld_name, known_tld=tld_known
         )
         tld_root_evidence["baselineMissing"] = bool(baseline_missing)
         tld_root_evidence["baselineStale"] = bool(baseline_stale)
@@ -4165,8 +4166,14 @@ def probe_tld_root_verdict(
         overall_status = DnsRiskVerdictLatest.STATUS_NORMAL
         overall_reason = ""
 
+    unknown_tld_not_deleted = bool(
+        baseline_missing
+        and not tld_known
+        and str(tld_root_evidence.get("mode") or "") == "unknown_tld"
+    )
     tld_evidence = {
         "tld": tld_name,
+        "tldKnown": bool(tld_known or not baseline_missing),
         "evaluationMode": "baseline_comparison" if baseline_usable else "baseline_free",
         "rootTldLayer": tld_root_evidence,
         "baselineNs": tld_root_evidence.get("baselineNs") or [],
@@ -4183,7 +4190,8 @@ def probe_tld_root_verdict(
         (
             "tld_deleted",
             deleted_hit,
-            "未发现顶级域被删除风险",
+            "该标识不在根区已委派/历史基线 TLD 列表中，不属于顶级域消失风险"
+            if unknown_tld_not_deleted else "未发现顶级域被删除风险",
             "高置信异常：根区中顶级域 %s 的委派被删除/缺失" % tld_name,
             "缺少根区 TLD 委派探测证据，无法判断顶级域是否被删除",
         ),
@@ -4207,7 +4215,10 @@ def probe_tld_root_verdict(
             summary = normal_summary
         else:
             item_status = DnsRiskVerdictLatest.STATUS_NORMAL
-            summary = normal_summary + ("（无基线兜底判定）" if not baseline_usable else "")
+            if unknown_tld_not_deleted and risk_type == "tld_deleted":
+                summary = normal_summary
+            else:
+                summary = normal_summary + ("（无基线兜底判定）" if not baseline_usable else "")
         suspicious = item_status == DnsRiskVerdictLatest.STATUS_SUSPICIOUS
         method_code = get_method_code_by_risk(risk_type)
         results.append(

@@ -790,6 +790,28 @@ class IntelTldProbeTestCase(APITestCase):
         self.assertEqual(payload["results"][0]["evidence"]["evaluationMode"], "baseline_free")
         self.assertEqual(payload["results"][0]["evidence"]["rootTldLayer"]["mode"], "delegation_consistent")
 
+    def test_probe_tld_unknown_name_not_reported_as_deleted(self):
+        outcomes = self._outcomes(["198.41.0.4", "199.9.14.201"], rcode="NXDOMAIN", ns=[])
+        with mock.patch("netprobe.services.executors.collect_tld_root_probe") as probe:
+            probe.return_value = {
+                "available": True,
+                "evaluable": True,
+                "serverCount": 2,
+                "successCount": 0,
+                "failureCount": 2,
+                "observedNs": [],
+                "observedGlueIps": [],
+                "outcomes": outcomes,
+            }
+            payload = probe_tld_root_verdict("rutld")
+        self.assertEqual(payload["status"], "normal")
+        self.assertEqual(payload["riskTypes"], [])
+        layer = payload["rootTldLayer"]
+        self.assertEqual(layer["mode"], "unknown_tld")
+        self.assertEqual(layer["reason"], "unknown_tld_not_in_root_zone")
+        self.assertEqual(layer["deletedServerCount"], 0)
+        self.assertIn("不属于顶级域消失风险", payload["results"][0]["summaryMessage"])
+
     def test_probe_tld_api_only_returns_tld_results(self):
         outcomes = self._outcomes(["198.41.0.4", "199.9.14.201"])
         self.client.credentials(HTTP_X_INTEL_KEY="test-intel-key")

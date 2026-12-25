@@ -12,8 +12,10 @@ dnsrisk.services 仍然按原名再导出这里的全部符号，
 因此 `from dnsrisk.services import evaluate_snapshot` 等既有调用点与测试无需改动。
 """
 import json
+import os
 import statistics
 import sys
+from functools import lru_cache
 from datetime import timedelta
 from collections import OrderedDict, defaultdict
 
@@ -1967,7 +1969,42 @@ def _build_tld_root_layer_evidence(snapshot, zone_domain, tld_baseline=None, bas
     return evidence, evidence["mode"] == "tld_deleted", evidence["mode"] == "tld_tampered"
 
 
-def _build_tld_root_baseline_free_evidence(snapshot, tld_name):
+IANA_TLD_LIST_FILE = os.path.join(os.path.dirname(__file__), "data", "iana_tlds.txt")
+
+
+@lru_cache(maxsize=1)
+def _bundled_iana_tld_names():
+    """加载随代码发布的 IANA 根区 TLD 有限集合。"""
+    names = set()
+    try:
+        with open(IANA_TLD_LIST_FILE, "r", encoding="utf-8") as handle:
+            for line in handle:
+                raw = line.strip()
+                if not raw or raw.startswith("#"):
+                    continue
+                name = normalize_name(raw)
+                if name:
+                    names.add(name)
+    except OSError:
+        pass
+    return frozenset(names)
+
+
+def is_known_tld_name(tld_name):
+    """判断是否为已知顶级域：IANA 根区列表或历史 TLD 基线中存在。
+
+    仅对“曾经存在/已纳入根区列表”的 TLD 才可能判定 tld_deleted；
+    随便输入的未分配字符串（如 rutld）不属于顶级域消失。
+    """
+    normalized = normalize_name(tld_name)
+    if not normalized or "." in normalized:
+        return False
+    if normalized in _bundled_iana_tld_names():
+        return True
+    return DnsTrustTldBaseline.objects.filter(tld=normalized).exists()
+
+
+def _build_tld_root_baseline_free_evidence(snapshot, tld_name, known_tld=True):
     """无可用根区 TLD 基线时，用多台根服务器的响应一致性做兜底判定。"""
     flags = snapshot.flags if snapshot and isinstance(getattr(snapshot, "flags", None), dict) else {}
     probe = flags.get("tldRootProbe") if isinstance(flags.get("tldRootProbe"), dict) else None
@@ -1992,6 +2029,7 @@ def _build_tld_root_baseline_free_evidence(snapshot, tld_name):
         "deletedServerCount": 0,
         "tamperedServerCount": 0,
         "failedServerCount": 0,
+        "tldKnown": bool(known_tld),
         "outcomes": [],
     }
     if not isinstance(probe, dict) or not probe.get("available"):
@@ -2009,6 +2047,7 @@ def _build_tld_root_baseline_free_evidence(snapshot, tld_name):
     ns_groups = defaultdict(set)
     success_count = 0
     deleted_count = 0
+    unknown_count = 0
     normal_count = 0
     failed_count = 0
     classified = []
@@ -2026,10 +2065,14 @@ def _build_tld_root_baseline_free_evidence(snapshot, tld_name):
         if rcode in {"NOERROR", "NXDOMAIN"} and (not error_kind or rcode == "NXDOMAIN"):
             responded_servers.add(server)
             if rcode == "NXDOMAIN" or not ns_set:
-                deleted_count += 1
-                deleted_servers.add(server)
+                if known_tld:
+                    deleted_count += 1
+                    deleted_servers.add(server)
+                    detail["classification"] = "deleted"
+                else:
+                    unknown_count += 1
+                    detail["classification"] = "unknown_tld"
                 success_count += 1
-                detail["classification"] = "deleted"
             else:
                 ns_groups[tuple(sorted(ns_set))].add(server)
                 normal_count += 1
@@ -2058,10 +2101,16 @@ def _build_tld_root_baseline_free_evidence(snapshot, tld_name):
     evidence["evaluable"] = True
     deleted_hit = False
     tampered_hit = False
+    if not known_tld and unknown_count > 0 and not ns_groups:
+        evidence["mode"] = "unknown_tld"
+        evidence["reason"] = "unknown_tld_not_in_root_zone"
+        evidence["deletedServerCount"] = 0
+        evidence["normalServerCount"] = normal_count
+        return evidence, False, False
     if deleted_count >= 2 and not ns_groups:
         evidence["mode"] = "tld_deleted"
         deleted_hit = True
-    elif (deleted_count > 0 and ns_groups) or len(ns_groups) > 1:
+    elif ((deleted_count + unknown_count) > 0 and ns_groups) or len(ns_groups) > 1:
         evidence["mode"] = "root_responses_inconsistent"
         evidence["reason"] = "root_response_conflict"
         tampered_hit = True
@@ -2248,8 +2297,13 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
             baseline_stale=False,
         )
     else:
-        # 没有可用 TLD 基线时不再返回基线不足，改用多台根服务器响应一致性兜底判断。
-        tld_root_evidence, tld_deleted_hit, tld_tampered_hit = _build_tld_root_baseline_free_evidence(snapshot, tld_name)
+        # 没有可用 TLD 基线时不再返回基线不足，改用多台根服务器响应一致性兜底判断；
+        # 仅对根区历史已存在的 TLD 才把 NXDOMAIN 归为顶级域消失，未分配字符串不算删除。
+        tld_root_evidence, tld_deleted_hit, tld_tampered_hit = _build_tld_root_baseline_free_evidence(
+            snapshot,
+            tld_name,
+            known_tld=is_known_tld_name(tld_name),
+        )
         tld_root_evidence["baselineMissing"] = bool(tld_baseline_missing)
         tld_root_evidence["baselineStale"] = bool(tld_baseline_stale)
     if tld_baseline_usable and str(tld_root_evidence.get("mode") or "") == "conflicting_root_responses":
@@ -2266,6 +2320,8 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
 
     if tld_deleted_hit:
         tld_deleted_summary = "高置信异常：根区中顶级域 %s 的委派被删除/缺失" % tld_name
+    elif str(tld_root_evidence.get("mode") or "") == "unknown_tld":
+        tld_deleted_summary = "该标识不在根区已委派/历史基线 TLD 列表中，不属于顶级域消失风险"
     else:
         tld_deleted_summary = "未发现顶级域被删除风险"
     if tld_tampered_hit:
