@@ -1289,6 +1289,10 @@ def _dns_query_with_ip_ttl(query_name, record_type, server_ip, timeout, ttl):
         response = dns.message.from_wire(data)
         if response.id != query.id:
             return None
+        try:
+            response._probe_source_ip = str(_addr[0]) if _addr else ""
+        except Exception:
+            pass
         return response
     except Exception:
         return None
@@ -1344,7 +1348,12 @@ def detect_ttl_path_hijack(target_ip, query_name=".", record_type="A", timeout=2
         received = False
         if response is not None:
             try:
-                received = response.rcode() == dns.rcode.NOERROR and bool(response.answer)
+                source_ip = str(getattr(response, "_probe_source_ip", "") or "").strip()
+                if source_ip and source_ip == target_ip:
+                    # 应答就来自目标 IP 本身（例如目标主机自身运行 DNS 服务），属于到达目标后的正常应答
+                    received = False
+                else:
+                    received = response.rcode() == dns.rcode.NOERROR and bool(response.answer)
             except Exception:
                 received = False
         probes.append({"sendTtl": mid, "responseReceived": received})

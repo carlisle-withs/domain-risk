@@ -149,3 +149,14 @@ class P1ProbeHelperTestCase(TestCase):
         mock_query.side_effect = lambda query_name, record_type, server_ip, timeout, ttl: _OkResponse() if int(ttl) >= 16 else None
         result = detect_ttl_path_hijack("192.0.2.1", query_name="example.com", record_type="A")
         self.assertFalse(result["hijacked"])
+
+        # 即使跳数较早，但应答来源就是目标 IP 本身，也不判路径劫持
+        class _TargetResponse(object):
+            answer = [object()]
+            _probe_source_ip = "192.0.2.1"
+            def rcode(self):
+                return dns.rcode.NOERROR
+
+        mock_query.side_effect = lambda query_name, record_type, server_ip, timeout, ttl: _TargetResponse()
+        result = detect_ttl_path_hijack("192.0.2.1", query_name="example.com", record_type="A")
+        self.assertFalse(result["hijacked"])
