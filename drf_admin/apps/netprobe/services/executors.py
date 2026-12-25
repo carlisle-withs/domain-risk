@@ -410,6 +410,24 @@ def _build_delegation_chain(trace, zone_domain=""):
     return result
 
 
+def _delegation_candidate_zones(qname, zone_domain):
+    q = normalize_dns_name(qname)
+    z = normalize_dns_name(zone_domain)
+    if not q or not z or not (q == z or q.endswith("." + z)):
+        return []
+    q_labels = [item for item in q.split(".") if item]
+    z_labels = [item for item in z.split(".") if item]
+    if len(q_labels) <= len(z_labels):
+        return []
+    zone_start = len(q_labels) - len(z_labels)
+    candidates = []
+    for start in range(0, zone_start):
+        name = ".".join(q_labels[start:])
+        if name and name not in candidates:
+            candidates.append(name)
+    return candidates[:5]
+
+
 def _extract_glue_map(additional_lines):
     glue = {}
     for line in additional_lines or []:
@@ -1675,10 +1693,90 @@ def execute_dns_probe(target, options, region=None, node=None):
         )
         if resolution_trace.get("rawSummary"):
             raw_output_parts.append(";; RESOLUTION TRACE\n%s" % resolution_trace["rawSummary"])
-        delegation_chain = _build_delegation_chain(
-            resolution_trace,
-            zone_domain=cleaned.get("zone_domain") or infer_zone_domain(host_target, fallback=host_target),
-        )
+        delegation_zone_domain = cleaned.get("zone_domain") or infer_zone_domain(host_target, fallback=host_target)
+        trace_hops_for_chain = list((resolution_trace or {}).get("hops") or [])
+        delegation_chain = _build_delegation_chain({"hops": trace_hops_for_chain}, zone_domain=delegation_zone_domain)
+        existing_delegation_zones = {item.get("zone") for item in delegation_chain}
+        extra_delegation_hops = []
+        for candidate_zone in _delegation_candidate_zones(host_target, delegation_zone_domain):
+            if candidate_zone in existing_delegation_zones:
+                continue
+            ns_step = run_single_dns_query(
+                query_name=candidate_zone,
+                record_type="NS",
+                resolver_ip=resolver_ip,
+                timeout=min(float(cleaned["timeout"] or 3), 3.0),
+                transport=cleaned["transport"],
+                server_mode="resolver",
+                edns=True,
+                dnssec=False,
+            )
+            if str(ns_step.get("error_kind") or "").strip() or str(ns_step.get("rcode") or "").upper() != "NOERROR":
+                if cleaned["transport"] == "tcp":
+                    try:
+                        udp_ns_step = run_single_dns_query(
+                            query_name=candidate_zone,
+                            record_type="NS",
+                            resolver_ip=resolver_ip,
+                            timeout=min(float(cleaned["timeout"] or 3), 3.0),
+                            transport="udp",
+                            server_mode="resolver",
+                            edns=True,
+                            dnssec=False,
+                        )
+                        if not str(udp_ns_step.get("error_kind") or "").strip() and str(udp_ns_step.get("rcode") or "").upper() == "NOERROR":
+                            ns_step = udp_ns_step
+                    except Exception:
+                        pass
+            ns_owner = (
+                _extract_ns_owner(ns_step.get("answer") or [])
+                or _extract_ns_owner(ns_step.get("authority") or [])
+                or candidate_zone
+            )
+            ns_values = _extract_rr_values(ns_step.get("answer") or [], rrtype="NS") + _extract_ns_from_authority(ns_step.get("authority") or [])
+            normalized_ns_values = sorted(
+                {normalize_dns_name(value) for value in ns_values if normalize_dns_name(value)}
+            )
+            if not normalized_ns_values:
+                continue
+            glue_map = _extract_glue_map(ns_step.get("additional") or [])
+            # 递归 NS 应答通常不带 additional glue；补查 NS 主机 A 记录，供 Glue 基线比对使用
+            for ns_name in normalized_ns_values[:4]:
+                if ns_name in glue_map and glue_map.get(ns_name):
+                    continue
+                try:
+                    a_step = run_single_dns_query(
+                        query_name=ns_name,
+                        record_type="A",
+                        resolver_ip=resolver_ip,
+                        timeout=min(float(cleaned["timeout"] or 3), 2.0),
+                        transport=cleaned["transport"],
+                        server_mode="resolver",
+                        edns=True,
+                        dnssec=False,
+                    )
+                except Exception:
+                    continue
+                values = [str(item).strip() for item in _extract_rr_values(a_step.get("answer") or [], rrtype="A") if str(item or "").strip()]
+                if values:
+                    glue_map[ns_name] = values
+            extra_delegation_hops.append(
+                {
+                    "role": "delegation",
+                    "server": resolver_ip,
+                    "rcode": ns_step.get("rcode") or "NOERROR",
+                    "errorKind": ns_step.get("error_kind") or "",
+                    "nsOwner": ns_owner,
+                    "ns": normalized_ns_values,
+                    "answerNs": sorted(_extract_rr_values(ns_step.get("answer") or [], rrtype="NS")),
+                    "glueMap": glue_map,
+                }
+            )
+        if extra_delegation_hops:
+            delegation_chain = _build_delegation_chain(
+                {"hops": trace_hops_for_chain + extra_delegation_hops},
+                zone_domain=delegation_zone_domain,
+            )
         if delegation_chain:
             flags_delegation_chain = delegation_chain
         root_service_probe = collect_root_service_probe(

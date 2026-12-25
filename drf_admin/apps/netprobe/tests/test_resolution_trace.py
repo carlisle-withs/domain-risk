@@ -4,6 +4,7 @@ from django.test import SimpleTestCase
 
 from netprobe.services.executors import (
     _build_delegation_chain,
+    _delegation_candidate_zones,
     collect_root_service_probe,
     ipv6_route_available,
     trace_resolution_path,
@@ -118,6 +119,18 @@ class TraceResolutionPathTestCase(SimpleTestCase):
 
         self.assertEqual(trace["status"], "complete")
         self.assertEqual(trace["terminalNs"], ["ns1.example.com", "ns2.example.com"])
+
+    def test_delegation_candidate_zones_lists_suffixes_below_registrable_domain(self):
+        self.assertEqual(
+            _delegation_candidate_zones("www.pn.pinning.dns4test.com", "dns4test.com"),
+            [
+                "www.pn.pinning.dns4test.com",
+                "pn.pinning.dns4test.com",
+                "pinning.dns4test.com",
+            ],
+        )
+        self.assertEqual(_delegation_candidate_zones("www.example.com", "example.com"), [])
+        self.assertEqual(_delegation_candidate_zones("example.com", "example.com"), [])
 
     def test_tcp_timeout_falls_back_to_udp_per_server(self):
         def fake_query(**kwargs):
