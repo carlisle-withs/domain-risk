@@ -4190,7 +4190,7 @@ def probe_tld_root_verdict(
         (
             "tld_deleted",
             deleted_hit,
-            "该标识不在根区已委派/历史基线 TLD 列表中，不属于顶级域消失风险"
+            "该顶级域尚未在根区注册/未获委派，不属于顶级域消失风险"
             if unknown_tld_not_deleted else "未发现顶级域被删除风险",
             "高置信异常：根区中顶级域 %s 的委派被删除/缺失" % tld_name,
             "缺少根区 TLD 委派探测证据，无法判断顶级域是否被删除",

@@ -2321,7 +2321,7 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
     if tld_deleted_hit:
         tld_deleted_summary = "高置信异常：根区中顶级域 %s 的委派被删除/缺失" % tld_name
     elif str(tld_root_evidence.get("mode") or "") == "unknown_tld":
-        tld_deleted_summary = "该标识不在根区已委派/历史基线 TLD 列表中，不属于顶级域消失风险"
+        tld_deleted_summary = "该顶级域尚未在根区注册/未获委派，不属于顶级域消失风险"
     else:
         tld_deleted_summary = "未发现顶级域被删除风险"
     if tld_tampered_hit:
