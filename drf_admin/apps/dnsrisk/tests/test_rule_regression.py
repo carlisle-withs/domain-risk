@@ -1016,6 +1016,34 @@ class RuleRegressionTests(TestCase):
         suspicious = self._suspicious_types(snapshot, ["ns_name_hijack", "ns_ip_hijack", "domain_answer_hijack"])
         self.assertIn("ns_name_hijack", suspicious)
 
+    def test_baseline_free_subdomain_with_child_delegation_is_not_ns_name_hijack(self):
+        domain = DnsTrustDomain.objects.create(domain="dns4test.com", environment="prod")
+        host = DnsTrustHost.objects.create(
+            domain=domain,
+            fqdn="www.pn.pinning.dns4test.com",
+            baseline_status=DnsTrustHost.STATUS_TRUSTED,
+        )
+        trace = {
+            "status": "failed",
+            "terminalNs": ["pinningns.dns4test.com"],
+            "terminalIps": [],
+            "errors": [],
+            "rawSummary": "child zone delegation",
+            "hops": [
+                {"index": 1, "role": "root", "server": "198.41.0.4", "rcode": "NOERROR", "errorKind": "", "ns": ["a.gtld-servers.net"], "glueIps": ["192.5.6.30"]},
+                {"index": 2, "role": "tld", "server": "192.5.6.30", "rcode": "NOERROR", "errorKind": "", "ns": ["dns9.hichina.com", "dns10.hichina.com"], "glueIps": ["120.76.107.42"]},
+                {"index": 3, "role": "auth", "server": "120.76.107.42", "rcode": "NOERROR", "errorKind": "", "ns": ["pinningns.dns4test.com"], "answerNs": [], "glueIps": ["150.109.108.87"], "answer": [], "flags": {"aa": False}},
+                {"index": 4, "role": "auth", "server": "150.109.108.87", "rcode": "TIMEOUT", "errorKind": "timeout", "ns": [], "glueIps": []},
+            ],
+        }
+        snapshot = self._make_observation(
+            host,
+            records=[self._record(1, host.fqdn, "A", host.fqdn, "A", "43.159.197.154")],
+            flags={"resolutionTrace": trace},
+        )
+        suspicious = self._suspicious_types(snapshot, ["ns_name_hijack", "ns_ip_hijack"])
+        self.assertEqual(suspicious, set())
+
     def test_baseline_free_answer_mismatch_between_resolver_and_authority_is_hijack(self):
         host = self._make_host([])
         trace = self._baseline_free_trace(auth_ip="2.2.2.2", auth_answer_ip="5.6.7.8")

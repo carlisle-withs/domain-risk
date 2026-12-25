@@ -1208,16 +1208,23 @@ def detect_ttl_path_hijack(target_ip, query_name=".", record_type="A", timeout=2
     except Exception:
         real_hops = None
     if not real_hops:
-        real_hops = int(max_ttl or 64)
+        # 无法通过 ping TTL 估算真实跳数时，不能把任何较早的应答直接当成劫持
+        result["reason"] = "target_hop_unknown"
+        return result
     result["realHopCount"] = real_hops
     result["available"] = True
-    low, high = 1, max(1, real_hops - 1)
+    low, high = 1, max(1, real_hops - 2)
     response_hop = None
     probes = []
     while low <= high and len(probes) < 10:
         mid = (low + high) // 2
         response = _dns_query_with_ip_ttl(query_name, record_type, target_ip, timeout, mid)
-        received = response is not None
+        received = False
+        if response is not None:
+            try:
+                received = response.rcode() == dns.rcode.NOERROR and bool(response.answer)
+            except Exception:
+                received = False
         probes.append({"sendTtl": mid, "responseReceived": received})
         if received:
             response_hop = mid
@@ -1226,7 +1233,7 @@ def detect_ttl_path_hijack(target_ip, query_name=".", record_type="A", timeout=2
             low = mid + 1
     result["probes"] = probes
     result["responseHopCount"] = response_hop
-    if response_hop is not None and response_hop < real_hops:
+    if response_hop is not None and response_hop <= real_hops - 2:
         result["hijacked"] = True
         result["hijackHop"] = response_hop
         result["reason"] = "early_dns_response_before_target"

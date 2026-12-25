@@ -109,11 +109,43 @@ class P1ProbeHelperTestCase(TestCase):
     @patch("netprobe.services.executors._dns_query_with_ip_ttl")
     @patch("netprobe.services.executors.subprocess.run")
     def test_detect_ttl_path_hijack_early_response(self, mock_run, mock_query):
+        class _OkResponse(object):
+            def rcode(self):
+                import dns.rcode
+                return dns.rcode.NOERROR
+            answer = [object()]
+
         mock_run.return_value = SimpleNamespace(stdout="64 bytes from 192.0.2.1: ttl=54 time=10 ms", stderr="")
-        mock_query.side_effect = lambda query_name, record_type, server_ip, timeout, ttl: object() if int(ttl) >= 7 else None
+        mock_query.side_effect = lambda query_name, record_type, server_ip, timeout, ttl: _OkResponse() if int(ttl) >= 7 else None
         result = detect_ttl_path_hijack("192.0.2.1", query_name="example.com", record_type="A")
         self.assertTrue(result["available"])
         self.assertTrue(result["hijacked"])
         self.assertEqual(result["realHopCount"], 10)
         self.assertEqual(result["hijackHop"], 7)
         self.assertEqual(result["reason"], "early_dns_response_before_target")
+
+    @patch("netprobe.services.executors._dns_query_with_ip_ttl")
+    @patch("netprobe.services.executors.subprocess.run")
+    def test_detect_ttl_path_hijack_one_hop_or_servfail_is_not_hijack(self, mock_run, mock_query):
+        import dns.rcode
+
+        class _ServfailResponse(object):
+            answer = []
+            def rcode(self):
+                return dns.rcode.SERVFAIL
+
+        mock_run.return_value = SimpleNamespace(stdout="64 bytes from 192.0.2.1: ttl=47 time=10 ms", stderr="")
+        # 目标本身是 DNS 服务器且返回 SERVFAIL：不是劫持
+        mock_query.return_value = _ServfailResponse()
+        result = detect_ttl_path_hijack("192.0.2.1", query_name="example.com", record_type="A")
+        self.assertFalse(result["hijacked"])
+
+        class _OkResponse(object):
+            answer = [object()]
+            def rcode(self):
+                return dns.rcode.NOERROR
+
+        # 应答跳数只比 ping 估算少 1 跳：属于路径差异，不判劫持
+        mock_query.side_effect = lambda query_name, record_type, server_ip, timeout, ttl: _OkResponse() if int(ttl) >= 16 else None
+        result = detect_ttl_path_hijack("192.0.2.1", query_name="example.com", record_type="A")
+        self.assertFalse(result["hijacked"])

@@ -2379,7 +2379,9 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         for ns_set in trace_ns_sets
     ) if comparison_ns_names else False
     baseline_free_ns_name_reasons = []
-    if baseline_free:
+    if baseline_free and fqdn == zone_domain:
+        # 只有被检测对象就是主域 apex 时，TLD 委派 NS / 权威自报 NS / 递归 NS
+        # 才处于同一委派层级；子域可能被单独委派给下级 zone，跨层比较会误报。
         if tld_delegation_ns and trace_terminal_ns and _ns_sets_materially_differ(
             sorted(_normalize_dns_value_set(tld_delegation_ns)),
             sorted(_normalize_dns_value_set(trace_terminal_ns)),
@@ -2455,7 +2457,7 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         elif ns_host_candidate and not baseline_insufficient:
             ns_host_insufficient = True
     baseline_free_ns_ip_reasons = []
-    if baseline_free:
+    if baseline_free and fqdn == zone_domain:
         if tld_delegation_glue and trace_terminal_ips and _material_ns_ip_mismatch(
             tld_delegation_glue, trace_terminal_ips
         ):
