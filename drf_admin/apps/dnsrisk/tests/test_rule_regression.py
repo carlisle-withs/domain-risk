@@ -1109,7 +1109,7 @@ class RuleRegressionTests(TestCase):
         self.assertEqual(mismatches[0]["baselineNs"], ["ns1.pn.pinning.dns4test.com"])
         self.assertEqual(mismatches[0]["observedNs"], ["ns2.pn.pinning.dns4test.com"])
 
-    def test_missing_trace_marks_domain_answer_hijack_insufficient_evidence(self):
+    def test_missing_trace_falls_back_to_recursive_answer_baseline(self):
         host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
         snapshot = self._make_observation(
             host,
@@ -1119,8 +1119,33 @@ class RuleRegressionTests(TestCase):
 
         evaluate_snapshot(snapshot, allowed_risks=["domain_answer_hijack"])
         verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="domain_answer_hijack")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_NORMAL)
+        self.assertEqual(verdict.evidence.get("evaluationMode"), "baseline_comparison_recursive_fallback")
+        self.assertIn("recursive_answer_vs_baseline", verdict.evidence.get("fallbackMethods") or [])
+        self.assertEqual(verdict.evidence.get("recursiveBaselineMismatchTypes"), {})
+
+    def test_missing_trace_and_recursive_answer_is_still_insufficient_evidence(self):
+        host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
+        snapshot = self._make_observation(host, records=[])
+        from dnsrisk.risk_rules import evaluate_snapshot
+
+        evaluate_snapshot(snapshot, allowed_risks=["domain_answer_hijack"])
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="domain_answer_hijack")
         self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE)
-        self.assertEqual(verdict.evidence.get("insufficientReason"), "missing_resolution_trace")
+        self.assertEqual(verdict.evidence.get("insufficientReason"), "missing_recursive_answer")
+
+    def test_missing_trace_recursive_answer_mismatch_with_baseline_is_hijack(self):
+        host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
+        snapshot = self._make_observation(
+            host,
+            records=[self._record(1, host.fqdn, "A", host.fqdn, "A", "5.6.7.8")],
+        )
+        from dnsrisk.risk_rules import evaluate_snapshot
+
+        evaluate_snapshot(snapshot, allowed_risks=["domain_answer_hijack"])
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="domain_answer_hijack")
+        self.assertEqual(verdict.status, DnsRiskVerdictLatest.STATUS_SUSPICIOUS)
+        self.assertIn("A", verdict.evidence.get("recursiveBaselineMismatchTypes"))
 
     def test_timeout_does_not_also_trigger_missing_record(self):
         host = self._make_host([("regression.example.com", "A", "1.2.3.4"), ("regression.example.com", "MX", "10 mail.regression.example.com")])

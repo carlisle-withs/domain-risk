@@ -2658,6 +2658,20 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
                     "resolver": sorted(recursive_values),
                     "authoritative": sorted(authorized_values),
                 }
+    recursive_baseline_mismatch_types = {}
+    recursive_answer_complete = bool(expected_answer_by_type) and all(
+        bool(recursive_answer_by_type.get(rrtype))
+        for rrtype in expected_answer_by_type.keys()
+    )
+    for rrtype, expected_values in expected_answer_by_type.items():
+        recursive_values = recursive_answer_by_type.get(rrtype) or []
+        if not recursive_values:
+            continue
+        if set(expected_values).isdisjoint(set(recursive_values)):
+            recursive_baseline_mismatch_types[rrtype] = {
+                "baseline": sorted(expected_values),
+                "resolver": sorted(recursive_values),
+            }
     registration_tampered = bool(registration_check_evidence.get("tampered"))
     ttl_path_hijack_evidence = (snapshot.flags or {}).get("ttlPathHijack") if isinstance((snapshot.flags or {}).get("ttlPathHijack"), dict) else {}
     path_hijack_hit = bool(ttl_path_hijack_evidence.get("hijacked"))
@@ -2668,6 +2682,7 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
     domain_answer_hijack_hit = bool(
         answer_mismatch_types
         or baseline_free_answer_mismatch_types
+        or recursive_baseline_mismatch_types
         or registration_tampered
         or path_hijack_hit
     )
@@ -2680,6 +2695,8 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
             domain_answer_summary = "需复核异常：权威应答内容与基线不一致（%s）" % ",".join(sorted(answer_mismatch_types.keys())[:4])
         elif baseline_free_answer_mismatch_types:
             domain_answer_summary = "需复核异常：递归解析结果与权威应答内容不一致（%s）" % ",".join(sorted(baseline_free_answer_mismatch_types.keys())[:4])
+        elif recursive_baseline_mismatch_types:
+            domain_answer_summary = "需复核异常：递归解析应答内容与基线不一致（%s）" % ",".join(sorted(recursive_baseline_mismatch_types.keys())[:4])
         else:
             domain_answer_summary = "需复核异常：域名注册信息与基线不一致（%s）" % ",".join(registration_check_evidence.get("reasons") or [])
         domain_answer_insufficient_reason = ""
@@ -2689,12 +2706,21 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         domain_answer_summary = "未发现重要域名应答内容或注册信息篡改（无基线兜底判定）"
         domain_answer_insufficient_reason = ""
     elif expected_answer_by_type and (not trace_available or not authorized_answer_by_type):
-        # 快速模式/追踪失败时没有权威链路证据，不能把“未采集到证据”当成 normal。
-        domain_answer_status = DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE
-        domain_answer_summary = "缺少权威链路应答内容证据，无法判断重要域名应答是否被篡改"
-        domain_answer_insufficient_reason = (
-            "missing_authority_answer" if trace_available else "missing_resolution_trace"
-        )
+        # 权威链路追踪不可用时，改用递归解析结果与基线比对：
+        # 递归结果覆盖了基线要求的全部记录类型且一致，则判 normal；
+        # 没有递归结果或基线要求的类型未覆盖，才返回证据不足。
+        if recursive_answer_by_type and recursive_answer_complete:
+            domain_answer_status = DnsRiskVerdictLatest.STATUS_NORMAL
+            domain_answer_summary = "未发现重要域名应答内容或注册信息篡改（无权威链路证据，已按递归解析结果与基线比对）"
+            domain_answer_insufficient_reason = ""
+        else:
+            domain_answer_status = DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE
+            domain_answer_summary = "缺少权威链路应答内容证据，无法判断重要域名应答是否被篡改"
+            domain_answer_insufficient_reason = (
+                "missing_recursive_answer"
+                if not recursive_answer_by_type
+                else ("missing_authority_answer" if trace_available else "missing_resolution_trace")
+            )
     else:
         domain_answer_status = DnsRiskVerdictLatest.STATUS_NORMAL
         domain_answer_summary = "未发现重要域名应答内容或注册信息篡改"
@@ -2706,7 +2732,13 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         "resolverObservedByType": recursive_answer_by_type,
         "answerMismatchTypes": answer_mismatch_types,
         "baselineFreeAnswerMismatchTypes": baseline_free_answer_mismatch_types,
-        "evaluationMode": "baseline_free" if baseline_free else "baseline_comparison",
+        "recursiveBaselineMismatchTypes": recursive_baseline_mismatch_types,
+        "recursiveAnswerComplete": recursive_answer_complete,
+        "evaluationMode": (
+            "baseline_comparison_recursive_fallback"
+            if (not baseline_free and expected_answer_by_type and not authorized_answer_by_type and recursive_answer_by_type)
+            else ("baseline_free" if baseline_free else "baseline_comparison")
+        ),
         "fallbackMethods": (
             ["recursive_vs_authoritative_answer", "registration_status_check", "ttl_path_hijack"]
             if baseline_free else []
@@ -2729,6 +2761,11 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         "rootMirrorInfo": root_mirror_info,
         "nsLayer": ns_layer_evidence,
     }
+    if not authorized_answer_by_type and recursive_answer_by_type:
+        fallback_methods = list(domain_answer_evidence.get("fallbackMethods") or [])
+        if "recursive_answer_vs_baseline" not in fallback_methods:
+            fallback_methods.append("recursive_answer_vs_baseline")
+        domain_answer_evidence["fallbackMethods"] = fallback_methods
     if domain_answer_insufficient_reason:
         domain_answer_evidence["insufficientReason"] = domain_answer_insufficient_reason
     if registration_tampered:
