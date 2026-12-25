@@ -349,6 +349,67 @@ def _extract_ns_from_authority(authority_lines):
     return _extract_rr_values(authority_lines, rrtype="NS")
 
 
+def _extract_ns_owner(lines):
+    for line in lines or []:
+        parts = str(line or "").strip().split()
+        if len(parts) < 5:
+            continue
+        if parts[-2].upper() == "NS":
+            return normalize_dns_name(parts[0])
+    return ""
+
+
+def _build_delegation_chain(trace, zone_domain=""):
+    """从解析路径 trace 提取本次解析经过的各级委派 NS/Glue（用于中间委派层基线）。"""
+    zone_suffix = normalize_dns_name(zone_domain)
+    chain = {}
+    for hop in (trace or {}).get("hops") or []:
+        if hop.get("errorKind") or str(hop.get("rcode") or "").upper() != "NOERROR":
+            continue
+        owner = normalize_dns_name(hop.get("nsOwner") or "")
+        if not owner:
+            continue
+        if zone_suffix and not (owner == zone_suffix or owner.endswith("." + zone_suffix)):
+            continue
+        ns_values = {
+            normalize_dns_name(item)
+            for item in (hop.get("ns") or hop.get("answerNs") or [])
+            if normalize_dns_name(item)
+        }
+        if not ns_values:
+            continue
+        entry = chain.setdefault(owner, {"zone": owner, "nsNames": set(), "glueMap": {}})
+        entry["nsNames"].update(ns_values)
+        glue_map = hop.get("glueMap") if isinstance(hop.get("glueMap"), dict) else {}
+        for ns_name, ips in glue_map.items():
+            normalized_ns = normalize_dns_name(ns_name)
+            if not normalized_ns:
+                continue
+            values = entry["glueMap"].setdefault(normalized_ns, set())
+            for ip in ips or []:
+                current = str(ip or "").strip()
+                if current:
+                    values.add(current)
+    result = []
+    for zone in sorted(chain.keys()):
+        entry = chain[zone]
+        glue_map = {
+            name: sorted(ips)
+            for name, ips in sorted(entry["glueMap"].items())
+            if ips
+        }
+        glue_ips = sorted({ip for ips in glue_map.values() for ip in ips})
+        result.append(
+            {
+                "zone": zone,
+                "nsNames": sorted(entry["nsNames"]),
+                "glueIps": glue_ips,
+                "glueMap": glue_map,
+            }
+        )
+    return result
+
+
 def _extract_glue_map(additional_lines):
     glue = {}
     for line in additional_lines or []:
@@ -649,21 +710,59 @@ def trace_resolution_path(query_name, record_type="A", timeout=3, root_servers=N
             if not server or (hop_index, server) in seen_servers:
                 continue
             seen_servers.add((hop_index, server))
+            primary_transport = transport if str(transport or "").lower() in {"udp", "tcp"} else "udp"
             step = run_single_dns_query(
                 query_name=qname,
                 record_type=record_type,
                 resolver_ip=server,
                 timeout=timeout,
-                transport=transport if str(transport or "").lower() in {"udp", "tcp"} else "udp",
+                transport=primary_transport,
                 server_mode="resolver",
                 edns=True,
                 dnssec=False,
                 recursion_desired=False,
             )
+            used_transport = primary_transport
+            transport_fallback = False
+            fallback_error = ""
+            if primary_transport == "tcp" and (
+                str(step.get("error_kind") or "").strip()
+                or str(step.get("rcode") or "").upper() in {"TIMEOUT", "DNSERROR", "SERVFAIL", "REFUSED"}
+            ):
+                fallback_error = str(step.get("error_kind") or step.get("rcode") or "")
+                try:
+                    udp_step = run_single_dns_query(
+                        query_name=qname,
+                        record_type=record_type,
+                        resolver_ip=server,
+                        timeout=timeout,
+                        transport="udp",
+                        server_mode="resolver",
+                        edns=True,
+                        dnssec=False,
+                        recursion_desired=False,
+                    )
+                except Exception:
+                    udp_step = step
+                used_transport = "udp"
+                transport_fallback = True
+                if not (
+                    str(udp_step.get("error_kind") or "").strip()
+                    or str(udp_step.get("rcode") or "").upper() in {"TIMEOUT", "DNSERROR", "SERVFAIL", "REFUSED"}
+                ):
+                    step = udp_step
+                else:
+                    # TCP/UDP 都失败时保留 UDP 的失败结果，同时记录 TCP 失败原因
+                    step = udp_step if udp_step else step
             ns_values = _extract_ns_from_authority(step.get("authority") or [])
             answer_ns = _extract_rr_values(step.get("answer") or [], rrtype="NS")
             glue_map = _extract_glue_map(step.get("additional") or [])
             answer_ips = _extract_rr_values(step.get("answer") or [], rrtype="A") + _extract_rr_values(step.get("answer") or [], rrtype="AAAA")
+            ns_owner = (
+                _extract_ns_owner(step.get("authority") or [])
+                or _extract_ns_owner(step.get("answer") or [])
+                or ""
+            )
             hop = {
                 "index": hop_index,
                 "role": role,
@@ -672,6 +771,8 @@ def trace_resolution_path(query_name, record_type="A", timeout=3, root_servers=N
                 "latencyMs": step.get("latency_ms"),
                 "ns": ns_values,
                 "answerNs": answer_ns,
+                "nsOwner": ns_owner,
+                "glueMap": glue_map,
                 "glueIps": sorted({ip for values in glue_map.values() for ip in values}),
                 "answer": step.get("answer") or [],
                 "authority": step.get("authority") or [],
@@ -679,6 +780,9 @@ def trace_resolution_path(query_name, record_type="A", timeout=3, root_servers=N
                 "errorKind": step.get("error_kind") or "",
                 "errorMessage": step.get("error_message") or "",
                 "flags": step.get("flags") or {},
+                "transport": used_transport,
+                "transportFallback": transport_fallback,
+                "fallbackError": fallback_error,
             }
             trace["hops"].append(hop)
             hop_recorded = True
@@ -1460,6 +1564,7 @@ def execute_dns_probe(target, options, region=None, node=None):
     root_mirror_info = None
     edns_options = []
     delegation_baseline_payload = None
+    flags_delegation_chain = None
     dnssec_validation = None
     authority_method_evidence = []
 
@@ -1570,6 +1675,12 @@ def execute_dns_probe(target, options, region=None, node=None):
         )
         if resolution_trace.get("rawSummary"):
             raw_output_parts.append(";; RESOLUTION TRACE\n%s" % resolution_trace["rawSummary"])
+        delegation_chain = _build_delegation_chain(
+            resolution_trace,
+            zone_domain=cleaned.get("zone_domain") or infer_zone_domain(host_target, fallback=host_target),
+        )
+        if delegation_chain:
+            flags_delegation_chain = delegation_chain
         root_service_probe = collect_root_service_probe(
             host_target,
             timeout=cleaned["timeout"],
@@ -1889,6 +2000,8 @@ def execute_dns_probe(target, options, region=None, node=None):
         flags["resultConfirmation"] = result_confirmation_payload
     if delegation_baseline_payload:
         flags["delegationBaseline"] = delegation_baseline_payload
+    if flags_delegation_chain:
+        flags["delegationChain"] = flags_delegation_chain
     if dnssec_validation:
         flags["dnssecValidation"] = dnssec_validation
     if failure_confirmation_payload:

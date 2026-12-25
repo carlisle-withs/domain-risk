@@ -1872,6 +1872,31 @@ class DnsRiskServicesTestCase(TestCase):
         self.assertIsNotNone(profile.last_job_id)
         self.assertEqual(profile.resolver_pool, ["223.5.5.5", "119.29.29.29", "180.76.76.76"])
 
+    def test_candidate_rows_include_delegation_chain_ns_and_glue(self):
+        from dnsrisk.services import _build_candidate_rows_from_observation
+
+        domain = DnsTrustDomain.objects.create(domain="dns4test.com", environment="prod")
+        host = DnsTrustHost.objects.create(domain=domain, fqdn="www.pn.pinning.dns4test.com")
+        payload = {
+            "query_plan": [{"query_name": host.fqdn, "record_type": "A", "transport": "udp", "server_mode": "resolver"}],
+            "records": [],
+            "step_outcomes": [],
+            "flags": {
+                "delegationChain": [
+                    {
+                        "zone": "pn.pinning.dns4test.com",
+                        "nsNames": ["ns1.pn.pinning.dns4test.com"],
+                        "glueIps": ["43.159.197.154"],
+                        "glueMap": {"ns1.pn.pinning.dns4test.com": ["43.159.197.154"]},
+                    }
+                ]
+            },
+        }
+        rows, _ns_values, _summary = _build_candidate_rows_from_observation(host, payload)
+        tuples = {(row["section"], row["rrname"], row["rrtype"], row["rrvalue"]) for row in rows}
+        self.assertIn(("authority", "pn.pinning.dns4test.com", "NS", "ns1.pn.pinning.dns4test.com"), tuples)
+        self.assertIn(("additional", "ns1.pn.pinning.dns4test.com", "A", "43.159.197.154"), tuples)
+
     def test_get_ownership_kpi_payload_reports_targets(self):
         create_monitor_profile(name="prod-60s", environment="prod", interval_seconds=60, target_detection_seconds=120)
         create_scan_job(environment="prod", host_ids=[self.host.id], requested_by=None, auto_start=False)

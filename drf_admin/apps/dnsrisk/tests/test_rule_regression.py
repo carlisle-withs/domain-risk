@@ -1058,6 +1058,57 @@ class RuleRegressionTests(TestCase):
         self.assertEqual(verdict.evidence["evaluationMode"], "baseline_free")
         self.assertIn("A", verdict.evidence["baselineFreeAnswerMismatchTypes"])
 
+    def test_delegation_chain_ns_change_detected_against_baseline(self):
+        domain = DnsTrustDomain.objects.create(domain="dns4test.com", environment="prod")
+        host = DnsTrustHost.objects.create(
+            domain=domain,
+            fqdn="www.pn.pinning.dns4test.com",
+            baseline_status=DnsTrustHost.STATUS_TRUSTED,
+        )
+        DnsTrustRecordBaseline.objects.create(
+            host=host, section="answer", rrname=host.fqdn, rrtype="A", rrvalue="43.159.197.154", ttl_min=300, ttl_max=300
+        )
+        DnsTrustRecordBaseline.objects.create(
+            host=host,
+            section="authority",
+            rrname="pn.pinning.dns4test.com",
+            rrtype="NS",
+            rrvalue="ns1.pn.pinning.dns4test.com",
+            ttl_min=300,
+            ttl_max=300,
+        )
+        DnsTrustRecordBaseline.objects.create(
+            host=host,
+            section="additional",
+            rrname="ns1.pn.pinning.dns4test.com",
+            rrtype="A",
+            rrvalue="43.159.197.154",
+            ttl_min=300,
+            ttl_max=300,
+        )
+        snapshot = self._make_observation(
+            host,
+            records=[self._record(1, host.fqdn, "A", host.fqdn, "A", "43.159.197.154")],
+            flags={
+                "delegationChain": [
+                    {
+                        "zone": "pn.pinning.dns4test.com",
+                        "nsNames": ["ns2.pn.pinning.dns4test.com"],
+                        "glueIps": ["101.32.184.111"],
+                        "glueMap": {"ns2.pn.pinning.dns4test.com": ["101.32.184.111"]},
+                    }
+                ]
+            },
+        )
+        suspicious = self._suspicious_types(snapshot, ["ns_name_hijack", "ns_ip_hijack"])
+        self.assertIn("ns_name_hijack", suspicious)
+        self.assertIn("ns_ip_hijack", suspicious)
+        verdict = DnsRiskVerdictLatest.objects.get(host=host, risk_type="ns_name_hijack")
+        mismatches = verdict.evidence["delegationChainComparison"]["nsMismatches"]
+        self.assertEqual(mismatches[0]["zone"], "pn.pinning.dns4test.com")
+        self.assertEqual(mismatches[0]["baselineNs"], ["ns1.pn.pinning.dns4test.com"])
+        self.assertEqual(mismatches[0]["observedNs"], ["ns2.pn.pinning.dns4test.com"])
+
     def test_missing_trace_marks_domain_answer_hijack_insufficient_evidence(self):
         host = self._make_host([("regression.example.com", "A", "1.2.3.4")])
         snapshot = self._make_observation(

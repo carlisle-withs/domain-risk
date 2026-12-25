@@ -2,7 +2,12 @@ from unittest import mock
 
 from django.test import SimpleTestCase
 
-from netprobe.services.executors import collect_root_service_probe, ipv6_route_available, trace_resolution_path
+from netprobe.services.executors import (
+    _build_delegation_chain,
+    collect_root_service_probe,
+    ipv6_route_available,
+    trace_resolution_path,
+)
 
 NOERROR_FLAGS = {"aa": False, "ra": False, "ad": False, "cd": False, "rd": False, "edns": True}
 AUTH_FLAGS = dict(NOERROR_FLAGS, aa=True)
@@ -113,6 +118,46 @@ class TraceResolutionPathTestCase(SimpleTestCase):
 
         self.assertEqual(trace["status"], "complete")
         self.assertEqual(trace["terminalNs"], ["ns1.example.com", "ns2.example.com"])
+
+    def test_tcp_timeout_falls_back_to_udp_per_server(self):
+        def fake_query(**kwargs):
+            if kwargs["resolver_ip"] == AUTH_IP and kwargs["transport"] == "tcp":
+                return _timeout()
+            return {
+                ROOT_OK_IP: ROOT_REFERRAL,
+                TLD_IP: TLD_REFERRAL,
+                AUTH_IP: _step(
+                    "NOERROR",
+                    answer=["www.example.com. 300 IN A 192.0.2.80"],
+                    authority=["example.com. 300 IN NS ns1.example.com."],
+                    flags=AUTH_FLAGS,
+                ),
+            }[kwargs["resolver_ip"]]
+
+        with mock.patch("netprobe.services.executors.run_single_dns_query", side_effect=fake_query):
+            with mock.patch("netprobe.services.executors.ipv6_route_available", return_value=False):
+                trace = trace_resolution_path("www.example.com", root_servers=[ROOT_OK_IP], transport="tcp")
+
+        self.assertEqual(trace["status"], "complete")
+        auth_hops = [hop for hop in trace["hops"] if hop["server"] == AUTH_IP]
+        self.assertEqual(len(auth_hops), 1)
+        self.assertEqual(auth_hops[0]["transport"], "udp")
+        self.assertTrue(auth_hops[0]["transportFallback"])
+        self.assertEqual(auth_hops[0]["nsOwner"], "example.com")
+
+    def test_build_delegation_chain_extracts_intermediate_zones(self):
+        trace = {
+            "hops": [
+                {"role": "tld", "server": "192.5.6.30", "rcode": "NOERROR", "errorKind": "", "nsOwner": "dns4test.com", "ns": ["dns9.hichina.com", "dns10.hichina.com"], "glueMap": {"dns9.hichina.com": ["120.76.107.42"]}},
+                {"role": "auth", "server": "120.76.107.42", "rcode": "NOERROR", "errorKind": "", "nsOwner": "pinning.dns4test.com", "ns": ["pinningns.dns4test.com"], "glueMap": {"pinningns.dns4test.com": ["150.109.108.87"]}},
+                {"role": "auth", "server": "150.109.108.87", "rcode": "NOERROR", "errorKind": "", "nsOwner": "pn.pinning.dns4test.com", "ns": ["ns1.pn.pinning.dns4test.com"], "glueMap": {"ns1.pn.pinning.dns4test.com": ["43.159.197.154"]}},
+            ]
+        }
+        chain = _build_delegation_chain(trace, zone_domain="dns4test.com")
+        by_zone = {item["zone"]: item for item in chain}
+        self.assertEqual(sorted(by_zone.keys()), ["dns4test.com", "pinning.dns4test.com", "pn.pinning.dns4test.com"])
+        self.assertEqual(by_zone["pn.pinning.dns4test.com"]["nsNames"], ["ns1.pn.pinning.dns4test.com"])
+        self.assertEqual(by_zone["pn.pinning.dns4test.com"]["glueMap"], {"ns1.pn.pinning.dns4test.com": ["43.159.197.154"]})
 
     def test_ipv6_servers_skipped_when_no_ipv6_route(self):
         queried = []

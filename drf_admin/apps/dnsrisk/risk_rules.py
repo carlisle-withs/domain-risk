@@ -995,6 +995,31 @@ def _result_confirmation_state(snapshot, mode):
     return evidence
 
 
+def _baseline_delegation_chain_map(records):
+    """从基线记录中还原各委派层级（zone）的 NS 与 Glue 集合。"""
+    ns_by_zone = defaultdict(set)
+    glue_by_ns = defaultdict(set)
+    for record in records or []:
+        rrtype = str(getattr(record, "rrtype", "") or "").upper()
+        rrname = normalize_name(getattr(record, "rrname", "") or "")
+        if not rrname:
+            continue
+        value = str(getattr(record, "rrvalue", "") or "").strip()
+        if not value:
+            continue
+        if rrtype == "NS":
+            normalized_ns = normalize_name(value)
+            if normalized_ns:
+                ns_by_zone[rrname].add(normalized_ns)
+        elif rrtype in {"A", "AAAA"}:
+            glue_by_ns[rrname].add(value)
+    glue_by_zone = defaultdict(set)
+    for zone, ns_names in ns_by_zone.items():
+        for ns_name in ns_names:
+            glue_by_zone[zone].update(glue_by_ns.get(ns_name, set()))
+    return ns_by_zone, glue_by_zone
+
+
 def _historical_ns_variation(host, snapshot, zone_domain):
     """读取近 30 天同一主机的正常扫描结果，作为允许的 NS/Glue 历史变化。"""
     evidence = {"available": False, "snapshotCount": 0, "nsNames": [], "glueIps": [], "nodes": []}
@@ -2310,10 +2335,63 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
     )
     trace_terminal_ns = set(ns_layer_evidence["traceTerminalNs"])
     tld_delegation_ns = set(ns_layer_evidence["tldDelegationNs"])
-    trace_ns_sets = [item for item in (trace_terminal_ns, tld_delegation_ns) if item]
+    # 终端 NS 只有在被检测对象本身是主域 apex 时才属于与主域基线同一层级；
+    # 子域可能已被委派到下级 zone，其 NS 变化由 delegationChain 基线单独比对。
+    trace_ns_sets = [item for item in (
+        [tld_delegation_ns] + ([trace_terminal_ns] if fqdn == zone_domain else [])
+    ) if item]
     trace_terminal_ips = set(ns_layer_evidence["traceTerminalIps"])
     tld_delegation_glue = set(ns_layer_evidence["tldDelegationGlueIps"])
     authority_answer_ips = set(ns_layer_evidence["authorityAnswerIps"])
+    baseline_zone_ns, baseline_zone_glue = ({}, {})
+    delegation_chain_ns_mismatches = []
+    delegation_chain_glue_mismatches = []
+    observed_delegation_chain = (snapshot.flags or {}).get("delegationChain") if isinstance((snapshot.flags or {}).get("delegationChain"), list) else []
+    if not baseline_insufficient and observed_delegation_chain:
+        baseline_zone_ns, baseline_zone_glue = _baseline_delegation_chain_map(list(host_records) + list(zone_records))
+        for item in observed_delegation_chain:
+            if not isinstance(item, dict):
+                continue
+            zone_name = normalize_name(item.get("zone") or "")
+            if not zone_name:
+                continue
+            observed_ns = {
+                normalize_name(value)
+                for value in (item.get("nsNames") or [])
+                if normalize_name(value)
+            }
+            baseline_ns = set(baseline_zone_ns.get(zone_name) or [])
+            if baseline_ns and observed_ns and _ns_sets_materially_differ(
+                sorted(baseline_ns), sorted(observed_ns), zone_domain
+            ):
+                delegation_chain_ns_mismatches.append(
+                    {
+                        "zone": zone_name,
+                        "baselineNs": sorted(baseline_ns),
+                        "observedNs": sorted(observed_ns),
+                    }
+                )
+            observed_glue = {
+                str(ip or "").strip()
+                for ip in (item.get("glueIps") or [])
+                if str(ip or "").strip()
+            }
+            baseline_glue = set(baseline_zone_glue.get(zone_name) or [])
+            if baseline_glue and observed_glue and _material_ns_ip_mismatch(baseline_glue, observed_glue):
+                delegation_chain_glue_mismatches.append(
+                    {
+                        "zone": zone_name,
+                        "baselineGlueIps": sorted(baseline_glue),
+                        "observedGlueIps": sorted(observed_glue),
+                    }
+                )
+    delegation_chain_ns_hit = bool(delegation_chain_ns_mismatches)
+    delegation_chain_glue_hit = bool(delegation_chain_glue_mismatches)
+    authoritative_observed_ips = (
+        tld_delegation_glue
+        if fqdn != zone_domain
+        else (tld_delegation_glue or trace_terminal_ips)
+    )
 
     preliminary_snapshot_ns_candidate = bool(
         expected_ns_names
@@ -2332,7 +2410,6 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         )
         for ns_set in trace_ns_sets
     ) if expected_ns_names else False
-    authoritative_observed_ips = tld_delegation_glue or trace_terminal_ips
     preliminary_zone_ip_hit = bool(
         expected_ns_ips
         and authoritative_observed_ips
@@ -2399,7 +2476,7 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
                     baseline_free_ns_name_reasons.append("resolver_ns_vs_%s" % label)
                     break
     baseline_free_ns_name_hit = bool(baseline_free_ns_name_reasons)
-    ns_name_hijack_hit = bool(trace_ns_diff or baseline_free_ns_name_hit)
+    ns_name_hijack_hit = bool(trace_ns_diff or baseline_free_ns_name_hit or delegation_chain_ns_hit)
     ns_name_hijack_insufficient = bool(
         not ns_name_hijack_hit
         and snapshot_ns_candidate
@@ -2411,7 +2488,11 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
             DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE if ns_name_hijack_insufficient else DnsRiskVerdictLatest.STATUS_NORMAL
         )
     )
-    if baseline_free_ns_name_hit and not trace_ns_diff:
+    if delegation_chain_ns_hit and not trace_ns_diff and not baseline_free_ns_name_hit:
+        ns_name_summary = "需复核异常：域名委派链 NS 与可信基线不一致（%s）" % ",".join(
+            item["zone"] for item in delegation_chain_ns_mismatches[:3]
+        )
+    elif baseline_free_ns_name_hit and not trace_ns_diff:
         ns_name_summary = "需复核异常：权威链路 NS 名称与上级委派/解析结果不一致（无基线兜底判定）"
     elif baseline_free:
         ns_name_summary = "未发现重要域名 NS 名称劫持（无基线兜底判定）"
@@ -2435,6 +2516,12 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
     if baseline_free_ns_name_reasons:
         ns_name_evidence["fallbackMethods"] = ["delegation_vs_authority_ns", "resolver_vs_trace_ns"]
         ns_name_evidence["fallbackReasons"] = sorted(set(baseline_free_ns_name_reasons))
+    ns_name_evidence["delegationChain"] = observed_delegation_chain
+    ns_name_evidence["delegationChainComparison"] = {
+        "evaluationMode": "delegation_chain_baseline",
+        "nsMismatches": delegation_chain_ns_mismatches,
+        "glueMismatches": delegation_chain_glue_mismatches,
+    }
     if ns_name_hijack_insufficient:
         ns_name_evidence["insufficientReason"] = ns_layer_evidence.get("reason") or "missing_ns_trace"
 
@@ -2468,7 +2555,7 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
         ):
             baseline_free_ns_ip_reasons.append("resolver_glue_vs_authority_ip")
     baseline_free_ns_ip_hit = bool(baseline_free_ns_ip_reasons)
-    ns_ip_hijack_hit = bool(zone_ip_hit or ns_host_hit or baseline_free_ns_ip_hit)
+    ns_ip_hijack_hit = bool(zone_ip_hit or ns_host_hit or baseline_free_ns_ip_hit or delegation_chain_glue_hit)
     ns_ip_hijack_insufficient = bool(
         not ns_ip_hijack_hit
         and not baseline_insufficient
@@ -2479,7 +2566,11 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
             DnsRiskVerdictLatest.STATUS_INSUFFICIENT_EVIDENCE if ns_ip_hijack_insufficient else DnsRiskVerdictLatest.STATUS_NORMAL
         )
     )
-    if baseline_free_ns_ip_hit and not (zone_ip_hit or ns_host_hit):
+    if delegation_chain_glue_hit and not (zone_ip_hit or ns_host_hit or baseline_free_ns_ip_hit):
+        ns_ip_summary = "需复核异常：域名委派链 NS 地址与可信基线不一致（%s）" % ",".join(
+            item["zone"] for item in delegation_chain_glue_mismatches[:3]
+        )
+    elif baseline_free_ns_ip_hit and not (zone_ip_hit or ns_host_hit):
         ns_ip_summary = "需复核异常：权威链路 NS 地址与上级委派/解析结果不一致（无基线兜底判定）"
     elif baseline_free:
         ns_ip_summary = "未发现重要域名 NS IP 劫持（无基线兜底判定）"
@@ -2504,6 +2595,12 @@ def evaluate_snapshot(snapshot, allowed_risks=None):
     if baseline_free_ns_ip_reasons:
         ns_ip_evidence["fallbackMethods"] = ["delegation_glue_vs_terminal_ip", "resolver_glue_vs_authority_ip"]
         ns_ip_evidence["fallbackReasons"] = sorted(set(baseline_free_ns_ip_reasons))
+    ns_ip_evidence["delegationChain"] = observed_delegation_chain
+    ns_ip_evidence["delegationChainComparison"] = {
+        "evaluationMode": "delegation_chain_baseline",
+        "nsMismatches": delegation_chain_ns_mismatches,
+        "glueMismatches": delegation_chain_glue_mismatches,
+    }
     if ns_ip_hijack_insufficient:
         ns_ip_evidence["insufficientReason"] = (
             ns_layer_evidence.get("reason") or "missing_ns_ip_evidence"

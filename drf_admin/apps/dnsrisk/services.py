@@ -1058,16 +1058,17 @@ def _build_discovery_probe_options(host, resolver, timeout):
         "compare_with_trust": False,
         "query_plan": build_host_discovery_plan(host),
     }
+    # 所有主机都采集解析路径：需要从链路中捕获中间委派层（如 pn.pinning.example）的 NS/Glue 基线
+    trace_transport = str(getattr(settings, "DNSRISK_TRACE_TRANSPORT", "udp") or "udp").strip().lower()
+    options.update(
+        {
+            "trace_resolution_path": True,
+            "trace_transport": trace_transport if trace_transport in {"udp", "tcp"} else "udp",
+        }
+    )
     if normalize_name(host.fqdn) == normalize_name(host.domain.domain):
-        # 只对主域 apex 采集上级委派 NS/Glue 基线，NS 主机不需要重复 trace
-        trace_transport = str(getattr(settings, "DNSRISK_TRACE_TRANSPORT", "udp") or "udp").strip().lower()
-        options.update(
-            {
-                "trace_resolution_path": True,
-                "capture_delegation_baseline": True,
-                "trace_transport": trace_transport if trace_transport in {"udp", "tcp"} else "udp",
-            }
-        )
+        # apex 额外采集上级委派 NS/Glue 基线（独立表）
+        options["capture_delegation_baseline"] = True
     return options
 
 
@@ -1130,6 +1131,52 @@ def _build_candidate_rows_from_observation(host, observation_payload):
                 and str(record.get("rrtype") or "").upper() == "NS"
             ):
                 ns_values.add(normalize_name(record.get("rrvalue")))
+    # 把解析路径中经过的各级委派 NS/Glue 也写入候选基线，用于检测中间委派层 NS 变更
+    delegation_chain = ((observation_payload.get("flags") or {}).get("delegationChain")) or []
+    if isinstance(delegation_chain, list):
+        for item in delegation_chain:
+            if not isinstance(item, dict):
+                continue
+            zone_name = normalize_name(item.get("zone") or "")
+            if not zone_name:
+                continue
+            for ns_name in item.get("nsNames") or []:
+                normalized_ns = normalize_name(ns_name)
+                if not normalized_ns:
+                    continue
+                rows.append(
+                    {
+                        "host": host,
+                        "section": DnsTrustRecordBaseline.SECTION_AUTHORITY,
+                        "rrname": zone_name,
+                        "rrtype": "NS",
+                        "rrvalue": normalized_ns,
+                        "ttl_min": 300,
+                        "ttl_max": 300,
+                        "is_required": True,
+                    }
+                )
+            glue_map = item.get("glueMap") if isinstance(item.get("glueMap"), dict) else {}
+            if not glue_map and item.get("glueIps"):
+                glue_map = {normalized_ns: list(item.get("glueIps") or []) for normalized_ns in [normalize_name(ns_name) for ns_name in item.get("nsNames") or []] if normalized_ns}
+            for ns_name, ips in glue_map.items():
+                normalized_ns = normalize_name(ns_name)
+                for ip in ips or []:
+                    current_ip = str(ip or "").strip()
+                    if not current_ip:
+                        continue
+                    rows.append(
+                        {
+                            "host": host,
+                            "section": DnsTrustRecordBaseline.SECTION_ADDITIONAL,
+                            "rrname": normalized_ns,
+                            "rrtype": "AAAA" if ":" in current_ip else "A",
+                            "rrvalue": current_ip,
+                            "ttl_min": 300,
+                            "ttl_max": 300,
+                            "is_required": True,
+                        }
+                    )
     fake_values = sorted(
         {
             str(row.get("rrvalue") or "").strip()
